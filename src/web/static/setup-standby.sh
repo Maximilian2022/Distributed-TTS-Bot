@@ -206,22 +206,28 @@ echo -e "  ✓ .env ファイル作成完了: ${GREEN}${ENV_FILE}${RESET}"
 # 6. Standby Watchdog コンテナの起動 (--profile standby 指定)
 echo -e "\n${BOLD}[4/4] Slave Standby Watchdog を起動中...${RESET}"
 
+if [ -f "docker-compose.slave.yml" ]; then
+    DOCKER_COMPOSE_SLAVE_CMD="${DOCKER_COMPOSE_CMD} -f docker-compose.slave.yml"
+else
+    DOCKER_COMPOSE_SLAVE_CMD="${DOCKER_COMPOSE_CMD}"
+fi
+
 # Docker Hub から最新ビルド済みイメージを高速プル
 echo "  Docker Hub から最新イメージを確認・取得中..."
-${DOCKER_COMPOSE_CMD} --profile standby pull standby-watchdog 2>/dev/null || true
+${DOCKER_COMPOSE_SLAVE_CMD} --profile standby pull standby-watchdog 2>/dev/null || true
 
 # フェイルオーバー昇格用の app / tunnel コンテナを停止状態で事前生成 (ゼロ遅延フェイルオーバーの保証)
 echo "  フェイルオーバー昇格用コンテナ (app / tunnel) を事前生成中..."
-${DOCKER_COMPOSE_CMD} pull app 2>/dev/null || true
-${DOCKER_COMPOSE_CMD} --profile active create app 2>/dev/null || ${DOCKER_COMPOSE_CMD} create app 2>/dev/null || true
+${DOCKER_COMPOSE_SLAVE_CMD} --profile active pull app 2>/dev/null || ${DOCKER_COMPOSE_SLAVE_CMD} pull app 2>/dev/null || true
+${DOCKER_COMPOSE_SLAVE_CMD} --profile active create --force-recreate app 2>/dev/null || ${DOCKER_COMPOSE_SLAVE_CMD} create app 2>/dev/null || true
 
 if [ -n "${TUNNEL_TOKEN}" ]; then
     echo "  Cloudflare Tunnel 昇格用コンテナ (tunnel) を事前生成中..."
-    ${DOCKER_COMPOSE_CMD} pull tunnel 2>/dev/null || true
-    ${DOCKER_COMPOSE_CMD} --profile active create tunnel 2>/dev/null || ${DOCKER_COMPOSE_CMD} --profile tunnel create tunnel 2>/dev/null || true
+    ${DOCKER_COMPOSE_SLAVE_CMD} --profile active pull tunnel 2>/dev/null || ${DOCKER_COMPOSE_SLAVE_CMD} pull tunnel 2>/dev/null || true
+    ${DOCKER_COMPOSE_SLAVE_CMD} --profile active create --force-recreate tunnel 2>/dev/null || ${DOCKER_COMPOSE_SLAVE_CMD} --profile tunnel create tunnel 2>/dev/null || true
 fi
 
-${DOCKER_COMPOSE_CMD} --profile standby up -d standby-watchdog
+${DOCKER_COMPOSE_SLAVE_CMD} --profile standby up -d standby-watchdog
 
 echo -e "\n${BOLD}${GREEN}======================================================${RESET}"
 echo -e "${BOLD}${GREEN}  🎉 TTSBot Slave (Standby) のセットアップが完了しました！${RESET}"

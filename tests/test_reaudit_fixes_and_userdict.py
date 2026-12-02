@@ -373,6 +373,23 @@ class TestReauditSecurityAndUserDict(unittest.IsolatedAsyncioTestCase):
         meta = await self.db.get_cache_metadata("ck_test_1")
         self.assertEqual(meta["hit_count"], 3)
 
+    async def test_db_maintenance_purges_stale_queue_using_saved_at(self):
+        """DB maintenance() が pending_playback_queue.saved_at を正しく参照しエラーなく完了すること"""
+        async with self.db.get_connection() as conn:
+            await conn.execute(
+                "INSERT INTO pending_playback_queue (guild_id, bot_index, item_order, item_json, saved_at) "
+                "VALUES (999, 1, 0, '{}', datetime('now', '-2 days'))"
+            )
+            await conn.execute(
+                "INSERT INTO pending_playback_queue (guild_id, bot_index, item_order, item_json, saved_at) "
+                "VALUES (999, 1, 1, '{}', datetime('now'))"
+            )
+            await conn.commit()
+
+        res = await self.db.maintenance()
+        self.assertTrue(res["optimized"])
+        self.assertEqual(res["purged"]["stale_pending_queue"], 1)
+
 
 class TestAppJsEncodingAndPipelineFixes(unittest.IsolatedAsyncioTestCase):
     def test_s2_3_app_js_safe_encode_attr_uri_escapes_single_quotes(self):

@@ -1,3 +1,28 @@
+## 2026-12-02 13:04 HA切り戻し（フェイルバック）不全および外部公開502障害の本番復旧と恒久対策
+- **背景・原因**:
+  - **事象1（切り戻し不全・Split-Brain 残存）**: 主系（MasterUbuntu: `192.168.11.245`）の `07:00` 停止に伴い副系（MasterDebian: `192.168.11.248`）へフェイルオーバーした後、`07:07`・`08:59` の Debian OS 再起動時に `docker-compose.slave.yml` の `restart: unless-stopped` によって `ttsbot-app` / `ttsbot-slave-tunnel` が自動起動された。一方、`src/ha_watchdog.py` が起動時に実コンテナ状態を見ず `self.current_state = "standby"` で初期化していたため、主系復旧後も `demote_to_standby()`（切り戻し）が一度も発火せず起動し続けていた。
+  - **事象2（公開URL `502` エラー）**: 主系側で `07:20〜07:21` に Watchtower 処理と同時期に `ttsbot-tunnel-1` が消滅した一方、Debian 側に残存していた `ttsbot-slave-tunnel`（11/1 版の旧 `docker-compose.slave.yml` に `ttsbot` ネットワークエイリアスが欠如）がトラフィックを受けて `lookup ttsbot: no such host` となっていた。
+  - **事象3（フェイルオーバー時 Bot 起動失敗）**: Debian / CentOS 両副系の `ttsbot-app` コンテナが `2026-10-26` 版イメージ（暗号化 `enc:v1:` 復号対応前）のまま残っており、`docker-compose.slave.yml` の `app` サービスに `./src:/app/src` マウントも無かったため、フェイルオーバー時に全 Bot が `Improper token has been passed` で停止していた。
+  - **事象4（SQLite メンテナンス警告）**: `src/database.py` の `maintenance()` が `pending_playback_queue` テーブルの時刻カラムを `saved_at` ではなく `created_at` として参照し、5分ごとに警告が出ていた。
+- **実施内容**:
+  1. **本番即時復旧（通話無停止）**:
+     - MasterDebian 上で残留していた `ttsbot-app` / `ttsbot-slave-tunnel` を強制停止（Standby 戻し）。
+     - MasterUbuntu の `ttsbot-app-1` を停止せず、`docker compose --profile tunnel up -d --no-deps tunnel` で `ttsbot-tunnel-1` を復旧し、`https://ttsbot.kenko.land/health` の HTTP `200 OK` 復帰を確認。
+  2. **HA Watchdog 切り戻し自己修復 (`src/ha_watchdog.py`, `tests/test_ha_watchdog.py`)**:
+     - `DockerSocketClient.is_container_running()` / `has_running_active_containers()` および `HAWatchdog._reconcile_initial_state()` を新設し、Watchdog 再起動（OS 再起動・`os.execv` 自己更新含む）時に稼働中の `app` / `tunnel` コンテナを実測して `current_state` を `"active"` に自動復元。
+     - `run_loop()` の Master 健全分岐で `self.current_state == "active" or slave_running` の場合に必ず `demote_to_standby()` を実行するよう強化。`demote_to_standby()` でも `-f docker-compose.slave.yml` 明示、および `has_tunnel` フラグに依存せず稼働中 `tunnel` コンテナを必ず停止対象へ含めるよう是正。
+     - `promote_to_active()` の Docker Socket フォールバック時に `TUNNEL_TOKEN` 未注入・不一致の既存 `tunnel` コンテナを検知して `ensure_tunnel_container()` で自動再生成するよう強化。
+  3. **Slave Compose / セットアップ改善 & 両待機系ノード同期 (`docker-compose.slave.yml`, `src/web/static/docker-compose.slave.yml`, `src/web/static/setup-standby.sh`, `docker-compose.yml`)**:
+     - `app` サービスへ `- ./src:/app/src` マウントを追加し、`app` / `tunnel` のリスタートポリシーを `unless-stopped` から `on-failure:3` へ変更（OS 再起動時の勝手起動防止）。`setup-standby.sh` も `-f docker-compose.slave.yml` 明示＆`create --force-recreate` 対応へ更新。
+     - 主系 `docker-compose.yml` の `app` / `tunnel` に `com.centurylinklabs.watchtower.enable=false` ラベルを付与。
+     - MasterDebian (`192.168.11.248`) と MasterCentos (`192.168.11.244`) へ最新イメージ（`madpiero/ttsbot:latest`）および最新ファイル一式を同期し、`app` / `tunnel` を停止（`Created`）状態で再生成、`standby-watchdog` を最新版へ切り替え完了。
+  4. **DB メンテナンスクエリ修正 (`src/database.py`, `tests/test_reaudit_fixes_and_userdict.py`)**:
+     - `maintenance()` の `pending_playback_queue` パージ条件を `created_at` → `saved_at` に修正し、単体テストを追加。
+- **検証・本番反映結果**:
+  - `bash -n src/web/static/setup-standby.sh`、`docker compose` 設定検証、`diff -u docker-compose.slave.yml src/web/static/docker-compose.slave.yml` 一致確認完了。
+  - サンドボックス隔離コンテナ (`IMAGE=madpiero/ttsbot:latest ./scripts/run_sandbox_test.sh python3 -m unittest discover -s tests -p "test_*.py"`): **全 271 件合格** (`Ran 271 tests in 15.501s`, OK)、一時コンテナ・データの自動破棄（ゼロフットプリント）確認済み。
+  - 本番ローリングアップデート (`./scripts/rolling_update.sh`): **1.3秒** の最小瞬断で `ttsbot-app-1` `healthy` 復帰、`ttsbot-tunnel-1` 無停止維持、`https://ttsbot.kenko.land/health` HTTP `200 OK`、MasterDebian / MasterCentos 両 Standby Watchdog 稼働・DB 同期正常を確認完了。
+
 ## 2026-11-27 06:46 第2回PJ全体再監査に基づく全28項目（S2-1〜S2-7・B2-1〜B2-8・P2-1〜P2-5・M2-1〜M2-8）一括改修およびユーザー個人辞書 (`/userdict`)・`/help` 新規実装・本番反映
 - **背景・目的**:
   - 第1回監査反映後の再監査で特定された全28項目（セキュリティ7件・機能不具合8件・高速化5件・欠落補完8件）について、超低遅延読み上げ・リアルタイムSTT・マルチノード分散GPU協調・HA無停止運用の要件を満たす形で一括改修を実施。

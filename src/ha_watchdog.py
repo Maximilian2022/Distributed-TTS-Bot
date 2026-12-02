@@ -191,6 +191,30 @@ class DockerSocketClient:
             logger.error(f"❌ [Docker Socket] Failed to parse tunnel container list JSON: {e} (body snippet: {body[:150]!r})")
             return []
 
+    @staticmethod
+    def is_container_running(container: dict) -> bool:
+        """Docker /containers/json の要素が稼働中 (running) か判定"""
+        if not isinstance(container, dict):
+            return False
+        state = str(container.get("State", "") or "").strip().lower()
+        if state:
+            return state == "running"
+        status = str(container.get("Status", "") or "").strip().lower()
+        return status.startswith("up ")
+
+    def get_running_active_containers(self) -> Tuple[list, list]:
+        """稼働中のフェイルオーバー対象 app / tunnel コンテナ一覧を返す"""
+        if not self.is_available():
+            return [], []
+        running_apps = [c for c in self.find_app_containers() if self.is_container_running(c)]
+        running_tunnels = [c for c in self.find_tunnel_containers() if self.is_container_running(c)]
+        return running_apps, running_tunnels
+
+    def has_running_active_containers(self) -> bool:
+        """フェイルオーバー対象の app または ttsbot 専用 tunnel コンテナが1つでも稼働中か"""
+        running_apps, running_tunnels = self.get_running_active_containers()
+        return bool(running_apps or running_tunnels)
+
     def start_container(self, container_id: str) -> bool:
         status, body = self._send_request("POST", f"/containers/{container_id}/start")
         if status in (204, 304):
@@ -1296,6 +1320,32 @@ class HAWatchdog:
             logger.error(f"Failed to synchronize code snapshot from Master: {e}")
             return False
 
+    @staticmethod
+    def _compose_file_args() -> List[str]:
+        """Slave 用 Compose ファイルが存在すれば -f を明示する"""
+        for candidate in ("docker-compose.slave.yml", "/app/docker-compose.slave.yml"):
+            if os.path.exists(candidate):
+                return ["-f", candidate]
+        return []
+
+    def is_slave_containers_running(self) -> bool:
+        """Docker Socket 上で Slave 側の app または ttsbot 専用 tunnel が稼働中か実測する"""
+        try:
+            return bool(self.docker.is_available() and self.docker.has_running_active_containers())
+        except Exception as e:
+            logger.debug(f"Failed to check running slave containers: {e}")
+            return False
+
+    async def _reconcile_initial_state(self) -> None:
+        """起動直後（OS再起動・コンテナ再起動・os.execv リロード後）に実コンテナ状態から current_state を復元"""
+        if self.is_slave_containers_running():
+            if self.current_state != "active":
+                logger.warning(
+                    "🔍 [HA State Reconcile] Detected running Slave app/tunnel containers at startup! "
+                    "Synchronizing state 'standby' -> 'active' so preempt failback or split-brain guard will act."
+                )
+            self.current_state = "active"
+
     async def promote_to_active(self):
         """Slave を ACTIVE に昇格 (Docker で app コンテナ、および設定時は tunnel コンテナを起動)"""
         logger.warning("🚨 [FAILOVER] Master outage detected! Promoting Slave to ACTIVE...")
@@ -1313,8 +1363,9 @@ class HAWatchdog:
             cmd_env = os.environ.copy()
             if self.tunnel_token:
                 cmd_env["CLOUDFLARE_TUNNEL_TOKEN"] = self.tunnel_token
+            compose_args = self._compose_file_args()
             proc = await asyncio.create_subprocess_exec(
-                "docker", "compose", "--profile", "active", "up", "-d", *target_services,
+                "docker", "compose", *compose_args, "--profile", "active", "up", "-d", *target_services,
                 env=cmd_env,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE
@@ -1352,6 +1403,14 @@ class HAWatchdog:
                 if tunnel_containers:
                     for c in tunnel_containers:
                         c_id = c.get("Id", "")
+                        if self.tunnel_token:
+                            c_info = self.docker.inspect_container(c_id)
+                            if c_info is not None:
+                                env_list = c_info.get("Config", {}).get("Env", []) or []
+                                if f"TUNNEL_TOKEN={self.tunnel_token}" not in env_list:
+                                    new_tid = self.docker.ensure_tunnel_container(self.tunnel_token)
+                                    if new_tid:
+                                        c_id = new_tid
                         if self.docker.start_container(c_id):
                             logger.info(f"✓ [Docker Socket] Started tunnel container: {c_id[:12]}")
                             started_tunnel = True
@@ -1378,18 +1437,25 @@ class HAWatchdog:
             self.fail_count = 0
 
     async def demote_to_standby(self):
-        """Slave を STANDBY に降格 (Master 復旧時の自動プリエンプト: app および tunnel を停止)"""
+        """Slave を STANDBY に降格 (Master 復旧時の自動プリエンプト: app および稼働中 tunnel を確実停止)"""
         logger.info("✨ [PREEMPT] Master is healthy again (/health 200 OK)! Demoting Slave to STANDBY...")
 
         demoted = False
         target_services = ["app"]
-        if self.has_tunnel:
+        should_stop_tunnel = bool(self.has_tunnel)
+        tunnel_containers: list = []
+        if self.docker.is_available():
+            tunnel_containers = self.docker.find_tunnel_containers()
+            if any(self.docker.is_container_running(c) for c in tunnel_containers):
+                should_stop_tunnel = True
+        if should_stop_tunnel:
             target_services.append("tunnel")
 
         # 1. Docker CLI による停止
         try:
+            compose_args = self._compose_file_args()
             proc = await asyncio.create_subprocess_exec(
-                "docker", "compose", "--profile", "active", "stop", *target_services,
+                "docker", "compose", *compose_args, "--profile", "active", "stop", *target_services,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE
             )
@@ -1402,14 +1468,16 @@ class HAWatchdog:
         except Exception as e:
             logger.debug(f"Docker compose CLI stop failed: {e}")
 
-        # 2. Unix Socket による直接停止
-        if not demoted and self.docker.is_available():
-            containers = self.docker.find_app_containers()
-            if self.has_tunnel:
-                containers.extend(self.docker.find_tunnel_containers())
+        # 2. Unix Socket による直接停止 (CLI 不在時、または CLI 後に未停止コンテナが残存するケースの念押し)
+        if self.docker.is_available() and (not demoted or self.docker.has_running_active_containers()):
+            containers = list(self.docker.find_app_containers())
+            if not tunnel_containers:
+                tunnel_containers = self.docker.find_tunnel_containers()
+            if should_stop_tunnel or any(self.docker.is_container_running(c) for c in tunnel_containers):
+                containers.extend(tunnel_containers)
             for c in containers:
                 c_id = c.get("Id", "")
-                if self.docker.stop_container(c_id, timeout_sec=5):
+                if c_id and self.docker.stop_container(c_id, timeout_sec=5):
                     logger.info(f"✓ [Docker Socket] Stopped container: {c_id[:12]}")
                     demoted = True
 
@@ -1432,6 +1500,9 @@ class HAWatchdog:
             logger.error("FATAL: TTSBOT_MASTER_URL is not set. Please specify Master URL.")
             return
 
+        # 起動直後（OS再起動 / コンテナ再起動 / os.execv 自律リロード後）の実コンテナ状態を復元
+        await self._reconcile_initial_state()
+
         # 起動時に LAN 直通を判定 (LAN で繋がれば LAN、無理なら WAN)
         self.probe_master_route_at_startup()
 
@@ -1448,8 +1519,13 @@ class HAWatchdog:
                 if is_healthy:
                     self.fail_count = 0
 
-                    # Master が健全なのに Slave が Active の場合は即座に降格 (Preempt Demote to Master)
-                    if self.current_state == "active":
+                    # Master が健全なのに Slave が Active（または実コンテナが稼働中）の場合は即座に降格 (Preempt Demote to Master)
+                    slave_running = await loop.run_in_executor(None, self.is_slave_containers_running)
+                    if self.current_state == "active" or slave_running:
+                        if slave_running and self.current_state != "active":
+                            logger.warning(
+                                "🛑 [PREEMPT] Detected running Slave app/tunnel containers despite Master being healthy! Triggering failback demotion..."
+                            )
                         await self.demote_to_standby()
 
                     # 定期 DB 同期

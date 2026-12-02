@@ -3256,7 +3256,7 @@ class Database:
                     "DELETE FROM volunteer_tokens WHERE revoked_at IS NOT NULL AND revoked_at < datetime('now', '-30 days')"
                 )
                 cur_pq = await db.execute(
-                    "DELETE FROM pending_playback_queue WHERE created_at < datetime('now', '-1 day')"
+                    "DELETE FROM pending_playback_queue WHERE saved_at < datetime('now', '-1 day')"
                 )
                 await db.commit()
                 result["purged"] = {

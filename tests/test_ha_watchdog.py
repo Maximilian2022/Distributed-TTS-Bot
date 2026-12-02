@@ -143,6 +143,54 @@ class TestHAWatchdogTunnelFailover(unittest.IsolatedAsyncioTestCase):
                 mock_stop.assert_any_call("app_cid", timeout_sec=5)
                 mock_stop.assert_any_call("tunnel_cid", timeout_sec=5)
 
+    async def test_reconcile_and_preempt_demote_after_restart(self):
+        """Watchdog 再起動後に既存 Slave app/tunnel が起動中なら Active 復元し、Master 健全時に即切り戻すこと"""
+        running_containers = [
+            {"Id": "app_running_1", "Names": ["/ttsbot-app"], "State": "running", "Status": "Up 3 hours"},
+            {"Id": "tunnel_running_1", "Names": ["/ttsbot-slave-tunnel"], "State": "running", "Status": "Up 3 hours"},
+            {"Id": "wd_1", "Names": ["/ttsbot-slave-standby-watchdog-1"], "State": "running", "Status": "Up 3 hours"},
+        ]
+        with patch.dict(os.environ, {"CLOUDFLARE_TUNNEL_TOKEN": "", "TUNNEL_TOKEN": ""}), \
+             patch.object(DockerSocketClient, "is_available", return_value=True), \
+             patch.object(DockerSocketClient, "_send_request", return_value=(200, json.dumps(running_containers).encode())):
+            watchdog = HAWatchdog()
+            # 初期状態は standby でも Docker Socket 上の稼働中コンテナから active を復元すること
+            await watchdog._reconcile_initial_state()
+            self.assertEqual(watchdog.current_state, "active")
+
+            # has_tunnel が False でも稼働中の ttsbot-slave-tunnel を取りこぼさず停止すること
+            with patch("asyncio.create_subprocess_exec", side_effect=FileNotFoundError("no cli")), \
+                 patch.object(watchdog.docker, "stop_container", return_value=True) as mock_stop:
+                await watchdog.demote_to_standby()
+                self.assertEqual(watchdog.current_state, "standby")
+                mock_stop.assert_any_call("app_running_1", timeout_sec=5)
+                mock_stop.assert_any_call("tunnel_running_1", timeout_sec=5)
+
+    async def test_run_loop_demotes_running_containers_even_if_state_standby(self):
+        """run_loop 中に current_state=='standby' でも稼働中 app/tunnel があれば Master 健全時に即 demote すること"""
+        running_containers = [
+            {"Id": "app_running_2", "Names": ["/ttsbot-app"], "State": "running", "Status": "Up 10 minutes"},
+        ]
+        with patch.object(DockerSocketClient, "is_available", return_value=True), \
+             patch.object(DockerSocketClient, "_send_request", return_value=(200, json.dumps(running_containers).encode())):
+            watchdog = HAWatchdog()
+            watchdog.check_interval = 0.01
+
+            def _stop_after_one_iter():
+                watchdog.running = False
+                return True
+
+            with patch.object(watchdog, "probe_master_route_at_startup", return_value="lan"), \
+                 patch.object(watchdog, "sync_db_snapshot", return_value=True), \
+                 patch.object(watchdog, "sync_state_files_snapshot", return_value=True), \
+                 patch.object(watchdog, "is_master_healthy", side_effect=_stop_after_one_iter), \
+                 patch.object(watchdog, "_reconcile_initial_state", new=AsyncMock()), \
+                 patch.object(watchdog, "demote_to_standby", new=AsyncMock()) as mock_demote:
+                # 強制的に current_state="standby" のままループ開始しても実コンテナ稼働を検知して demote されること
+                watchdog.current_state = "standby"
+                await watchdog.run_loop()
+                mock_demote.assert_awaited_once()
+
 
 
 class TestHAWatchdogAutoUpdate(unittest.TestCase):

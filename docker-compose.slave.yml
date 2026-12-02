@@ -67,7 +67,7 @@ services:
   app:
     image: ${TTSBOT_IMAGE:-madpiero/ttsbot:latest}
     container_name: ttsbot-app
-    restart: unless-stopped
+    restart: on-failure:3
     init: true
     ports:
       - "${HOST_WEB_PORT:-8088}:${WEB_PORT:-8080}"
@@ -87,6 +87,7 @@ services:
       - CLOUDFLARE_TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN:-}
       - COEIROINK_MODEL_DIR=/app/coeiroink_models
     volumes:
+      - ./src:/app/src
       - ./data:/app/data
       - ./logs:/app/logs
       - tts_cache:/app/cache
@@ -121,7 +122,7 @@ services:
   tunnel:
     image: cloudflare/cloudflared:latest
     container_name: ttsbot-slave-tunnel
-    restart: unless-stopped
+    restart: on-failure:3
     command: tunnel --no-autoupdate run
     environment:
       - TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN}
