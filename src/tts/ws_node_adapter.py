@@ -261,12 +261,12 @@ class WSWorkerNode(TTSNode):
             raise
         except asyncio.TimeoutError:
             if record_metrics:
-                self.mark_failed(cooldown_seconds=20.0, reason=f"WS synthesis timeout ({timeout_seconds}s)")
+                self.mark_failed(cooldown_seconds=20.0, reason=f"WS synthesis timeout ({timeout_seconds}s)", engine_name=engine)
             await _send_cancel()
             raise TTSConnectionError(f"Worker {self.id} timed out synthesizing text ({timeout_seconds}s)")
         except Exception as e:
             if record_metrics:
-                self.mark_failed(cooldown_seconds=15.0, reason=str(e))
+                self.mark_failed(cooldown_seconds=15.0, reason=str(e), engine_name=engine)
             raise
         finally:
             self.pending_requests.pop(req_id, None)

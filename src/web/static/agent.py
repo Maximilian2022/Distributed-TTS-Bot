@@ -263,7 +263,7 @@ AUTO_UPDATE_CHECK_INTERVAL = int(os.getenv("AUTO_UPDATE_CHECK_INTERVAL", "60"))
 try:
     from src.version import AGENT_VERSION
 except ImportError:
-    AGENT_VERSION = "3.15.1"
+    AGENT_VERSION = "3.15.2"
 # ハートビート経由の自動更新: 同一ノードでの再試行間隔 (秒) と、Master ドレイン後の推論排出待ち (秒)
 AUTO_UPDATE_COOLDOWN_SECONDS = 900
 AUTO_UPDATE_DRAIN_GRACE_SECONDS = 15
@@ -666,6 +666,79 @@ ENGINES = {
     }
 }
 
+# エンジン接続先ホストの解決 (Windows Docker Desktop 等ではエージェントとエンジンが別ネットワークにあり、
+# エージェントコンテナ内の 127.0.0.1 からエンジンへ到達できない。ヘルスチェックと同じ候補順で解決し、
+# 到達できたホストをポート単位でキャッシュする)
+_ENGINE_HOST_CACHE: Dict[int, str] = {}
+_ENGINE_CONNECT_ERRORS: Tuple[type, ...] = tuple(
+    t for t in (
+        getattr(aiohttp, "ClientConnectorError", None),
+        getattr(aiohttp, "ConnectionTimeoutError", None),
+        ConnectionRefusedError,
+    ) if t is not None
+)
+
+
+def engine_candidate_hosts() -> List[str]:
+    """エンジン到達候補ホスト (127.0.0.1 → LAN IP → host.docker.internal)"""
+    hosts = ["127.0.0.1"]
+    local_ip = get_local_ip()
+    if local_ip and local_ip not in hosts:
+        hosts.append(local_ip)
+    hosts.append("host.docker.internal")
+    return hosts
+
+
+def remember_engine_host(port: int, host: str) -> None:
+    """到達確認できたエンジンホストを記録 (以後の合成・ヘルスチェックで最優先)"""
+    _ENGINE_HOST_CACHE[int(port)] = host
+
+
+def ordered_engine_hosts(port: int) -> List[str]:
+    """キャッシュ済みホストを先頭にした候補ホスト一覧"""
+    hosts = engine_candidate_hosts()
+    cached = _ENGINE_HOST_CACHE.get(int(port))
+    if cached:
+        hosts = [cached] + [h for h in hosts if h != cached]
+    return hosts
+
+
+async def engine_request(
+    session: aiohttp.ClientSession,
+    method: str,
+    port: int,
+    path: str,
+    *,
+    timeout: aiohttp.ClientTimeout,
+    params: Optional[Dict[str, Any]] = None,
+    json_body: Any = None,
+) -> Tuple[int, bytes]:
+    """
+    ローカルエンジンへ HTTP リクエストを送信し (status, body) を返す。
+    接続確立に失敗したホストは次の候補へフォールバックし、成功したホストを記憶する。
+    (接続後のタイムアウトや HTTP エラーは合成要求の重複実行を避けるためフォールバックせず送出)
+    """
+    tried: List[str] = []
+    last_exc: Optional[BaseException] = None
+    for host in ordered_engine_hosts(port):
+        url = f"http://{host}:{port}{path}"
+        tried.append(host)
+        try:
+            async with session.request(method, url, params=params, json=json_body, timeout=timeout) as resp:
+                status = resp.status
+                body = await resp.read()
+            remember_engine_host(port, host)
+            return status, body
+        except _ENGINE_CONNECT_ERRORS as e:
+            last_exc = e
+            if _ENGINE_HOST_CACHE.get(int(port)) == host:
+                _ENGINE_HOST_CACHE.pop(int(port), None)
+            continue
+    raise aiohttp.ClientConnectionError(
+        f"Engine on port {port} unreachable (tried: {', '.join(tried)}): {last_exc}"
+    )
+
+
 async def synthesize_local(
     engine: str,
     speaker_id: int,
@@ -688,16 +761,15 @@ async def synthesize_local(
     async with aiohttp.ClientSession() as session:
         if engine_lower in ("voicevox", "sharevox"):
             port = 50021 if engine_lower == "voicevox" else 50025
-            base_url = f"http://127.0.0.1:{port}"
 
             # 1. audio_query
-            query_url = f"{base_url}/audio_query"
-            params = {"text": text, "speaker": speaker_id}
-            async with session.post(query_url, params=params, timeout=query_timeout) as resp:
-                if resp.status != 200:
-                    err = await resp.text()
-                    raise RuntimeError(f"{engine} audio_query failed ({resp.status}): {err}")
-                query_data = await resp.json()
+            status, body = await engine_request(
+                session, "POST", port, "/audio_query",
+                timeout=query_timeout, params={"text": text, "speaker": speaker_id},
+            )
+            if status != 200:
+                raise RuntimeError(f"{engine} audio_query failed ({status}): {body.decode('utf-8', 'replace')}")
+            query_data = json.loads(body)
 
             # パラメータ適用
             query_data["speedScale"] = speed
@@ -706,17 +778,15 @@ async def synthesize_local(
             query_data["volumeScale"] = volume
 
             # 2. synthesis
-            synth_url = f"{base_url}/synthesis"
-            async with session.post(synth_url, params={"speaker": speaker_id}, json=query_data, timeout=synth_timeout) as resp:
-                if resp.status != 200:
-                    err = await resp.text()
-                    raise RuntimeError(f"{engine} synthesis failed ({resp.status}): {err}")
-                return await resp.read()
+            status, body = await engine_request(
+                session, "POST", port, "/synthesis",
+                timeout=synth_timeout, params={"speaker": speaker_id}, json_body=query_data,
+            )
+            if status != 200:
+                raise RuntimeError(f"{engine} synthesis failed ({status}): {body.decode('utf-8', 'replace')}")
+            return body
 
         elif engine_lower == "coeiroink":
-            # COEIROINK v2 (port 50032 or 50031)
-            base_url = "http://127.0.0.1:50031"
-            synth_url = f"{base_url}/v1/synthesis"
             payload = {
                 "speakerUuid": speaker_uuid or "3cda4742-1cb1-433d-9ce6-209fa0952c0e",
                 "styleId": style_id or speaker_id or 0,
@@ -726,11 +796,13 @@ async def synthesize_local(
                 "pitchScale": pitch,
                 "intonationScale": intonation
             }
-            async with session.post(synth_url, json=payload, timeout=synth_timeout) as resp:
-                if resp.status != 200:
-                    err = await resp.text()
-                    raise RuntimeError(f"COEIROINK synthesis failed ({resp.status}): {err}")
-                return await resp.read()
+            status, body = await engine_request(
+                session, "POST", 50031, "/v1/synthesis",
+                timeout=synth_timeout, json_body=payload,
+            )
+            if status != 200:
+                raise RuntimeError(f"COEIROINK synthesis failed ({status}): {body.decode('utf-8', 'replace')}")
+            return body
 
         else:
             raise ValueError(f"Unsupported engine: {engine}")
@@ -1671,6 +1743,7 @@ class WorkerAgent:
         self.engine_fail_count: Dict[str, int] = {k: 0 for k in ENGINES}   # 連続失敗カウンタ (3回で再起動)
         self.engine_restart_count: Dict[str, int] = {k: 0 for k in ENGINES} # 連続再起動カウンタ (2回でLevel-2クリーン再作成)
         self._ws_tunnel_task: Optional[asyncio.Task] = None                  # WebSocket トンネルタスク (項目⑱)
+        self._direct_reachable_streak: int = 0                               # 直接到達可能の連続確認回数 (トンネル停止判定)
         self._models_sync_lock = asyncio.Lock()                              # モデルPull同期排他ロック (項目⑲)
         self._models_upload_lock = asyncio.Lock()                            # モデルPushアップロード排他ロック (項目⑲)
         self._uploading_models: set = set()                                  # アップロード中モデル名セット
@@ -1876,11 +1949,7 @@ hosts allow = *
 
             # ヘルスチェック待機 (最大60秒、ホスト到達可能IPを自動フォールバック)
             session = await self.get_session()
-            local_ip = get_local_ip()
-            candidate_hosts = ["127.0.0.1"]
-            if local_ip and local_ip != "127.0.0.1" and local_ip not in candidate_hosts:
-                candidate_hosts.append(local_ip)
-            candidate_hosts.append("host.docker.internal")
+            candidate_hosts = ordered_engine_hosts(meta["port"])
 
             for _ in range(120):
                 for h in candidate_hosts:
@@ -1888,6 +1957,7 @@ hosts allow = *
                     try:
                         async with session.get(health_url, timeout=aiohttp.ClientTimeout(total=0.8)) as resp:
                             if resp.status in (200, 404):
+                                remember_engine_host(meta["port"], h)
                                 logger.info(f"✅ '{engine_name}' が正常に起動しました (Health OK via {h})。")
                                 self.engine_healthy[engine_name] = True
                                 self.engine_fail_count[engine_name] = 0
@@ -2030,14 +2100,15 @@ hosts allow = *
 
         # 4. ヘルスチェック待機 & speakers 検証
         session = await self.get_session()
-        spk_url = "http://127.0.0.1:50031/v1/speakers"
         speakers = []
         for _ in range(60):
             try:
-                async with session.get(spk_url, timeout=aiohttp.ClientTimeout(total=1.0)) as resp:
-                    if resp.status == 200:
-                        speakers = await resp.json()
-                        break
+                status, body = await engine_request(
+                    session, "GET", 50031, "/v1/speakers", timeout=aiohttp.ClientTimeout(total=1.0)
+                )
+                if status == 200:
+                    speakers = json.loads(body)
+                    break
             except Exception:
                 pass
             await asyncio.sleep(0.5)
@@ -2095,18 +2166,19 @@ hosts allow = *
         # 2. ttsworker-coeiroink が動いている場合、話者数を検査
         if is_container_running("ttsworker-coeiroink"):
             session = await self.get_session()
-            spk_url = "http://127.0.0.1:50031/v1/speakers"
             try:
-                async with session.get(spk_url, timeout=aiohttp.ClientTimeout(total=3.0)) as resp:
-                    if resp.status == 200:
-                        speakers = await resp.json()
-                        ssd_count = len(getattr(self.ram_manager, "_uuid_to_model_dir", {}))
-                        if len(speakers) == 0 and ssd_count > 0:
-                            logger.warning(f"⚠️ [WorkerRAM] COEIROINK の認識話者数が0件です (SSD上には{ssd_count}件)。自律修復を発動します...")
-                            await self.fix_coeiroink_mount()
-                    elif resp.status in (500, 502, 503):
-                        logger.warning(f"⚠️ [WorkerRAM] COEIROINK が HTTP {resp.status} を返しました (マウント不整合またはエンジン破損の可能性)。自律修復を発動します...")
+                status, body = await engine_request(
+                    session, "GET", 50031, "/v1/speakers", timeout=aiohttp.ClientTimeout(total=3.0)
+                )
+                if status == 200:
+                    speakers = json.loads(body)
+                    ssd_count = len(getattr(self.ram_manager, "_uuid_to_model_dir", {}))
+                    if len(speakers) == 0 and ssd_count > 0:
+                        logger.warning(f"⚠️ [WorkerRAM] COEIROINK の認識話者数が0件です (SSD上には{ssd_count}件)。自律修復を発動します...")
                         await self.fix_coeiroink_mount()
+                elif status in (500, 502, 503):
+                    logger.warning(f"⚠️ [WorkerRAM] COEIROINK が HTTP {status} を返しました (マウント不整合またはエンジン破損の可能性)。自律修復を発動します...")
+                    await self.fix_coeiroink_mount()
             except Exception as e:
                 logger.debug(f"[WorkerRAM] COEIROINK ヘルスチェック通信エラー: {e}")
 
@@ -2123,6 +2195,26 @@ hosts allow = *
         self._ws_tunnel_task = asyncio.create_task(
             ws_client_loop(ws_url, WORKER_TOKEN or "", self.node_id, agent=self)
         )
+
+    def _stop_ws_tunnel(self) -> None:
+        """WebSocket リバーストンネルを停止する (直接 HTTP 到達が回復した場合)"""
+        task = self._ws_tunnel_task
+        if task is None or task.done():
+            return
+        logger.info("🔌 [WSTunnel] Master から直接 HTTP 到達可能と確認されたため、WebSocket リバーストンネルを停止します。")
+        task.cancel()
+        self._ws_tunnel_task = None
+
+    def _apply_tunnel_directive(self, res: Dict[str, Any]) -> None:
+        """Master 応答の到達性判定に従い WS トンネルを開始/停止する (停止は連続確認でヒステリシス)"""
+        if res.get("ws_tunnel_required"):
+            self._direct_reachable_streak = 0
+            self._ensure_ws_tunnel_started()
+            return
+        if res.get("is_direct_reachable") is True:
+            self._direct_reachable_streak += 1
+            if self._direct_reachable_streak >= 3:
+                self._stop_ws_tunnel()
 
     async def upload_missing_models_to_master(self, model_names: List[str]) -> None:
         """Master に不足している COEIROINK モデルを Push アップロードする (項目⑲)"""
@@ -2394,8 +2486,7 @@ hosts allow = *
                     self.registered_to_master = True
                     self.idle_policy = data.get("idle_policy")
                     logger.info(f"🎉 Master への自動登録成功！ (url={master_url}, concurrent={mac}, priority={pri})")
-                    if data.get("ws_tunnel_required"):
-                        self._ensure_ws_tunnel_started()
+                    self._apply_tunnel_directive(data)
                     master_lan_url = data.get("master_lan_url")
                     if master_lan_url:
                         asyncio.create_task(probe_and_promote_local_master([master_lan_url]))
@@ -2561,8 +2652,7 @@ hosts allow = *
                             hb_res = await resp.json()
                             self.any_human_in_vc = hb_res.get("any_human_in_vc", False)
                             self.idle_policy = hb_res.get("idle_policy")
-                            if hb_res.get("ws_tunnel_required"):
-                                self._ensure_ws_tunnel_started()
+                            self._apply_tunnel_directive(hb_res)
                             master_lan_url = hb_res.get("master_lan_url")
                             if master_lan_url:
                                 asyncio.create_task(probe_and_promote_local_master([master_lan_url]))
@@ -2641,13 +2731,8 @@ hosts allow = *
                         await asyncio.to_thread(docker_api.cleanup_stale_compose_helpers)
                 now = time.time()
                 session = await self.get_session()
-                local_ip = get_local_ip()
-                candidate_hosts = ["127.0.0.1"]
-                if local_ip and local_ip != "127.0.0.1" and local_ip not in candidate_hosts:
-                    candidate_hosts.append(local_ip)
-                candidate_hosts.append("host.docker.internal")
-
                 for eng, meta in ENGINES.items():
+                    candidate_hosts = ordered_engine_hosts(meta["port"])
                     cname = meta["container_name"]
                     status = get_container_status(cname)
 
@@ -2696,6 +2781,7 @@ hosts allow = *
                             async with session.get(health_url, timeout=aiohttp.ClientTimeout(total=1.5)) as resp:
                                 if resp.status in (200, 404):
                                     probe_ok = True
+                                    remember_engine_host(meta["port"], h)
                                     break
                         except Exception:
                             pass
@@ -3379,13 +3465,14 @@ hosts allow = *
         for eng_name, meta in ENGINES.items():
             port = meta["port"]
             health_path = meta.get("health_path", "/")
-            url = f"http://127.0.0.1:{port}{health_path}"
             for _ in range(90):
                 try:
-                    async with session.get(url, timeout=aiohttp.ClientTimeout(total=2.0)) as r:
-                        if r.status in (200, 404):
-                            logger.info(f"  ✅ {eng_name} ({port}) 正常稼働確認")
-                            break
+                    status, _body = await engine_request(
+                        session, "GET", port, health_path, timeout=aiohttp.ClientTimeout(total=2.0)
+                    )
+                    if status in (200, 404):
+                        logger.info(f"  ✅ {eng_name} ({port}) 正常稼働確認")
+                        break
                 except Exception:
                     pass
                 await asyncio.sleep(1.0)

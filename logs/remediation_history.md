@@ -1,3 +1,19 @@
+## 2026-12-09 WS トンネル経由ノードの「LocalEngine 推論失敗・一時隔離」連続発生の原因特定と恒久対策 (Agent v3.15.2)
+- **事象**:
+  - Windows (Docker Desktop) の GPU Worker で、`LocalEngine 推論失敗・一時隔離` の管理者 DM が繰り返し通知された。失敗した要求はフォールバック経路で合成されていたため読み上げは継続していたが、遅延とクラウドフォールバックが増えていた。
+- **原因**:
+  1. **WS トンネル経由の合成でエンジン接続先が `127.0.0.1` 固定**: `agent.py` の `synthesize_local()` が `http://127.0.0.1:<port>` を固定で使っていた。Docker Desktop ではエージェントとエンジンが別の Docker ネットワークにあり、エージェントコンテナ内の `127.0.0.1` からエンジンへ到達できないため、トンネル経由の合成が必ず `Connect call failed` になっていた (ヘルスチェックは `127.0.0.1 → LAN IP → host.docker.internal` の順で試すため正常に見えていた)。
+  2. **一過性の到達不能でトンネルが開始され、回復後も残留**: Master の直接到達性プローブ (`/health`、1.5秒) が1回失敗しただけで `ws_tunnel_required` が返され、トンネルが開始された。HTTP ノードの `is_direct_reachable` が一時的に False になっていたため重複登録チェックをすり抜け、WS ノードが HTTP ノードと並んでプールに登録され、到達性が回復してもそのまま残っていた。
+  3. **通知のエンジン名**: WS ノードの仮想 URL (`ws://<node_id>`) にはポートが無く、エンジン名が `LocalEngine` と表示されていた。
+- **実施内容**:
+  1. `src/web/static/agent.py`: エンジン接続先をヘルスチェックと同じ候補順で解決する `engine_request()` を新設した。接続確立に失敗したホストだけ次の候補へフォールバックし、到達できたホストをポート単位でキャッシュする (接続後のタイムアウトや HTTP エラーではフォールバックせず、合成の重複実行を避ける)。`synthesize_local()`、COEIROINK 話者数検査、更新後ヘルスチェック待機の `127.0.0.1` 固定箇所を置き換え、Watchdog とエンジン起動時のヘルスチェック成功ホストも記録するようにした。
+  2. `src/web/static/agent.py`: Master が直接到達可能と3回連続で応答した場合に WS トンネルを自ら停止する `_apply_tunnel_directive()` を追加した。
+  3. `src/web/server.py`: 直接到達性プローブにヒステリシスを導入した。直前まで到達可能だったノードは、通信例外が3回連続するまで直接 HTTP を維持する (node_id 不一致は従来どおり即時判定)。また、ハートビートで直接到達が確認されたクラスタ Worker に WS トンネルノードが残っていればプールから退役させる (ボランティアノードは対象外)。
+  4. `src/tts/node_pool.py` / `src/tts/ws_node_adapter.py`: `mark_failed()` に `engine_name` を追加し、隔離通知に実際の要求エンジン名と `(WSトンネル)` を表示するようにした。
+  5. `src/version.py`: `AGENT_VERSION` を `3.15.2` に更新し、ハートビート相乗り自動更新で各 Worker に配信する。
+- **検証**:
+  - `tests/test_ws_tunnel_engine_routing.py` (14件) を追加した。サンドボックス隔離コンテナで全 285 件に合格した (`Ran 285 tests`, OK)。
+
 ## 2026-12-02 13:04 HA切り戻し（フェイルバック）不全および外部公開502障害の本番復旧と恒久対策
 - **背景・原因**:
   - **事象1（切り戻し不全・Split-Brain 残存）**: 主系（MasterUbuntu: `192.168.11.245`）の `07:00` 停止に伴い副系（MasterDebian: `192.168.11.248`）へフェイルオーバーした後、`07:07`・`08:59` の Debian OS 再起動時に `docker-compose.slave.yml` の `restart: unless-stopped` によって `ttsbot-app` / `ttsbot-slave-tunnel` が自動起動された。一方、`src/ha_watchdog.py` が起動時に実コンテナ状態を見ず `self.current_state = "standby"` で初期化していたため、主系復旧後も `demote_to_standby()`（切り戻し）が一度も発火せず起動し続けていた。

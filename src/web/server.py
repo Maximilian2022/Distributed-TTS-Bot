@@ -182,6 +182,9 @@ class WebServer:
         # WAN (Cloudflare Tunnel 100MB 上限) 越しのモデル分割アップロード: upload_id -> 状態
         self._chunked_uploads: Dict[str, Dict[str, Any]] = {}
         self._worker_reachability_cache: Dict[Tuple[str, int, str], Tuple[float, bool]] = {}
+        # 直接到達性プローブの連続失敗回数 (一過性のタイムアウトで WS トンネルへ切り替わるのを防ぐヒステリシス)
+        self._worker_reachability_fail_streak: Dict[Tuple[str, int, str], int] = {}
+        self.REACHABILITY_FAIL_THRESHOLD = 3
         self.runner: Optional[web.AppRunner] = None
         self.site: Optional[web.TCPSite] = None
         if getattr(self.config, "admin_password", ""):
@@ -5437,6 +5440,7 @@ class WebServer:
 
         health_url = f"http://{safe_ip}:{safe_port}/health"
         reachable = False
+        transient_failure = False  # 通信例外 (タイムアウト等) による失敗のみヒステリシス対象 (node_id 不一致は即時判定)
         try:
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout, connect=timeout)) as session:
                 async with session.get(health_url) as resp:
@@ -5459,9 +5463,42 @@ class WebServer:
         except Exception as e:
             logger.debug(f"[ActiveHandshake] Worker {expected_node_id} at {health_url} is not directly reachable: {e}")
             reachable = False
+            transient_failure = True
+
+        if reachable:
+            if self._worker_reachability_fail_streak.pop(cache_key, 0) >= self.REACHABILITY_FAIL_THRESHOLD:
+                logger.info(f"✨ [ActiveHandshake] Worker {expected_node_id} ({ip_clean}:{safe_port}) への直接到達が回復しました。")
+        else:
+            streak = self._worker_reachability_fail_streak.get(cache_key, 0) + 1
+            self._worker_reachability_fail_streak[cache_key] = streak
+            prev = self._worker_reachability_cache.get(cache_key)
+            if transient_failure and prev and prev[1] and streak < self.REACHABILITY_FAIL_THRESHOLD:
+                # 直前まで到達可能だったノードの単発失敗は一過性とみなし、到達可能の判定を維持する。
+                # キャッシュは更新しない (期限切れのため次回ハートビートで再プローブされる)
+                logger.info(
+                    f"⏳ [ActiveHandshake] Worker {expected_node_id} ({ip_clean}:{safe_port}) の到達確認に失敗 "
+                    f"({streak}/{self.REACHABILITY_FAIL_THRESHOLD})。一過性とみなし直接 HTTP を維持します。"
+                )
+                return True
+            if streak == self.REACHABILITY_FAIL_THRESHOLD:
+                logger.warning(
+                    f"⚠️ [ActiveHandshake] Worker {expected_node_id} ({ip_clean}:{safe_port}) へ "
+                    f"{streak} 回連続で直接到達できません。WS トンネル経由へ切り替えます。"
+                )
 
         self._worker_reachability_cache[cache_key] = (now, reachable)
         return reachable
+
+    def _retire_redundant_ws_tunnel_node(self, node_id: str) -> bool:
+        """直接 HTTP 到達可能なクラスタ Worker の WS トンネルノードをプールから外す (ボランティアノードは対象外)"""
+        ws_node = self.tts_manager.ws_worker_nodes.get(node_id) if self.tts_manager else None
+        if ws_node is None or getattr(ws_node, "is_volunteer", True):
+            return False
+        logger.info(
+            f"🔁 [WorkerWS] Worker '{node_id}' は直接 HTTP 到達可能なため、冗長な WS トンネルノードをプールから退役させます。"
+        )
+        self.tts_manager.unregister_ws_worker_node(node_id)
+        return True
 
     def _compute_coeiroink_model_diff(
         self,
@@ -5875,6 +5912,11 @@ class WebServer:
 
         if not found_any:
             return web.json_response({"registered": False, "message": "Node not found. Please re-register."}, status=404)
+
+        # 直接 HTTP 到達が確認できたクラスタ Worker に WS トンネル経由ノードが残っていれば退役させる
+        # (一過性の到達不能で張られたトンネルが HTTP ノードと並走し続け、誤ったエンジン接続先で失敗し続けるのを防ぐ)
+        if cand_ip and is_direct_reachable:
+            self._retire_redundant_ws_tunnel_node(str(node_id))
 
         # Workerノード別時系列メトリクス履歴を蓄積
         if resources:

@@ -562,8 +562,17 @@ class TTSNode:
         if latency_ms > 0:
             self.last_latency_ms = latency_ms
 
-    def mark_failed(self, cooldown_seconds: float = 25.0, reason: str = "", details: Optional[str] = None):
-        """リクエスト失敗・タイムアウト時の自動隔離（クールダウン）と管理者DM通知"""
+    def mark_failed(
+        self,
+        cooldown_seconds: float = 25.0,
+        reason: str = "",
+        details: Optional[str] = None,
+        engine_name: Optional[str] = None,
+    ):
+        """リクエスト失敗・タイムアウト時の自動隔離（クールダウン）と管理者DM通知
+
+        engine_name: 失敗した要求のエンジン名。複数エンジンを兼ねる WS ノードは URL から判定できないため呼び出し元が渡す。
+        """
         now = time.time()
         was_healthy = self.is_healthy and (now >= self.unhealthy_until)
         self.failed_requests += 1
@@ -597,13 +606,16 @@ class TTSNode:
 
         try:
             cat = CATEGORY_WORKER_ENGINE if self.is_external else CATEGORY_MASTER_ENGINE
+            eng_label = str(engine_name).upper() if engine_name else self.engine_name
+            if getattr(self, "is_ws", False):
+                eng_label = f"{eng_label} (WSトンネル)"
             alert_service.notify(
-                title=f"{self.engine_name} 推論失敗・一時隔離",
-                message=f"ノード `{self.machine_name}` 上の `{self.engine_name}` が応答に失敗したため、一時隔離されました ({cooldown_seconds:.0f}秒)。\n**原因**: {reason}",
+                title=f"{eng_label} 推論失敗・一時隔離",
+                message=f"ノード `{self.machine_name}` 上の `{eng_label}` が応答に失敗したため、一時隔離されました ({cooldown_seconds:.0f}秒)。\n**原因**: {reason}",
                 category=cat,
                 severity=SEVERITY_ERROR,
                 node_name=self.machine_name,
-                engine_name=self.engine_name,
+                engine_name=eng_label,
                 details=details
             )
         except Exception as e:
@@ -728,7 +740,8 @@ class NodeLease:
                     self.node.mark_failed(
                         cooldown_seconds=25.0,
                         reason=str(exc_val) or type(exc_val).__name__,
-                        details=str(exc_val)
+                        details=str(exc_val),
+                        engine_name=self.pool.engine_name,
                     )
         finally:
             self.node.active_count = max(0, self.node.active_count - 1)
