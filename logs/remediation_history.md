@@ -11,8 +11,9 @@
   3. `src/web/server.py`: 直接到達性プローブにヒステリシスを導入した。直前まで到達可能だったノードは、通信例外が3回連続するまで直接 HTTP を維持する (node_id 不一致は従来どおり即時判定)。また、ハートビートで直接到達が確認されたクラスタ Worker に WS トンネルノードが残っていればプールから退役させる (ボランティアノードは対象外)。
   4. `src/tts/node_pool.py` / `src/tts/ws_node_adapter.py`: `mark_failed()` に `engine_name` を追加し、隔離通知に実際の要求エンジン名と `(WSトンネル)` を表示するようにした。
   5. `src/version.py`: `AGENT_VERSION` を `3.15.2` に更新し、ハートビート相乗り自動更新で各 Worker に配信する。
+  6. `src/tts/coeiroink_models.py` (CI 修正): `get_status()` がモデルディレクトリを作成・走査できない環境 (`/app` の無い GitHub Actions ランナー) で例外を出し、`/api/system/models/status` が 500 を返していた。このため 2026-11-27 以降 CI の `test_s2_4` が失敗し、リリースが止まっていた。作成・走査できない場合は未導入として返すよう修正した。
 - **検証**:
-  - `tests/test_ws_tunnel_engine_routing.py` (14件) を追加した。サンドボックス隔離コンテナで全 285 件に合格した (`Ran 285 tests`, OK)。
+  - `tests/test_ws_tunnel_engine_routing.py` (14件) を追加した。モデルディレクトリを作成できない条件 (`COEIROINK_MODEL_DIR` を作成不可のパスに指定) でも全件合格した。サンドボックス隔離コンテナで全 285 件に合格した (`Ran 285 tests`, OK)。
 
 ## 2026-12-02 13:04 HA切り戻し（フェイルバック）不全および外部公開502障害の本番復旧と恒久対策
 - **背景・原因**:

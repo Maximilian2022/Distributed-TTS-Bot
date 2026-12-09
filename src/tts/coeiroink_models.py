@@ -129,7 +129,11 @@ class CoeiroinkModelManager:
         installed_official_styles = 0
         installed_official_speakers = 0
 
-        self.model_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            self.model_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            # 状況表示は読み取り専用で完結させる (作成不可の環境でも未導入として返し 500 にしない)
+            logger.warning(f"COEIROINK model dir is not available ({self.model_dir}): {e}")
 
         for sp in official:
             prefix = sp["prefix"]
@@ -137,7 +141,7 @@ class CoeiroinkModelManager:
             expected_dir_name = f"{prefix}-{ver}"
             sp_dir = self.model_dir / expected_dir_name
 
-            if not sp_dir.exists():
+            if not sp_dir.exists() and self.model_dir.is_dir():
                 matching_dirs = [d for d in self.model_dir.iterdir() if d.is_dir() and d.name.startswith(prefix)]
                 if matching_dirs:
                     sp_dir = matching_dirs[0]
