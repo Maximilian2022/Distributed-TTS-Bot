@@ -263,7 +263,7 @@ AUTO_UPDATE_CHECK_INTERVAL = int(os.getenv("AUTO_UPDATE_CHECK_INTERVAL", "60"))
 try:
     from src.version import AGENT_VERSION
 except ImportError:
-    AGENT_VERSION = "3.15.2"
+    AGENT_VERSION = "3.15.3"
 # ハートビート経由の自動更新: 同一ノードでの再試行間隔 (秒) と、Master ドレイン後の推論排出待ち (秒)
 AUTO_UPDATE_COOLDOWN_SECONDS = 900
 AUTO_UPDATE_DRAIN_GRACE_SECONDS = 15
@@ -2258,8 +2258,12 @@ hosts allow = *
                         tmp_tar_path = Path(tf.name)
 
                     try:
-                        with tarfile.open(tmp_tar_path, "w") as tar:
-                            tar.add(str(model_path), arcname=clean_name)
+                        # 数 GB のモデルもあるため、tar 作成はイベントループを塞がないよう別スレッドで実行する
+                        def _build_tar() -> None:
+                            with tarfile.open(tmp_tar_path, "w") as tar:
+                                tar.add(str(model_path), arcname=clean_name)
+
+                        await asyncio.to_thread(_build_tar)
 
                         file_size = tmp_tar_path.stat().st_size
                         # Cloudflare Tunnel / WAN 経由は 1 リクエスト 100MB 上限があるため、50MB 単位の分割アップロードを使う
@@ -2279,7 +2283,12 @@ hosts allow = *
                                 headers=headers,
                                 timeout=aiohttp.ClientTimeout(total=600.0)
                             ) as resp:
-                                if resp.status in (200, 201, 202):
+                                if resp.status == 202:
+                                    # Master 側で同じモデルを同期中 (他 Worker からの取得など)。成功扱いにすると
+                                    # ハートビート毎に数 GB の tar 作成・送信を繰り返すため、一定時間再試行しない
+                                    logger.info(f"⏳ [ModelSync] Master 側でモデル {clean_name} を同期中のため、アップロードを見送ります。")
+                                    self._model_upload_cooldowns[clean_name] = time.time() + 600.0
+                                elif resp.status in (200, 201):
                                     logger.info(f"✅ [ModelSync] Master へのモデルPushアップロード完了: {clean_name} ({file_size / 1024 / 1024:.1f} MB)")
                                     self._model_upload_cooldowns.pop(clean_name, None)
                                 else:

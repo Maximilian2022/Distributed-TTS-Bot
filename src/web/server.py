@@ -5500,6 +5500,22 @@ class WebServer:
         self.tts_manager.unregister_ws_worker_node(node_id)
         return True
 
+    def _filter_models_for_worker_push(self, models_to_upload: List[str], master_pulls_directly: bool) -> List[str]:
+        """Worker に Push アップロードを指示するモデルを絞り込む。
+
+        - Master が既に取得中 (_syncing_models) のモデルは指示しない (全 Worker が同じ大容量モデルを重複送信するのを防ぐ)
+        - Master が直接 HTTP で Pull できる Worker には、Pull 失敗のクールダウン中を除き Push を指示しない
+        """
+        now = time.time()
+        result = []
+        for m in models_to_upload or []:
+            if m in self._syncing_models:
+                continue
+            if master_pulls_directly and now >= self._model_sync_cooldowns.get(m, 0):
+                continue
+            result.append(m)
+        return result
+
     def _compute_coeiroink_model_diff(
         self,
         worker_models_raw: Any,
@@ -5721,6 +5737,7 @@ class WebServer:
                 self._pull_missing_models_from_worker(str(ip), int(agent_port or 50030), models_to_upload),
                 name=f"pull_worker_models_{node_id}"
             )
+        models_to_upload = self._filter_models_for_worker_push(models_to_upload, bool(is_direct_reachable))
 
         mac = specs.get("recommended_max_concurrent", 1)
         pri = specs.get("recommended_priority", 2)
@@ -6044,7 +6061,8 @@ class WebServer:
             installed_models, installed_models_map
         )
         pull_target_ip = cand_ip or worker_ip
-        if models_to_upload and is_direct_reachable and pull_target_ip and pull_target_ip not in ("127.0.0.1", "localhost"):
+        master_pulls_directly = bool(is_direct_reachable and pull_target_ip and pull_target_ip not in ("127.0.0.1", "localhost"))
+        if models_to_upload and master_pulls_directly:
             now_ts = time.time()
             has_unsynced = any(
                 m not in self._syncing_models and (now_ts >= self._model_sync_cooldowns.get(m, 0))
@@ -6055,6 +6073,8 @@ class WebServer:
                     self._pull_missing_models_from_worker(pull_target_ip, cand_port, models_to_upload),
                     name=f"pull_worker_models_hb_{node_id}"
                 )
+
+        models_to_upload = self._filter_models_for_worker_push(models_to_upload, master_pulls_directly)
 
         hb_response = {
             "registered": True,

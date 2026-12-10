@@ -1,15 +1,21 @@
-"""COEIROINK モデル同期: バージョン付きフォルダ名 ("ameno-2.0.0" 等) の受け入れとパス安全性のテスト"""
+"""COEIROINK モデル同期: バージョン付きフォルダ名の受け入れ・パス安全性と、重複 Push 抑止のテスト"""
+import asyncio
 import json
 import os
 import tempfile
+import time
 import unittest
+from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+import aiohttp
+from aiohttp import web
 from aiohttp.test_utils import make_mocked_request
 
 from src.utils.security import is_safe_identifier, is_safe_model_name
 from src.web.server import WebServer
+from src.web.static import agent as agent_mod
 
 
 class TestIsSafeModelName(unittest.TestCase):
@@ -76,6 +82,86 @@ class TestModelDiffIncludesVersionedNames(unittest.TestCase):
             )
         self.assertEqual(to_pull, ["ameno-2.0.0"])
         self.assertEqual(to_upload, ["amitaro-10.0"])
+
+
+
+class TestWorkerPushFiltering(unittest.TestCase):
+    """Master が取得中・直接 Pull 可能なモデルを Worker に重複 Push させない"""
+
+    def _server(self):
+        server = WebServer.__new__(WebServer)
+        server._syncing_models = set()
+        server._model_sync_cooldowns = {}
+        return server
+
+    def test_master_syncing_model_is_never_requested(self):
+        server = self._server()
+        server._syncing_models.add("amitaro-10.0")
+        self.assertEqual(server._filter_models_for_worker_push(["amitaro-10.0", "x-1.0"], False), ["x-1.0"])
+
+    def test_direct_pull_suppresses_push_unless_pull_cooling_down(self):
+        server = self._server()
+        self.assertEqual(server._filter_models_for_worker_push(["amitaro-10.0"], True), [])
+        server._model_sync_cooldowns["amitaro-10.0"] = time.time() + 600
+        self.assertEqual(server._filter_models_for_worker_push(["amitaro-10.0"], True), ["amitaro-10.0"])
+
+    def test_unreachable_worker_is_asked_to_push(self):
+        self.assertEqual(self._server()._filter_models_for_worker_push(["amitaro-10.0"], False), ["amitaro-10.0"])
+
+
+class TestAgentUploadBacksOffWhenMasterSyncing(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        model = Path(self.tmp.name) / "amitaro-10.0"
+        model.mkdir()
+        (model / "metas.json").write_text("{}", encoding="utf-8")
+        (model / "model.bin").write_bytes(b"\x01" * 1024)
+        self.status = 202
+        self.posts = 0
+
+        async def upload(request):
+            self.posts += 1
+            await request.read()
+            return web.json_response({"status": "syncing"}, status=self.status)
+
+        app = web.Application()
+        app.router.add_post("/api/worker/models/upload/{name}", upload)
+        self.runner = web.AppRunner(app)
+        await self.runner.setup()
+        self.site = web.TCPSite(self.runner, "127.0.0.1", 0)
+        await self.site.start()
+        port = self.site._server.sockets[0].getsockname()[1]
+        self.url = f"http://127.0.0.1:{port}"
+
+        self.agent = agent_mod.WorkerAgent.__new__(agent_mod.WorkerAgent)
+        self.agent.ram_manager = SimpleNamespace(persistent_dir=Path(self.tmp.name))
+        self.agent._models_upload_lock = asyncio.Lock()
+        self.agent._model_upload_cooldowns = {}
+        self.agent._uploading_models = set()
+        self.session = aiohttp.ClientSession()
+        self.agent.get_session = AsyncMock(return_value=self.session)
+
+    async def asyncTearDown(self):
+        await self.session.close()
+        await self.runner.cleanup()
+        self.tmp.cleanup()
+
+    async def _upload(self):
+        with patch.object(agent_mod, "get_master_url", return_value=self.url):
+            await self.agent.upload_missing_models_to_master(["amitaro-10.0"])
+
+    async def test_202_sets_cooldown_and_suppresses_retry(self):
+        await self._upload()
+        self.assertEqual(self.posts, 1)
+        self.assertGreater(self.agent._model_upload_cooldowns.get("amitaro-10.0", 0), time.time())
+        await self._upload()
+        self.assertEqual(self.posts, 1)
+
+    async def test_200_clears_cooldown(self):
+        self.status = 200
+        await self._upload()
+        self.assertEqual(self.posts, 1)
+        self.assertNotIn("amitaro-10.0", self.agent._model_upload_cooldowns)
 
 
 if __name__ == "__main__":

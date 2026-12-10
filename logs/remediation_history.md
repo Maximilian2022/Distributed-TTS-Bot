@@ -11,6 +11,14 @@
   2. `src/web/server.py`: モデルの manifest / file / download / upload / chunked upload の各エンドポイント、Worker からの Pull、双方向差分計算 (`_compute_coeiroink_model_diff()`) のモデル名検証を `is_safe_model_name()` に置き換えた。
 - **検証**:
   - `tests/test_model_name_validation.py` (7件) を追加した。バージョン付き名の受け入れ、危険な名前の拒否、manifest エンドポイントの 200/400/404、差分計算への反映を確認した。サンドボックス隔離コンテナで全 292 件に合格した (`Ran 292 tests`, OK)。
+- **展開後に判明した副作用と追加対策 (Agent v3.15.3)**:
+  - **事象**: 修正を展開すると、Worker にだけあった 2.9GB のモデルが逆同期の対象になった。Master が 1 台の Worker から Pull を始めた一方、全 Worker にもハートビートのたびに Push を指示していた。Master は「同期中」として HTTP 202 を返していたが、Agent はこれを成功扱いにしてクールダウンを解除していた。その結果、各 Worker がハートビートのたびに 2.9GB の tar 作成と送信を繰り返し、約 20 分間で 80 回以上の送信が発生した。Master と同居する Worker のディスク書き込みで Master ホストの I/O が飽和し (IO pressure 約 70%)、Master の Pull 自体も 12KB/s まで低下した。Agent は tar をイベントループ上で同期的に作成していたため、作成中は応答できず、Master の直接到達性確認が失敗していた。読み上げの要求がほとんど無い時間帯で、隔離や読み上げの失敗は発生しなかった。
+  - **緊急対処**: 同一ホストの Worker が保有する同じモデルを Master のモデルディレクトリにコピーし (`metas.json` を最後に配置)、Master が保有済みと判定するようにした。Worker からの送信はすぐに止まり、I/O 負荷も解消し、Master の Pull もその後 3 分で完了した。
+  - **恒久対策**:
+    1. `src/web/server.py`: `_filter_models_for_worker_push()` を新設した。Master が取得中のモデルと、Master が直接 Pull できる Worker のモデル (Pull 失敗のクールダウン中を除く) を、Worker への Push 指示から除外する。登録応答とハートビート応答の両方に適用した。
+    2. `src/web/static/agent.py`: Push アップロードで HTTP 202 (Master 側で同期中) を受けたら、10 分間のクールダウンを設定するようにした。tar 作成は `asyncio.to_thread()` で別スレッドに移した。
+    3. `src/version.py`: `AGENT_VERSION` を `3.15.3` に更新した。
+  - **検証**: Push 指示の絞り込み (3件) と、Agent の 202 時のクールダウン・200 時の解除 (2件) のテストを追加した。サンドボックス隔離コンテナで全 297 件に合格した (`Ran 297 tests`, OK)。
 
 ## 2026-12-09 WS トンネル経由ノードの「LocalEngine 推論失敗・一時隔離」連続発生の原因特定と恒久対策 (Agent v3.15.2)
 - **事象**:
