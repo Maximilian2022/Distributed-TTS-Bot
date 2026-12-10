@@ -66,7 +66,7 @@ from src.tts.node_pool import (
 from src.tts.ws_node_adapter import WSWorkerNode
 from src.tts.protocols.worker_protocol import unpack_binary_chunk, HeartbeatMessage
 from src.utils.avatar_manager import get_avatar_path, has_avatar
-from src.utils.security import validate_safe_worker_ip, sanitize_worker_ip, validate_safe_path, is_safe_identifier, safe_json_for_html_script, sanitize_filename, is_private_or_local_ip
+from src.utils.security import validate_safe_worker_ip, sanitize_worker_ip, validate_safe_path, is_safe_identifier, is_safe_model_name, safe_json_for_html_script, sanitize_filename, is_private_or_local_ip
 from src.utils.system_info import get_host_system_info
 from .auth import DiscordAuth
 
@@ -5511,7 +5511,7 @@ class WebServer:
         - models_to_upload: Worker にあり Master に無いモデル名リスト (Worker が Master へ Push / Master が Pull)
         """
         master_map = node_pool.scan_local_coeiroink_models()
-        master_models = {str(k).strip() for k in master_map.keys() if k and is_safe_identifier(str(k).strip())}
+        master_models = {str(k).strip() for k in master_map.keys() if k and is_safe_model_name(str(k).strip())}
 
         if isinstance(worker_models_map_raw, dict) and worker_models_map_raw:
             register_dynamic_coeiroink_models(worker_models_map_raw)
@@ -5524,18 +5524,18 @@ class WebServer:
             register_dynamic_coeiroink_models(worker_models_raw)
             for k in worker_models_raw.keys():
                 k_str = str(k).strip()
-                if k_str and is_safe_identifier(k_str):
+                if k_str and is_safe_model_name(k_str):
                     worker_models.add(k_str)
         elif isinstance(worker_models_raw, (list, tuple, set)):
             for x in worker_models_raw:
                 x_str = str(x).strip()
-                if x_str and is_safe_identifier(x_str):
+                if x_str and is_safe_model_name(x_str):
                     worker_models.add(x_str)
 
         if isinstance(worker_models_map_raw, dict):
             for k in worker_models_map_raw.keys():
                 k_str = str(k).strip()
-                if k_str and is_safe_identifier(k_str):
+                if k_str and is_safe_model_name(k_str):
                     worker_models.add(k_str)
 
         models_to_pull = sorted(m for m in master_models if m not in worker_models)
@@ -6802,7 +6802,7 @@ class WebServer:
             return web.json_response({"error": "Unauthorized worker request"}, status=401)
         model_name = request.match_info.get("model_name", "")
         clean_model_name = sanitize_filename(model_name)
-        if not clean_model_name or not is_safe_identifier(clean_model_name):
+        if not clean_model_name or not is_safe_model_name(clean_model_name):
             return web.Response(text="Invalid model name", status=400)
 
         model_dir = Path(os.getenv("COEIROINK_MODEL_DIR", "/app/coeiroink_models")).resolve()
@@ -6824,7 +6824,7 @@ class WebServer:
         file_path_str = request.match_info.get("file_path", "")
 
         clean_model_name = sanitize_filename(model_name)
-        if not clean_model_name or not is_safe_identifier(clean_model_name):
+        if not clean_model_name or not is_safe_model_name(clean_model_name):
             return web.Response(text="Invalid model name", status=400)
 
         # パスセグメントを個別にサニタイズ (CWE-22 防護)
@@ -6911,7 +6911,7 @@ class WebServer:
         model_name = request.match_info.get("model_name", "")
         # 安全性チェック: パストラバーサル防止 (CWE-22)
         clean_model_name = sanitize_filename(model_name)
-        if not clean_model_name or not is_safe_identifier(clean_model_name):
+        if not clean_model_name or not is_safe_model_name(clean_model_name):
             return web.Response(text="Invalid model name", status=400)
 
         model_dir = Path(os.getenv("COEIROINK_MODEL_DIR", "/app/coeiroink_models")).resolve()
@@ -7052,7 +7052,7 @@ class WebServer:
         now = time.time()
         for raw_name in models_to_pull:
             clean_name = sanitize_filename(str(raw_name))
-            if not clean_name or not is_safe_identifier(clean_name):
+            if not clean_name or not is_safe_model_name(clean_name):
                 continue
             cooldown_until = self._model_sync_cooldowns.get(clean_name, 0)
             if now < cooldown_until:
@@ -7138,7 +7138,7 @@ class WebServer:
         if not self._verify_worker_auth(request):
             return web.json_response({"error": "Unauthorized worker request"}, status=401)
         clean = sanitize_filename(request.match_info.get("model_name", ""))
-        if not clean or not is_safe_identifier(clean):
+        if not clean or not is_safe_model_name(clean):
             return web.json_response({"error": "Invalid model name"}, status=400)
         try:
             body = await request.json()
@@ -7282,7 +7282,7 @@ class WebServer:
 
         model_name = request.match_info.get("model_name", "")
         clean_model_name = sanitize_filename(model_name)
-        if not clean_model_name or not is_safe_identifier(clean_model_name):
+        if not clean_model_name or not is_safe_model_name(clean_model_name):
             return web.json_response({"error": "Invalid model name"}, status=400)
 
         model_dir = Path(os.getenv("COEIROINK_MODEL_DIR", "/app/coeiroink_models")).resolve()

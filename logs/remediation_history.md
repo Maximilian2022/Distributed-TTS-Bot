@@ -1,3 +1,17 @@
+## 2026-12-10 COEIROINK モデル同期でバージョン付きモデル名が 400 拒否される不具合の修正
+- **事象**:
+  - Worker Agent の起動時のモデル同期で、`/api/worker/models/manifest/<name>` と `/api/worker/models/download/<name>` が、`ameno-2.0.0` のような名前に `.` を含むモデル (18 モデル中 14 モデル) で HTTP 400 (`Invalid model name`) を返していた。既存の Worker は全モデルを保有済みだったため読み上げへの影響は無かったが、該当モデルでは次の処理が動いていなかった。
+    - 新規 Worker への配布
+    - SHA-256 マニフェストによる破損検知と差分修復
+    - Worker にだけあるモデルの Master への逆同期
+- **原因**:
+  - Master 側のモデル名検証が汎用の `is_safe_identifier()` (英数字・`_`・`-` のみ許可) を使っていた。Worker Agent 側は `.` を許可しているため、両者の判定が食い違っていた。2026-10-22 の CodeQL 対応で検証を導入したときから続いていた。
+- **実施内容**:
+  1. `src/utils/security.py`: モデルフォルダ名専用の `is_safe_model_name()` を新設した。`.` を名前の途中でだけ許可し、先頭・末尾の `.`、`..`、パス区切り文字、129 文字以上は拒否する。ノード ID 等の汎用識別子の検証 (`is_safe_identifier()`) は変更していない。
+  2. `src/web/server.py`: モデルの manifest / file / download / upload / chunked upload の各エンドポイント、Worker からの Pull、双方向差分計算 (`_compute_coeiroink_model_diff()`) のモデル名検証を `is_safe_model_name()` に置き換えた。
+- **検証**:
+  - `tests/test_model_name_validation.py` (7件) を追加した。バージョン付き名の受け入れ、危険な名前の拒否、manifest エンドポイントの 200/400/404、差分計算への反映を確認した。サンドボックス隔離コンテナで全 292 件に合格した (`Ran 292 tests`, OK)。
+
 ## 2026-12-09 WS トンネル経由ノードの「LocalEngine 推論失敗・一時隔離」連続発生の原因特定と恒久対策 (Agent v3.15.2)
 - **事象**:
   - Windows (Docker Desktop) の GPU Worker で、`LocalEngine 推論失敗・一時隔離` の管理者 DM が繰り返し通知された。失敗した要求はフォールバック経路で合成されていたため読み上げは継続していたが、遅延とクラウドフォールバックが増えていた。

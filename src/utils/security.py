@@ -15,6 +15,9 @@ logger = logging.getLogger(__name__)
 
 # 英数字とハイフン・アンダースコアのみ許可する正規表現
 _SAFE_IDENTIFIER_RE = re.compile(r'^[a-zA-Z0-9_\-]+$')
+# COEIROINK モデルフォルダ名用 (例: "ameno-2.0.0")。英数字始まり・英数字終わりで、途中のみ "." を許可する
+_SAFE_MODEL_NAME_RE = re.compile(r'^[a-zA-Z0-9_\-](?:[a-zA-Z0-9_\-.]*[a-zA-Z0-9_\-])?$')
+_MAX_MODEL_NAME_LEN = 128
 _CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 
 
@@ -122,6 +125,19 @@ def is_safe_identifier(val: str) -> bool:
     if not val or not isinstance(val, str):
         return False
     return bool(_SAFE_IDENTIFIER_RE.match(val))
+
+
+def is_safe_model_name(val: str) -> bool:
+    """COEIROINK モデルフォルダ名の検証。
+
+    バージョン付きフォルダ名 ("ameno-2.0.0" 等) を扱うため is_safe_identifier と異なり "." を許可するが、
+    先頭・末尾の "." と ".." (パストラバーサル) は拒否し、パス区切り文字は一切含めない (CWE-22 防護)。
+    """
+    if not val or not isinstance(val, str) or len(val) > _MAX_MODEL_NAME_LEN:
+        return False
+    if ".." in val:
+        return False
+    return bool(_SAFE_MODEL_NAME_RE.match(val))
 
 
 def safe_json_for_html_script(data: Any) -> str:
