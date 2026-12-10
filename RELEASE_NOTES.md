@@ -1,4 +1,4 @@
-## 🚀 アップデート内容 (Master / Worker Agent v3.15.4)
+## 🚀 アップデート内容 (Master / Worker Agent v3.15.5)
 
 ### 🔧 GPU Worker の COEIROINK が初回推論で異常終了する問題を修正
 Docker Desktop for Windows (WSL2) の一部 GPU ドライバーでは、コンテナに `libcuda.so.1` しか公開されません。このため cuDNN が `libcuda.so` を開けず、COEIROINK が初回推論で異常終了していました。COEIROINK の起動スクリプトで、`libcuda.so` が無い環境に限り互換リンクを作るようにしました。`libcuda.so` が見える環境と CPU 版では何も変わりません。
@@ -9,5 +9,10 @@ GPU 版 COEIROINK は、エンジン起動後の初回推論だけ GPU の初期
 ### 🔇 読み上げる文字が無いメッセージを静かにスキップ
 記号・絵文字・空白だけのように読み上げる文字が無いメッセージで、空の音声の保存エラーと再生エラーが記録されていました。エラーとして扱わず、黙って飛ばすようにしました。
 
+### 🛡️ Worker 更新時の構成再適用を安全化
+- 構成の再適用 (エンジンコンテナの削除と再ビルド) の最中に、Watchdog がコンテナの消失と誤認し、再ビルド前の古いイメージからエンジンを復元してしまう不具合を修正しました。更新中は Watchdog がエンジンの監視と復元を止め、エンジン起動要求も受け付けません。
+- 旧 Agent は自分の Watchdog を止められないため、Master は旧 Agent をまず Agent のみ更新させ、新しい Agent に切り替わってから構成を再適用させます (段階更新)。
+- WebSocket トンネル経由の COEIROINK 合成で、必須パラメータ (`prePhonemeLength` / `postPhonemeLength` / `outputSamplingRate`) が欠けて HTTP 422 になる不具合を修正しました。
+
 ### 📦 適用方法
-Master を更新すると、各 Worker はハートビート相乗り自動更新で Agent v3.15.4 に更新されます。あわせて構成 (manifest `2026.12.11.1`) が再適用され、COEIROINK のコンテナが作り直されます。VC に誰もいないときに、1台ずつ順に更新されます。
+Master を更新すると、各 Worker はハートビート相乗り自動更新で Agent v3.15.5 に更新され、続けて構成 (manifest `2026.12.11.2`) が再適用されます。COEIROINK のコンテナは作り直されます。VC に誰もいないときに、1台ずつ順に更新されます。

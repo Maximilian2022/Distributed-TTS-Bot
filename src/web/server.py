@@ -139,9 +139,13 @@ class WebServer:
         self.workers_metrics_history: Dict[str, deque] = {}
         self.workers_latest_resources: Dict[str, Dict[str, Any]] = {}
         # Phase 4: ピギーバック自動更新 調停状態管理 (1台ずつドレイン・更新)
-        self.TARGET_MANIFEST_VERSION = "2026.12.11.1"
+        self.TARGET_MANIFEST_VERSION = "2026.12.11.2"
         self.PIGGYBACK_UPDATE_TIMEOUT = 900.0  # 15分タイムアウト
         self.PIGGYBACK_MIN_AGENT_VERSION = "3.12.0"  # update_available に対応した最初の Agent バージョン
+        # これより古い Agent は構成再適用 (エンジン削除→再ビルド) 中も Watchdog が止まらず、旧イメージから
+        # エンジンを復元してしまう。古い Agent にはまず Agent のみを更新させ、新 Agent で構成を再適用させる
+        self.FULL_RECONFIG_MIN_AGENT_VERSION = "3.15.5"
+        self._piggyback_stage = None
         self._piggyback_cooldown_until: Dict[str, float] = {}  # ホストIP -> 再許可可能になる時刻
         self._piggyback_updating_host: Optional[str] = None
         self._piggyback_updating_at: float = 0.0
@@ -5500,6 +5504,20 @@ class WebServer:
         self.tts_manager.unregister_ws_worker_node(node_id)
         return True
 
+    def _is_agent_only_update_stage(self, agent_version: str, need_agent: bool, need_full: bool) -> bool:
+        """段階更新の判定: 構成再適用を安全に行えない旧 Agent には、まず Agent のみを更新させる"""
+        return bool(
+            need_agent and need_full and agent_version
+            and _version_is_newer(self.FULL_RECONFIG_MIN_AGENT_VERSION, agent_version)
+        )
+
+    def _should_grant_full_stage(self, need_agent: bool, need_full: bool) -> bool:
+        """Agent のみの段階が完了し構成再適用が残っていれば、続けて構成再適用を許可する (段階を進める)"""
+        if self._piggyback_stage == "agent" and not need_agent and need_full:
+            self._piggyback_stage = "full"
+            return True
+        return False
+
     def _filter_models_for_worker_push(self, models_to_upload: List[str], master_pulls_directly: bool) -> List[str]:
         """Worker に Push アップロードを指示するモデルを絞り込む。
 
@@ -5998,11 +6016,13 @@ class WebServer:
 
         update_available = False
         target_agent_ver = AGENT_VERSION
-        target_manifest_ver = getattr(self, "TARGET_MANIFEST_VERSION", "2026.12.11.1")
+        target_manifest_ver = getattr(self, "TARGET_MANIFEST_VERSION", "2026.12.11.2")
         client_manifest = str(data.get("manifest_version") or "").strip()
         need_agent = bool(agent_version) and _version_is_newer(target_agent_ver, agent_version)
         need_full = bool(client_manifest) and client_manifest != target_manifest_ver
         needs_update = need_agent or need_full
+        agent_only_stage = self._is_agent_only_update_stage(agent_version, need_agent, need_full)
+        advertised_manifest_ver = client_manifest if agent_only_stage else target_manifest_ver
         # ハートビート相乗り更新に対応した Agent (v3.12.0 以降) のみが対象。
         # 旧 Agent は update_available を無視するため、許可しても更新されずドレインだけが続いてしまう (従来の毎時チェックに任せる)
         piggyback_capable = bool(agent_version) and not _version_is_newer(self.PIGGYBACK_MIN_AGENT_VERSION, agent_version)
@@ -6028,8 +6048,15 @@ class WebServer:
                     self._piggyback_updating_host = None
                     logger.info(f"✨ [Piggyback AutoUpdate] {worker_ip} の自動更新完了を確認しました (Agent: v{agent_version})。ドレインを解除します。")
             elif active_piggyback == worker_ip:
-                # 許可は単発発行 (再発行するとタイムアウトが延長され続けるため何もしない)。完了 or タイムアウトまで待つ
-                pass
+                if self._should_grant_full_stage(need_agent, need_full):
+                    # Agent のみの段階が完了した。ドレインを維持したまま、新 Agent に構成再適用の許可を続けて発行する
+                    self._piggyback_updating_at = now
+                    update_available = True
+                    logger.info(
+                        f"🚀 [Piggyback AutoUpdate] {worker_ip} の Agent 更新 (v{agent_version}) を確認。続けて構成再適用を許可します "
+                        f"(Manifest: {client_manifest or '-'} → {target_manifest_ver})。"
+                    )
+                # それ以外は許可は単発発行 (再発行するとタイムアウトが延長され続けるため何もしない)。完了 or タイムアウトまで待つ
             elif not piggyback_capable:
                 logger.debug(f"[Piggyback AutoUpdate] {worker_ip} は旧Agent(v{agent_version or '?'})のため従来の定期チェックで更新されます。")
             elif now < cooldowns.get(worker_ip, 0.0):
@@ -6051,6 +6078,7 @@ class WebServer:
                     DRAINING_HOSTS.add(worker_ip)
                     self._piggyback_updating_host = worker_ip
                     self._piggyback_updating_at = now
+                    self._piggyback_stage = "agent" if agent_only_stage else "full"
                     update_available = True
                     logger.info(
                         f"🚀 [Piggyback AutoUpdate] {worker_ip} に更新許可を発行 (Agent: {agent_version} → {target_agent_ver}, "
@@ -6082,8 +6110,8 @@ class WebServer:
             "any_human_in_vc": any_human,
             "update_available": update_available,
             "target_agent_version": target_agent_ver,
-            "target_manifest_version": target_manifest_ver,
-            "require_full": need_full,
+            "target_manifest_version": advertised_manifest_ver,
+            "require_full": need_full and not agent_only_stage,
             "is_direct_reachable": is_direct_reachable,
             "ws_tunnel_required": not is_direct_reachable,
             "models_to_pull": models_to_pull,

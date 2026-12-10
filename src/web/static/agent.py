@@ -263,7 +263,7 @@ AUTO_UPDATE_CHECK_INTERVAL = int(os.getenv("AUTO_UPDATE_CHECK_INTERVAL", "60"))
 try:
     from src.version import AGENT_VERSION
 except ImportError:
-    AGENT_VERSION = "3.15.4"
+    AGENT_VERSION = "3.15.5"
 # ハートビート経由の自動更新: 同一ノードでの再試行間隔 (秒) と、Master ドレイン後の推論排出待ち (秒)
 AUTO_UPDATE_COOLDOWN_SECONDS = 900
 AUTO_UPDATE_DRAIN_GRACE_SECONDS = 15
@@ -794,7 +794,11 @@ async def synthesize_local(
                 "speedScale": speed,
                 "volumeScale": volume,
                 "pitchScale": pitch,
-                "intonationScale": intonation
+                "intonationScale": intonation,
+                # COEIROINK v2 の /v1/synthesis はこれらが必須 (欠けると HTTP 422)
+                "prePhonemeLength": 0.1,
+                "postPhonemeLength": 0.1,
+                "outputSamplingRate": 24000,
             }
             status, body = await engine_request(
                 session, "POST", 50031, "/v1/synthesis",
@@ -1959,6 +1963,7 @@ hosts allow = *
             payload = {
                 "speakerUuid": target[0], "styleId": target[1], "text": "あ",
                 "speedScale": 1.0, "volumeScale": 1.0, "pitchScale": 0.0, "intonationScale": 1.0,
+                "prePhonemeLength": 0.1, "postPhonemeLength": 0.1, "outputSamplingRate": 24000,
             }
             status, body = await engine_request(
                 session, "POST", port, "/v1/synthesis",
@@ -2821,6 +2826,12 @@ hosts allow = *
         while True:
             try:
                 await asyncio.sleep(20)
+                if self._update_lock.locked():
+                    # 自己更新・構成再適用中はエンジンコンテナを意図的に削除・再ビルドしているため、
+                    # 「コンテナ消失」と誤認して --build 無しで旧イメージから復元したり、
+                    # 再ビルド中の compose ヘルパーを掃除したりしないよう監視を止める
+                    logger.debug("[Watchdog] アップデート実行中のためエンジン監視をスキップします。")
+                    continue
                 helper_gc_ticks += 1
                 if helper_gc_ticks >= 15:
                     helper_gc_ticks = 0
@@ -3946,6 +3957,9 @@ async def handle_engine_start(request: web.Request) -> web.Response:
             pass
     if eng not in ENGINES:
         return web.json_response({"error": f"Unknown engine: {eng}"}, status=400)
+    if agent._update_lock.locked():
+        # 構成再適用中に旧イメージからエンジンを作らないよう、更新完了まで起動要求は受け付けない
+        return web.json_response({"success": False, "engine": eng, "error": "アップデート実行中のためエンジンを起動できません。"}, status=409)
     ok = await agent.start_engine(eng)
     return web.json_response({"success": ok, "engine": eng})
 

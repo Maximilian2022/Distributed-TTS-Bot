@@ -14,6 +14,16 @@
 - **検証**:
   - 本番の該当 Worker の COEIROINK コンテナ内に、同じ互換リンクを手動で作成して合成した。異常終了せずに成功した (初回 25.7 秒、2 回目 0.14 秒)。このリンクは今回の構成更新でコンテナを再作成した時点で、恒久対策に置き換わる。
   - `tests/test_coeiroink_gpu_warmup_and_empty_text.py` (8件) を追加した。互換リンクの生成・非生成 (`libcuda.so.1` のみ、両方あり、CPU)、ウォームアップの起動ごと 1 回の実行・CPU Worker の除外・連続失敗時の抑止と解除、読み上げ不能テキストで保存せず `NothingToSpeakError` を出すことを確認した。サンドボックス隔離コンテナで全 305 件に合格した (`Ran 305 tests`, OK)。
+- **展開後に判明した不具合と追加対策 (Agent v3.15.5)**:
+  - **事象**: 最初に更新された Worker で、構成再適用後の COEIROINK コンテナに新しい起動スクリプトが入っていなかった。また、ウォームアップが HTTP 422 で 2 回失敗して停止した。残りの Worker は VC 利用中のため更新待ちで、影響はなかった。
+  - **原因**:
+    1. 構成再適用は、エンジンコンテナを削除してから `docker compose up -d --build` を実行する。その間に Agent の Watchdog がコンテナの消失を検知し、`--build` 無しの `docker compose up -d <service>` で 3 エンジンを並行して復元した。再ビルド側の compose は rc=137 で失敗し、コンテナは旧イメージ (旧 `entrypoint.sh`) から作られた。Watchdog も `/engine/start` も、更新ロック (`_update_lock`) を確認していなかった。
+    2. 自己更新は新しい `agent.py` を書き込んだあと、稼働中の旧プロセスのまま構成を再適用して再起動する。そのため、Agent と構成を同時に更新すると、1 の修正が入る前の Watchdog のまま再適用が走る。
+    3. ウォームアップと WebSocket トンネル経由の合成 (`synthesize_local()`) の COEIROINK ペイロードに、v2 API の必須項目 `prePhonemeLength` / `postPhonemeLength` / `outputSamplingRate` が無かった (トンネル経由の欠落は以前から)。テストの擬似エンジンが必須項目を検査していなかったため見逃した。
+  - **対策**:
+    1. `src/web/static/agent.py`: Watchdog は更新ロック中、エンジンの監視・復元と compose ヘルパーの掃除を止める。`/engine/start` は更新ロック中に HTTP 409 を返す。COEIROINK ペイロードに必須項目を追加した。`AGENT_VERSION` を `3.15.5` に更新した。
+    2. `src/web/server.py`: 段階更新を導入した。`FULL_RECONFIG_MIN_AGENT_VERSION` (3.15.5) より古い Agent が Agent と構成の両方の更新を必要とする場合、まず構成を据え置いた目標 (`target_manifest_version` = 現在値) を返して Agent のみを更新させる。新しい Agent の更新完了を確認したら、ドレインを維持したまま構成再適用の許可を続けて発行する。`TARGET_MANIFEST_VERSION` を `2026.12.11.2` に更新し、最初の Worker でも再ビルドをやり直させる。
+  - **検証**: 擬似 COEIROINK に必須項目の検査を加えた。トンネル経由のペイロードの必須項目、更新中の `/engine/start` 拒否、段階更新の判定と構成再適用許可の 1 回だけの発行のテストを追加した。サンドボックス隔離コンテナで全 309 件に合格した (`Ran 309 tests`, OK)。
 
 ## 2026-12-10 COEIROINK モデル同期でバージョン付きモデル名が 400 拒否される不具合の修正
 - **事象**:

@@ -17,8 +17,14 @@ from aiohttp import web
 from src.tts.base import NothingToSpeakError, TTSError
 from src.tts.manager import TTSManager
 from src.web.static import agent as agent_mod
+from src.web.server import WebServer
 
 REPO = Path(__file__).resolve().parent.parent
+# COEIROINK v2 の /v1/synthesis 必須フィールド (欠けると HTTP 422)
+COEIROINK_REQUIRED = (
+    "speakerUuid", "styleId", "text", "speedScale", "volumeScale", "pitchScale", "intonationScale",
+    "prePhonemeLength", "postPhonemeLength", "outputSamplingRate",
+)
 
 
 def _manifest_entrypoint() -> str:
@@ -106,7 +112,11 @@ class TestCoeiroinkGpuWarmup(unittest.IsolatedAsyncioTestCase):
             ])
 
         async def synthesis(request):
-            self.synth_calls.append(await request.json())
+            body = await request.json()
+            self.synth_calls.append(body)
+            missing = [k for k in COEIROINK_REQUIRED if k not in body]
+            if missing:
+                return web.json_response({"detail": [{"loc": ["body", k], "msg": "field required"} for k in missing]}, status=422)
             return web.Response(status=self.synth_status, body=b"RIFFwav")
 
         app = web.Application()
@@ -177,6 +187,64 @@ class TestCoeiroinkGpuWarmup(unittest.IsolatedAsyncioTestCase):
         await self._tick("c")
         self.assertEqual(len(self.synth_calls), 3)
         self.assertEqual(self.agent._coeiroink_warmup_failures, 0)
+
+
+class TestTunnelSynthesisPayload(unittest.IsolatedAsyncioTestCase):
+    async def test_coeiroink_tunnel_payload_has_required_fields(self):
+        captured = {}
+
+        async def fake_engine_request(session, method, port, path, *, timeout, params=None, json_body=None):
+            captured.update(json_body or {})
+            return 200, b"RIFFwav"
+
+        with patch.object(agent_mod, "engine_request", side_effect=fake_engine_request):
+            out = await agent_mod.synthesize_local("coeiroink", 0, "テスト", speaker_uuid="u1", style_id=3)
+        self.assertEqual(out, b"RIFFwav")
+        for k in COEIROINK_REQUIRED:
+            self.assertIn(k, captured, k)
+
+
+class TestEngineControlDuringUpdate(unittest.IsolatedAsyncioTestCase):
+    async def test_engine_start_is_rejected_while_updating(self):
+        from aiohttp.test_utils import make_mocked_request
+        agent = agent_mod.WorkerAgent.__new__(agent_mod.WorkerAgent)
+        agent._update_lock = asyncio.Lock()
+        agent.start_engine = AsyncMock(return_value=True)
+        app = web.Application()
+        app["agent"] = agent
+        req = make_mocked_request("POST", "/engine/start?engine=coeiroink", app=app)
+        async with agent._update_lock:
+            resp = await agent_mod.handle_engine_start(req)
+        self.assertEqual(resp.status, 409)
+        agent.start_engine.assert_not_called()
+        resp = await agent_mod.handle_engine_start(make_mocked_request("POST", "/engine/start?engine=coeiroink", app=app))
+        self.assertEqual(resp.status, 200)
+        agent.start_engine.assert_awaited_once_with("coeiroink")
+
+
+class TestStagedPiggybackUpdate(unittest.TestCase):
+    """旧 Agent には Agent のみを先に更新させ、新 Agent で構成を再適用させる"""
+
+    def _server(self):
+        server = WebServer.__new__(WebServer)
+        server.FULL_RECONFIG_MIN_AGENT_VERSION = "3.15.5"
+        server._piggyback_stage = None
+        return server
+
+    def test_old_agent_needing_both_gets_agent_only_stage(self):
+        server = self._server()
+        self.assertTrue(server._is_agent_only_update_stage("3.15.3", True, True))
+        self.assertFalse(server._is_agent_only_update_stage("3.15.5", False, True))  # 新 Agent は構成再適用できる
+        self.assertFalse(server._is_agent_only_update_stage("3.15.3", True, False))  # 構成変更が無ければ通常の Agent 更新
+        self.assertFalse(server._is_agent_only_update_stage("", True, True))
+
+    def test_full_stage_is_granted_once_after_agent_stage(self):
+        server = self._server()
+        server._piggyback_stage = "agent"
+        self.assertFalse(server._should_grant_full_stage(True, True))  # Agent 更新がまだ終わっていない
+        self.assertTrue(server._should_grant_full_stage(False, True))
+        self.assertEqual(server._piggyback_stage, "full")
+        self.assertFalse(server._should_grant_full_stage(False, True))  # 許可は 1 回だけ
 
 
 class TestNothingToSpeak(unittest.IsolatedAsyncioTestCase):
