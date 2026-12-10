@@ -263,7 +263,7 @@ AUTO_UPDATE_CHECK_INTERVAL = int(os.getenv("AUTO_UPDATE_CHECK_INTERVAL", "60"))
 try:
     from src.version import AGENT_VERSION
 except ImportError:
-    AGENT_VERSION = "3.15.3"
+    AGENT_VERSION = "3.15.4"
 # ハートビート経由の自動更新: 同一ノードでの再試行間隔 (秒) と、Master ドレイン後の推論排出待ち (秒)
 AUTO_UPDATE_COOLDOWN_SECONDS = 900
 AUTO_UPDATE_DRAIN_GRACE_SECONDS = 15
@@ -1713,6 +1713,19 @@ def is_container_existing(container_name: str) -> bool:
     return True
 
 
+def get_container_started_at(container_name: str) -> str:
+    """コンテナの State.StartedAt (起動のたびに変わる) を取得。取得できなければ空文字"""
+    if docker_api.is_available():
+        data = docker_api.inspect_container(container_name)
+        if not data:
+            return ""
+        return str(data.get("State", {}).get("StartedAt") or "")
+    code, out = run_docker_cmd("inspect", "-f", "{{.State.StartedAt}}", container_name)
+    if code != 0:
+        return ""
+    return out.strip()
+
+
 def get_container_status(container_name: str) -> str:
     """コンテナのState.Status (running, restarting, exited, not_found等) を取得"""
     if docker_api.is_available():
@@ -1739,6 +1752,11 @@ class WorkerAgent:
         self._last_resource_usage: Dict[str, Any] = {}
         self._last_resource_time: float = 0.0
         self._starting_engines: set = set()  # 起動処理中のエンジン（停止割り込み保護用）
+        # GPU 版 COEIROINK の初回推論ウォームアップ (コンテナ起動ごとに 1 回。初回は GPU 初期化で 20 秒超かかる)
+        self._coeiroink_warmed_started_at: str = ""
+        self._coeiroink_warmup_task: Optional[asyncio.Task] = None
+        self._coeiroink_warmup_failures: int = 0
+        self._coeiroink_warmup_last_failure: float = 0.0
         self.engine_healthy: Dict[str, bool] = {k: True for k in ENGINES}  # 直近ヘルスプローブ結果
         self.engine_fail_count: Dict[str, int] = {k: 0 for k in ENGINES}   # 連続失敗カウンタ (3回で再起動)
         self.engine_restart_count: Dict[str, int] = {k: 0 for k in ENGINES} # 連続再起動カウンタ (2回でLevel-2クリーン再作成)
@@ -1890,6 +1908,76 @@ hosts allow = *
             logger.info(f"✅ 内蔵 rsync サーバーがポート {RSYNC_PORT} で稼働開始しました。")
         except Exception as e:
             logger.warning(f"⚠️ rsync デーモンの起動に失敗しました: {e}")
+
+    COEIROINK_WARMUP_TIMEOUT = 120.0
+    COEIROINK_WARMUP_MAX_FAILURES = 2
+    COEIROINK_WARMUP_FAILURE_BACKOFF = 3600.0
+
+    def _maybe_schedule_coeiroink_warmup(self) -> None:
+        """GPU 版 COEIROINK のコンテナが新しく起動していたら、初回推論ウォームアップを 1 回だけ予約する。
+
+        GPU 版は起動後の初回推論で CUDA 初期化が走り 20 秒以上かかるため、Master 側の合成タイムアウト (15 秒) に
+        掛かって隔離される。ホスト再起動・クラッシュ後の自動再起動・オンデマンド起動のいずれでも検知できるよう、
+        コンテナの StartedAt が変わったことを契機にする。連続失敗時はクラッシュループを招かないよう一定時間止める。
+        """
+        if not self.specs.get("gpu"):
+            return
+        task = self._coeiroink_warmup_task
+        if task is not None and not task.done():
+            return
+        if (self._coeiroink_warmup_failures >= self.COEIROINK_WARMUP_MAX_FAILURES
+                and time.time() - self._coeiroink_warmup_last_failure < self.COEIROINK_WARMUP_FAILURE_BACKOFF):
+            return
+        started_at = get_container_started_at(ENGINES["coeiroink"]["container_name"])
+        if not started_at or started_at == self._coeiroink_warmed_started_at:
+            return
+        self._coeiroink_warmup_task = asyncio.create_task(self.warmup_coeiroink_engine(started_at))
+
+    async def warmup_coeiroink_engine(self, started_at: str) -> bool:
+        """COEIROINK に短い合成を 1 回投げて GPU 初期化と話者モデルのロードを済ませる"""
+        port = ENGINES["coeiroink"]["port"]
+        t0 = time.time()
+        try:
+            session = await self.get_session()
+            status, body = await engine_request(
+                session, "GET", port, "/v1/speakers", timeout=aiohttp.ClientTimeout(total=20.0),
+            )
+            if status != 200:
+                raise RuntimeError(f"/v1/speakers HTTP {status}")
+            target = None
+            for spk in json.loads(body) or []:
+                for style in spk.get("styles") or []:
+                    if spk.get("speakerUuid") and style.get("styleId") is not None:
+                        target = (spk["speakerUuid"], style["styleId"], spk.get("speakerName", ""))
+                        break
+                if target:
+                    break
+            if not target:
+                # 話者が 1 人も居なければ温める対象が無い (このコンテナでは再試行しない)
+                self._coeiroink_warmed_started_at = started_at
+                return False
+            payload = {
+                "speakerUuid": target[0], "styleId": target[1], "text": "あ",
+                "speedScale": 1.0, "volumeScale": 1.0, "pitchScale": 0.0, "intonationScale": 1.0,
+            }
+            status, body = await engine_request(
+                session, "POST", port, "/v1/synthesis",
+                timeout=aiohttp.ClientTimeout(total=self.COEIROINK_WARMUP_TIMEOUT), json_body=payload,
+            )
+            if status != 200:
+                raise RuntimeError(f"/v1/synthesis HTTP {status}: {body[:200].decode('utf-8', 'replace')}")
+            self._coeiroink_warmed_started_at = started_at
+            self._coeiroink_warmup_failures = 0
+            logger.info(f"🔥 [Warmup] COEIROINK (GPU) の初回推論ウォームアップが完了しました ({time.time() - t0:.1f}s, 話者={target[2]})。")
+            return True
+        except Exception as e:
+            self._coeiroink_warmup_failures += 1
+            self._coeiroink_warmup_last_failure = time.time()
+            logger.warning(
+                f"⚠️ [Warmup] COEIROINK (GPU) のウォームアップに失敗しました "
+                f"({self._coeiroink_warmup_failures}/{self.COEIROINK_WARMUP_MAX_FAILURES}回目, {time.time() - t0:.1f}s): {type(e).__name__}: {e}"
+            )
+            return False
 
     async def start_engine(self, engine_name: str) -> bool:
         """指定エンジンのコンテナを起動し、ヘルスチェック通過を待機"""
@@ -2801,6 +2889,8 @@ hosts allow = *
                         self.engine_healthy[eng] = True
                         self.engine_fail_count[eng] = 0
                         self.engine_restart_count[eng] = 0
+                        if eng == "coeiroink":
+                            self._maybe_schedule_coeiroink_warmup()
                     else:
                         if in_startup_grace:
                             logger.debug(f"⏳ [Watchdog] '{eng}' ({cname}) は起動初期化中です (Startup Grace Period)。")

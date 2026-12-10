@@ -16,7 +16,7 @@ from src.utils.text_cleaner import TextCleaner, TextChunk
 from src.utils.async_task import safe_create_task
 from src.utils.latency_profiler import latency_profiler
 from src.utils.alert_service import alert_service, CATEGORY_MASTER_ENGINE, SEVERITY_WARNING, SEVERITY_CRITICAL
-from .base import BaseTTSClient, RateLimitError, TTSConnectionError, TTSError
+from .base import BaseTTSClient, NothingToSpeakError, RateLimitError, TTSConnectionError, TTSError
 from .azure_tts import AzureTTSClient
 from .google_tts import GoogleTTSClient
 from .voicevox_tts import VoicevoxTTSClient
@@ -1586,6 +1586,10 @@ class TTSManager:
                 speaker_id=speaker_id
             )
 
+        if not chunks:
+            # 記号・絵文字・空白のみ等で読み上げる文字が無い (空 WAV を作って保存エラーにしない)
+            raise NothingToSpeakError(f"No speakable text: {text[:30]!r}")
+
         voice_cfg = self.config.voices.get(speaker_id)
         speaker_name = voice_cfg.name if voice_cfg else speaker_id
 
@@ -1751,7 +1755,10 @@ class TTSManager:
         }
 
         # 5. インメモリWAV連結 (無音ギャップ自動挿入)
-        valid_wavs = [w for w in chunk_results if w is not None]
+        valid_wavs = [w for w in chunk_results if w]
+        if not valid_wavs:
+            # チャンク合成は有効音声か例外のどちらかを返すため、ここに来るのは空キャッシュ等の異常のみ
+            raise TTSError(f"No valid audio for any chunk (corrupted chunk cache?): {text[:30]!r}")
         pause_durations = [chunk.pause_after_ms for chunk in chunks]
         final_wav_bytes = self.concatenate_wavs(valid_wavs, pause_durations)
 

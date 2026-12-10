@@ -139,7 +139,7 @@ class WebServer:
         self.workers_metrics_history: Dict[str, deque] = {}
         self.workers_latest_resources: Dict[str, Dict[str, Any]] = {}
         # Phase 4: ピギーバック自動更新 調停状態管理 (1台ずつドレイン・更新)
-        self.TARGET_MANIFEST_VERSION = "2026.10.03.1"
+        self.TARGET_MANIFEST_VERSION = "2026.12.11.1"
         self.PIGGYBACK_UPDATE_TIMEOUT = 900.0  # 15分タイムアウト
         self.PIGGYBACK_MIN_AGENT_VERSION = "3.12.0"  # update_available に対応した最初の Agent バージョン
         self._piggyback_cooldown_until: Dict[str, float] = {}  # ホストIP -> 再許可可能になる時刻
@@ -5998,7 +5998,7 @@ class WebServer:
 
         update_available = False
         target_agent_ver = AGENT_VERSION
-        target_manifest_ver = getattr(self, "TARGET_MANIFEST_VERSION", "2026.10.03.1")
+        target_manifest_ver = getattr(self, "TARGET_MANIFEST_VERSION", "2026.12.11.1")
         client_manifest = str(data.get("manifest_version") or "").strip()
         need_agent = bool(agent_version) and _version_is_newer(target_agent_ver, agent_version)
         need_full = bool(client_manifest) and client_manifest != target_manifest_ver
@@ -6713,6 +6713,17 @@ class WebServer:
                         "echo \"Found COEIROINK directory: $DIR\"\n"
                         "cd \"$DIR/engine\"\n"
                         "export LD_LIBRARY_PATH=\"$DIR/engine:$DIR/engine/torch/lib:/usr/local/cuda/lib64:$LD_LIBRARY_PATH\"\n"
+                        "# WSL2 (Docker Desktop for Windows) の一部 GPU ドライバーは libcuda.so.1 しか公開せず、\n"
+                        "# cuDNN が無印の libcuda.so を開けずに初回推論で異常終了するため互換リンクを用意する\n"
+                        "if ! ldconfig -p 2>/dev/null | grep -q \"libcuda\\.so \"; then\n"
+                        "  CUDA_SO1=$(ldconfig -p 2>/dev/null | grep -m1 \"libcuda\\.so\\.1 \" | sed \"s/.*=> //\")\n"
+                        "  if [ -n \"$CUDA_SO1\" ]; then\n"
+                        "    mkdir -p /opt/cuda-compat\n"
+                        "    ln -sf \"$CUDA_SO1\" /opt/cuda-compat/libcuda.so\n"
+                        "    export LD_LIBRARY_PATH=\"/opt/cuda-compat:$LD_LIBRARY_PATH\"\n"
+                        "    echo \"libcuda.so compat link -> $CUDA_SO1\"\n"
+                        "  fi\n"
+                        "fi\n"
                         "socat TCP-LISTEN:50031,fork,reuseaddr TCP:127.0.0.1:50032 &\n"
                         "SOCAT_PID=$!\n"
                         "\"$DIR/engine/engine\" &\n"

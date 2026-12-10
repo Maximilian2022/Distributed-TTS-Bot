@@ -1,3 +1,20 @@
+## 2026-12-11 GPU Worker の COEIROINK 初回推論の異常終了・タイムアウト隔離と、読み上げ不能テキストのエラー記録の修正 (Agent v3.15.4)
+- **事象**:
+  1. Windows (Docker Desktop) の GPU Worker で、Speculative Prewarm による COEIROINK 合成が 2 台とも 15 秒で時間切れになった。ノードが一時隔離され、`COEIROINK 推論失敗・一時隔離` の管理者 DM が通知された。読み上げはクラウドへのフォールバックで継続した。
+  2. 片方の Worker では、COEIROINK エンジンが `Could not load library libcudnn_cnn_infer.so.8. Error: libcuda.so: cannot open shared object file` を出して異常終了 (core dumped) し、コンテナが自動再起動していた。
+  3. 読み上げる文字が無いメッセージで、`Refusing to save corrupted or silent audio ... Audio too small (0 bytes ...)` と `Error synthesizing/playing audio` が ERROR として記録されていた。
+- **原因**:
+  1. **libcuda 互換性**: WSL2 の一部 GPU ドライバーでは、コンテナに `libcuda.so.1` しか公開されない (ドライバーストア配下のパス)。cuDNN 8 は無印の `libcuda.so` を dlopen するため、初回の畳み込み推論で異常終了していた。`libcuda.so` も公開されている Worker では発生しない。
+  2. **初回推論の GPU 初期化**: GPU 版 COEIROINK は、エンジン起動後の初回推論で CUDA 初期化と話者モデルのロードが重なり、20〜26 秒かかる (2 回目以降は 0.1〜0.8 秒)。Master の COEIROINK 合成タイムアウト (15 秒) を超えていた。GPU Worker の COEIROINK は利用頻度が低く、エンジン起動後に最初に来た要求が毎回これに当たっていた。
+  3. **空チャンク**: `!!`、`…`、絵文字のみ、全角空白のみ等のテキストは、`TextCleaner.split_into_chunks_async()` が 0 チャンクを返す。`get_audio_path()` は 0 個の音声を連結した空 WAV をキャッシュに保存しようとして弾かれ、例外になっていた。
+- **実施内容**:
+  1. `src/web/server.py` (Worker 構成マニフェストの COEIROINK `entrypoint_sh`)、`src/web/static/setup-worker.sh`、`src/web/static/setup-worker.ps1`: `ldconfig` で `libcuda.so` が解決できず `libcuda.so.1` だけが見える場合に、`/opt/cuda-compat/libcuda.so` へ互換リンクを作り、`LD_LIBRARY_PATH` の先頭に追加するようにした。`TARGET_MANIFEST_VERSION` を `2026.12.11.1` に更新し、相乗り自動更新で COEIROINK コンテナを再ビルドさせる (ダウンロード層はビルドキャッシュを再利用)。
+  2. `src/web/static/agent.py`: Watchdog が COEIROINK の健全性を確認するたびにコンテナの `State.StartedAt` を確認し、GPU Worker で新しい起動を検知したら、短い合成を 1 回行うウォームアップを予約するようにした (`_maybe_schedule_coeiroink_warmup()` / `warmup_coeiroink_engine()`、タイムアウト 120 秒)。2 回連続で失敗したら 1 時間は試さず、クラッシュループを防ぐ。`AGENT_VERSION` を `3.15.4` に更新した。
+  3. `src/tts/base.py` / `src/tts/manager.py` / `src/cogs/vc_handler.py`: `NothingToSpeakError` を新設した。`get_audio_path()` は 0 チャンクのときにこれを出し、空 WAV を保存しない。再生ループではこれを debug ログでスキップする。チャンクがあるのに有効な音声が 1 つも無い場合 (空キャッシュ等の異常) は、従来どおりエラーとする。
+- **検証**:
+  - 本番の該当 Worker の COEIROINK コンテナ内に、同じ互換リンクを手動で作成して合成した。異常終了せずに成功した (初回 25.7 秒、2 回目 0.14 秒)。このリンクは今回の構成更新でコンテナを再作成した時点で、恒久対策に置き換わる。
+  - `tests/test_coeiroink_gpu_warmup_and_empty_text.py` (8件) を追加した。互換リンクの生成・非生成 (`libcuda.so.1` のみ、両方あり、CPU)、ウォームアップの起動ごと 1 回の実行・CPU Worker の除外・連続失敗時の抑止と解除、読み上げ不能テキストで保存せず `NothingToSpeakError` を出すことを確認した。サンドボックス隔離コンテナで全 305 件に合格した (`Ran 305 tests`, OK)。
+
 ## 2026-12-10 COEIROINK モデル同期でバージョン付きモデル名が 400 拒否される不具合の修正
 - **事象**:
   - Worker Agent の起動時のモデル同期で、`/api/worker/models/manifest/<name>` と `/api/worker/models/download/<name>` が、`ameno-2.0.0` のような名前に `.` を含むモデル (18 モデル中 14 モデル) で HTTP 400 (`Invalid model name`) を返していた。既存の Worker は全モデルを保有済みだったため読み上げへの影響は無かったが、該当モデルでは次の処理が動いていなかった。

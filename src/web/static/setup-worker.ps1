@@ -231,6 +231,15 @@ set -e
 DIR=`$(ls -d /opt/coeiroink/COEIROINK_LINUX_* | head -n 1)
 cd "`$DIR/engine"
 export LD_LIBRARY_PATH="`$DIR/engine:`$DIR/engine/torch/lib:/usr/local/cuda/lib64:`$LD_LIBRARY_PATH"
+# WSL2 の一部 GPU ドライバーは libcuda.so.1 しか公開せず cuDNN が初回推論で異常終了するため互換リンクを用意する
+if ! ldconfig -p 2>/dev/null | grep -q "libcuda\.so "; then
+  CUDA_SO1=`$(ldconfig -p 2>/dev/null | grep -m1 "libcuda\.so\.1 " | sed "s/.*=> //")
+  if [ -n "`$CUDA_SO1" ]; then
+    mkdir -p /opt/cuda-compat
+    ln -sf "`$CUDA_SO1" /opt/cuda-compat/libcuda.so
+    export LD_LIBRARY_PATH="/opt/cuda-compat:`$LD_LIBRARY_PATH"
+  fi
+fi
 socat TCP-LISTEN:50031,fork,reuseaddr TCP:127.0.0.1:50032 &
 exec "`$DIR/engine/engine"
 "@ -replace "`r`n", "`n"

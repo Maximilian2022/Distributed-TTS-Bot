@@ -16,6 +16,7 @@ from src.config import AppConfig
 from src.database import Database
 from src.cache_manager import CacheManager
 from src.tts.manager import TTSManager
+from src.tts.base import NothingToSpeakError
 from src.utils.text_cleaner import TextCleaner
 from src.utils.deduplicator import Deduplicator
 from src.utils.async_task import safe_create_task
@@ -1683,6 +1684,8 @@ class VCHandlerCog(commands.Cog):
 
                 except asyncio.CancelledError:
                     raise
+                except NothingToSpeakError as e:
+                    logger.debug(f"Skipping message with nothing to speak in guild {guild.id}: {e}")
                 except Exception as e:
                     logger.error(f"Error synthesizing/playing audio in guild {guild.id}: {e}")
                 finally:

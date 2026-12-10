@@ -12,6 +12,10 @@ class TTSConnectionError(TTSError):
     """TTS接続エラー・タイムアウト"""
     pass
 
+class NothingToSpeakError(TTSError):
+    """読み上げ可能な文字が無いテキスト (記号・絵文字・空白のみ等)。無音が正しい結果なのでエラー扱いしない"""
+    pass
+
 # 後方互換用エイリアス
 ConnectionError = TTSConnectionError
 
