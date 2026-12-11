@@ -150,6 +150,7 @@ class SQLitePool:
 VOLUNTEER_TOKEN_PREFIX = "vt_"  # 個人トークンの接頭辞 (共有ワーカートークンと区別する)
 CLUSTER_WORKER_TOKEN_PREFIX = "cwtok_"  # クラスタWorker登録用トークン (所有者紐づけ)
 STANDBY_HA_TOKEN_PREFIX = "hatok_"      # Manager Standby (Slave) 登録用トークン (所有者紐づけ)
+WEBHOOK_TOKEN_PREFIX = "whk_"           # 外部 Webhook (VC 読み上げ) 用トークン
 MAX_SILENCE_MIN_SECONDS = 1.0
 MAX_SILENCE_MAX_SECONDS = 2.5
 MAX_SILENCE_DEFAULT_SECONDS = 1.5
@@ -709,6 +710,22 @@ class Database:
                 )
             """)
             await db.execute("CREATE INDEX IF NOT EXISTS idx_node_setup_tokens_lookup ON node_setup_tokens(token_type, discord_user_id, revoked_at);")
+
+            # 外部 Webhook (受け付けた文を指定 VC で読み上げ)。トークン本体は保存せず SHA-256 のみ
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS guild_webhooks (
+                    webhook_id TEXT PRIMARY KEY,
+                    token_hash TEXT NOT NULL,
+                    guild_id INTEGER NOT NULL,
+                    voice_channel_id INTEGER NOT NULL,
+                    name TEXT DEFAULT '',
+                    speaker_id TEXT DEFAULT '',
+                    created_by INTEGER DEFAULT 0,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    last_used_at TIMESTAMP
+                )
+            """)
+            await db.execute("CREATE INDEX IF NOT EXISTS idx_guild_webhooks_guild ON guild_webhooks(guild_id);")
 
             # 10. スキーママイグレーション管理テーブル
             await db.execute("""
@@ -3419,6 +3436,98 @@ class Database:
                     device_name=excluded.device_name, last_seen=CURRENT_TIMESTAMP
             """, (node_id, token_id, int(discord_user_id), str(owner_name)[:100], str(device_name)[:100]))
             await db.commit()
+
+    # --- 外部 Webhook (受け付けた文を指定 VC で読み上げ) ---
+
+    _WEBHOOK_COLUMNS = "webhook_id, guild_id, voice_channel_id, name, speaker_id, created_by, created_at, last_used_at"
+
+    @staticmethod
+    def _new_webhook_token() -> Tuple[str, str]:
+        token = WEBHOOK_TOKEN_PREFIX + secrets.token_urlsafe(32)
+        return token, hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+    async def create_guild_webhook(
+        self, guild_id: int, voice_channel_id: int, name: str, speaker_id: str, created_by: int
+    ) -> Tuple[Dict[str, Any], str]:
+        """Webhook を発行 (戻り値: webhook 情報, トークン)。トークン本体は返却時のみで DB には保存しない"""
+        webhook_id = secrets.token_hex(8)
+        token, token_hash = self._new_webhook_token()
+        async with self.get_connection() as db:
+            await db.execute(
+                "INSERT INTO guild_webhooks (webhook_id, token_hash, guild_id, voice_channel_id, name, speaker_id, created_by) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (webhook_id, token_hash, int(guild_id), int(voice_channel_id), str(name)[:50], str(speaker_id or "")[:100], int(created_by)),
+            )
+            await db.commit()
+        hook = await self.get_guild_webhook(webhook_id)
+        return hook or {"webhook_id": webhook_id}, token
+
+    async def get_guild_webhook(self, webhook_id: str) -> Optional[Dict[str, Any]]:
+        async with self.get_connection() as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                f"SELECT {self._WEBHOOK_COLUMNS} FROM guild_webhooks WHERE webhook_id = ?", (str(webhook_id),)
+            ) as cur:
+                row = await cur.fetchone()
+        return dict(row) if row else None
+
+    async def list_guild_webhooks(self, guild_id: int) -> List[Dict[str, Any]]:
+        async with self.get_connection() as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                f"SELECT {self._WEBHOOK_COLUMNS} FROM guild_webhooks WHERE guild_id = ? ORDER BY created_at ASC",
+                (int(guild_id),),
+            ) as cur:
+                return [dict(r) for r in await cur.fetchall()]
+
+    async def update_guild_webhook(
+        self, webhook_id: str, guild_id: int, voice_channel_id: int, name: str, speaker_id: str
+    ) -> bool:
+        async with self.get_connection() as db:
+            cur = await db.execute(
+                "UPDATE guild_webhooks SET voice_channel_id = ?, name = ?, speaker_id = ? WHERE webhook_id = ? AND guild_id = ?",
+                (int(voice_channel_id), str(name)[:50], str(speaker_id or "")[:100], str(webhook_id), int(guild_id)),
+            )
+            await db.commit()
+            return (cur.rowcount or 0) > 0
+
+    async def delete_guild_webhook(self, webhook_id: str, guild_id: int) -> bool:
+        async with self.get_connection() as db:
+            cur = await db.execute(
+                "DELETE FROM guild_webhooks WHERE webhook_id = ? AND guild_id = ?", (str(webhook_id), int(guild_id))
+            )
+            await db.commit()
+            return (cur.rowcount or 0) > 0
+
+    async def rotate_guild_webhook_token(self, webhook_id: str, guild_id: int) -> Optional[str]:
+        """トークンを再発行 (旧トークンは即時無効)。対象が無ければ None"""
+        token, token_hash = self._new_webhook_token()
+        async with self.get_connection() as db:
+            cur = await db.execute(
+                "UPDATE guild_webhooks SET token_hash = ? WHERE webhook_id = ? AND guild_id = ?",
+                (token_hash, str(webhook_id), int(guild_id)),
+            )
+            await db.commit()
+            return token if (cur.rowcount or 0) > 0 else None
+
+    async def verify_guild_webhook(self, webhook_id: str, token: str) -> Optional[Dict[str, Any]]:
+        """webhook_id とトークンが一致すれば Webhook 情報を返す (最終利用日時を更新)。不一致は None"""
+        if not webhook_id or not token or not token.startswith(WEBHOOK_TOKEN_PREFIX):
+            return None
+        presented = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        async with self.get_connection() as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                f"SELECT token_hash, {self._WEBHOOK_COLUMNS} FROM guild_webhooks WHERE webhook_id = ?", (str(webhook_id),)
+            ) as cur:
+                row = await cur.fetchone()
+            if not row or not secrets.compare_digest(row["token_hash"], presented):
+                return None
+            await db.execute("UPDATE guild_webhooks SET last_used_at = CURRENT_TIMESTAMP WHERE webhook_id = ?", (str(webhook_id),))
+            await db.commit()
+        hook = dict(row)
+        hook.pop("token_hash", None)
+        return hook
 
     # --- ノードセットアップ用トークン (クラスタWorker / Standby Slave 所有者安全紐づけ) ---
 

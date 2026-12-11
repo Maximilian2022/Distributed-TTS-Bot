@@ -80,6 +80,7 @@ const SUBTAB_MAPPING = {
   "words": { parent: "words", subtab: "dict" },
   "config": { parent: "server", subtab: "config" },
   "member-voices": { parent: "server", subtab: "member-voices" },
+  "webhooks": { parent: "server", subtab: "webhooks" },
   "server": { parent: "server", subtab: "config" },
   "bots": { parent: "infrastructure", subtab: "bots" },
   "system": { parent: "infrastructure", subtab: "system" },
@@ -151,6 +152,9 @@ function triggerTabDataLoad(activeSubOrTab) {
   if (activeSubOrTab === "member-voices") {
     if (currentGuildId) loadMemberVoices(currentGuildId);
   }
+  if (activeSubOrTab === "webhooks") {
+    if (currentGuildId) loadWebhooks(currentGuildId);
+  }
   if (activeSubOrTab === "volunteer") {
     updateVolunteerOneliner();
     loadVolunteerTokens();
@@ -204,7 +208,7 @@ function setupTabs() {
 
       // 権限チェック
       const hasAccess = currentGuildPerms.has_role || currentGuildPerms.is_admin || (window.APP_USER_DATA && window.APP_USER_DATA.is_admin);
-      if ((tabId === "server" || tabId === "infrastructure" || tabId === "config" || tabId === "system" || tabId === "member-voices" || tabId === "bots" || tabId === "credentials") && !hasAccess) {
+      if ((tabId === "server" || tabId === "infrastructure" || tabId === "config" || tabId === "system" || tabId === "member-voices" || tabId === "webhooks" || tabId === "bots" || tabId === "credentials") && !hasAccess) {
         showToast("このタブを閲覧する権限がありません（管理者または指定ロールのみ）", "error");
         return;
       }
@@ -354,6 +358,12 @@ async function switchGuild(guildId) {
     loadCacheStatsSummary();
     checkModelsStatus();
     loadMemberVoices(currentGuildId);
+    const webhookPane = document.getElementById("subtab-webhooks");
+    if (webhookPane && webhookPane.classList.contains("active")) {
+      _webhookHideToken();
+      if (document.getElementById("webhook-edit-id").value) cancelWebhookEdit();
+      loadWebhooks(currentGuildId);
+    }
     const activeTab = document.querySelector(".tab-btn.active");
     if (activeTab && (activeTab.dataset.tab === "system" || activeTab.dataset.tab === "infrastructure")) {
       startSystemMetricsPolling();
@@ -374,6 +384,9 @@ function updatePermissionsUI() {
   const areaSystemContent = document.getElementById("system-content-area");
   const cardMemberVoicesForbidden = document.getElementById("member-voices-forbidden-card");
   const areaMemberVoicesContent = document.getElementById("member-voices-content-area");
+  const btnWebhooks = document.getElementById("tab-btn-webhooks");
+  const cardWebhooksForbidden = document.getElementById("webhooks-forbidden-card");
+  const areaWebhooksContent = document.getElementById("webhooks-content-area");
 
   const btnBots = document.getElementById("tab-btn-bots");
   const btnCreds = document.getElementById("tab-btn-credentials");
@@ -401,6 +414,13 @@ function updatePermissionsUI() {
   if (cardMemberVoicesForbidden && areaMemberVoicesContent) {
     cardMemberVoicesForbidden.style.display = hasGuildAccess ? "none" : "block";
     areaMemberVoicesContent.style.display = hasGuildAccess ? "block" : "none";
+  }
+  if (btnWebhooks) {
+    btnWebhooks.style.display = hasGuildAccess ? "inline-block" : "none";
+  }
+  if (cardWebhooksForbidden && areaWebhooksContent) {
+    cardWebhooksForbidden.style.display = hasGuildAccess ? "none" : "block";
+    areaWebhooksContent.style.display = hasGuildAccess ? "block" : "none";
   }
 
   if (btnConfig) {
@@ -451,7 +471,7 @@ function updatePermissionsUI() {
   if (activeTabBtn) {
     const tabName = activeTabBtn.dataset.tab;
     const isInfraTab = (tabName === "system" || tabName === "bots" || tabName === "credentials" || tabName === "infrastructure");
-    const isGuildTab = (tabName === "config" || tabName === "member-voices" || tabName === "server");
+    const isGuildTab = (tabName === "config" || tabName === "member-voices" || tabName === "webhooks" || tabName === "server");
     if ((isInfraTab && !isSystemAdmin) || (isGuildTab && !hasGuildAccess)) {
       const voiceBtn = document.querySelector(".tab-btn[data-tab='voice']");
       if (voiceBtn) voiceBtn.click();
@@ -8193,6 +8213,265 @@ async function executeResetMemberVoice(userId) {
 window.loadMemberVoices = loadMemberVoices;
 window.onMemberVoiceSearchInput = onMemberVoiceSearchInput;
 window.renderMemberVoicesTable = renderMemberVoicesTable;
+
+
+// --- Webhook 読み上げ ---
+let WEBHOOKS_DATA = [];
+
+function _webhookFormatTime(value) {
+  if (!value) return "未使用";
+  const raw = String(value);
+  const d = new Date(raw.includes("T") ? raw : raw.replace(" ", "T") + "Z");
+  return isNaN(d.getTime()) ? raw : d.toLocaleString();
+}
+
+function _webhookFillSelects(selectedVc = "", selectedSpeaker = "") {
+  const vcSel = document.getElementById("webhook-vc");
+  const spSel = document.getElementById("webhook-speaker");
+  if (vcSel) {
+    const vcs = currentGuildChannels.voice || [];
+    vcSel.innerHTML = vcs.length
+      ? vcs.map(c => `<option value="${escapeHtml(String(c.id))}">🔊 ${escapeHtml(c.name)}</option>`).join("")
+      : `<option value="">(ボイスチャンネルがありません)</option>`;
+    if (selectedVc) vcSel.value = String(selectedVc);
+  }
+  if (spSel) {
+    const opts = [`<option value="">サーバー既定の話者</option>`].concat(
+      (availableVoices || []).map(v => `<option value="${escapeHtml(String(v.id))}">${escapeHtml(v.name || v.id)}</option>`)
+    );
+    spSel.innerHTML = opts.join("");
+    spSel.value = selectedSpeaker || "";
+  }
+}
+
+function _webhookRenderExamples(url, token) {
+  const u = url || "https://<ダッシュボードのURL>/api/webhook/<webhook_id>";
+  const t = token || "<トークン>";
+  const curl = document.getElementById("webhook-example-curl");
+  const py = document.getElementById("webhook-example-python");
+  if (curl) {
+    curl.textContent =
+`curl -X POST '${u}' \\
+  -H 'Authorization: Bearer ${t}' \\
+  -H 'Content-Type: application/json' \\
+  -d '{"text": "テストです", "priority": false}'`;
+  }
+  if (py) {
+    py.textContent =
+`import requests
+
+res = requests.post(
+    "${u}",
+    headers={"Authorization": "Bearer ${t}"},
+    json={"text": "テストです", "priority": False},
+    timeout=10,
+)
+print(res.status_code, res.json())`;
+  }
+}
+
+async function loadWebhooks(guildId = null) {
+  const targetGid = guildId || currentGuildId;
+  if (!targetGid) return;
+  const tbody = document.getElementById("webhooks-table-body");
+  if (tbody) {
+    tbody.innerHTML = `<tr><td colspan="5" style="text-align:center;padding:24px;color:var(--text-muted);"><div class="loading-spinner"></div> 読み込み中...</td></tr>`;
+  }
+  if (!(currentGuildChannels.voice || []).length) {
+    await loadGuildChannels(targetGid);
+  }
+  const editing = document.getElementById("webhook-edit-id");
+  if (!editing || !editing.value) _webhookFillSelects();
+  try {
+    const res = await fetch(`/api/webhooks?guild_id=${encodeURIComponent(targetGid)}`);
+    if (res.status === 403) {
+      currentGuildPerms.has_role = false;
+      currentGuildPerms.is_admin = false;
+      updatePermissionsUI();
+      return;
+    }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      if (tbody) tbody.innerHTML = `<tr><td colspan="5" style="text-align:center;padding:24px;color:#ff4757;">⚠️ ${escapeHtml(data.error || "読み込みに失敗しました")}</td></tr>`;
+      return;
+    }
+    WEBHOOKS_DATA = Array.isArray(data.webhooks) ? data.webhooks : [];
+    if (data.limits) {
+      const lt = document.getElementById("webhook-limit-text");
+      const lr = document.getElementById("webhook-limit-rate");
+      if (lt && data.limits.max_text) lt.textContent = data.limits.max_text;
+      if (lr && data.limits.rate_per_minute) lr.textContent = data.limits.rate_per_minute;
+    }
+    renderWebhooksTable();
+    const panel = document.getElementById("webhook-token-panel");
+    if (!panel || panel.hidden) {
+      _webhookRenderExamples(WEBHOOKS_DATA.length ? WEBHOOKS_DATA[0].url : "", "");
+    }
+  } catch (e) {
+    console.error("Failed to load webhooks:", e);
+    if (tbody) tbody.innerHTML = `<tr><td colspan="5" style="text-align:center;padding:24px;color:#ff4757;">⚠️ サーバーとの通信に失敗しました。</td></tr>`;
+  }
+}
+
+function renderWebhooksTable() {
+  const tbody = document.getElementById("webhooks-table-body");
+  const badge = document.getElementById("webhooks-count-badge");
+  if (badge) badge.textContent = `🔗 Webhook: ${WEBHOOKS_DATA.length}件`;
+  if (!tbody) return;
+  if (!WEBHOOKS_DATA.length) {
+    tbody.innerHTML = `<tr><td colspan="5" style="text-align:center;padding:24px;color:var(--text-muted);">Webhook はまだありません。上のフォームから作成できます。</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = WEBHOOKS_DATA.map(h => {
+    const id = escapeHtml(h.webhook_id);
+    return `<tr>
+      <td><div style="font-weight:600;">${escapeHtml(h.name || "(名前なし)")}</div><div style="font-size:11px;color:var(--text-muted);font-family:monospace;">${id}</div></td>
+      <td>🔊 ${escapeHtml(h.voice_channel_name || "")}</td>
+      <td>${escapeHtml(h.speaker_name || (h.speaker_id ? h.speaker_id : "サーバー既定"))}</td>
+      <td style="font-size:12px;">${escapeHtml(_webhookFormatTime(h.last_used_at))}</td>
+      <td style="text-align:right;white-space:nowrap;">
+        <button type="button" class="btn btn-secondary btn-sm" onclick="editWebhook('${id}')">✏️ 編集</button>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="rotateWebhookToken('${id}')">🔑 トークン再発行</button>
+        <button type="button" class="btn btn-danger btn-sm" onclick="deleteWebhook('${id}')">🗑️ 削除</button>
+      </td>
+    </tr>`;
+  }).join("");
+}
+
+function _webhookShowToken(url, token) {
+  const panel = document.getElementById("webhook-token-panel");
+  const urlEl = document.getElementById("webhook-issued-url");
+  const tokEl = document.getElementById("webhook-issued-token");
+  if (urlEl) urlEl.textContent = url || "";
+  if (tokEl) tokEl.textContent = token || "";
+  if (panel) panel.hidden = false;
+  _webhookRenderExamples(url, token);
+}
+
+function _webhookHideToken() {
+  const panel = document.getElementById("webhook-token-panel");
+  const tokEl = document.getElementById("webhook-issued-token");
+  if (tokEl) tokEl.textContent = "";
+  if (panel) panel.hidden = true;
+}
+
+async function submitWebhookForm() {
+  if (!currentGuildId) return;
+  const editId = (document.getElementById("webhook-edit-id") || {}).value || "";
+  const payload = {
+    guild_id: currentGuildId,
+    name: (document.getElementById("webhook-name") || {}).value || "",
+    voice_channel_id: (document.getElementById("webhook-vc") || {}).value || "",
+    speaker_id: (document.getElementById("webhook-speaker") || {}).value || "",
+  };
+  if (!payload.voice_channel_id) {
+    showToast("読み上げ先のボイスチャンネルを選択してください", "error");
+    return;
+  }
+  const btn = document.getElementById("webhook-submit-btn");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch(editId ? `/api/webhooks/${encodeURIComponent(editId)}` : "/api/webhooks", {
+      method: editId ? "PUT" : "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showToast(data.error || "保存に失敗しました", "error");
+      return;
+    }
+    if (editId) {
+      showToast("Webhook を更新しました", "success");
+      cancelWebhookEdit();
+    } else {
+      showToast("Webhook を作成しました。トークンを今すぐコピーしてください", "success");
+      const nameEl = document.getElementById("webhook-name");
+      if (nameEl) nameEl.value = "";
+      _webhookShowToken(data.webhook && data.webhook.url, data.token);
+    }
+    await loadWebhooks(currentGuildId);
+  } catch (e) {
+    console.error("Failed to save webhook:", e);
+    showToast("サーバーとの通信に失敗しました", "error");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function editWebhook(webhookId) {
+  const h = WEBHOOKS_DATA.find(x => x.webhook_id === webhookId);
+  if (!h) return;
+  _webhookHideToken();
+  document.getElementById("webhook-edit-id").value = h.webhook_id;
+  document.getElementById("webhook-name").value = h.name || "";
+  _webhookFillSelects(h.voice_channel_id, h.speaker_id);
+  document.getElementById("webhook-form-title").textContent = `✏️ Webhook を編集: ${h.name || h.webhook_id}`;
+  document.getElementById("webhook-submit-btn").textContent = "💾 保存";
+  document.getElementById("webhook-cancel-btn").style.display = "inline-block";
+  document.getElementById("webhook-form-title").scrollIntoView({ behavior: "smooth", block: "center" });
+}
+
+function cancelWebhookEdit() {
+  document.getElementById("webhook-edit-id").value = "";
+  document.getElementById("webhook-name").value = "";
+  document.getElementById("webhook-form-title").textContent = "➕ Webhook を作成";
+  document.getElementById("webhook-submit-btn").textContent = "➕ 作成";
+  document.getElementById("webhook-cancel-btn").style.display = "none";
+  _webhookFillSelects();
+}
+
+async function deleteWebhook(webhookId) {
+  const h = WEBHOOKS_DATA.find(x => x.webhook_id === webhookId);
+  if (!confirm(`Webhook「${h ? (h.name || h.webhook_id) : webhookId}」を削除しますか？\nこの URL とトークンは使えなくなります。`)) return;
+  try {
+    const res = await fetch(`/api/webhooks/${encodeURIComponent(webhookId)}?guild_id=${encodeURIComponent(currentGuildId)}`, { method: "DELETE" });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showToast(data.error || "削除に失敗しました", "error");
+      return;
+    }
+    showToast("Webhook を削除しました", "success");
+    const editing = document.getElementById("webhook-edit-id");
+    if (editing && editing.value === webhookId) cancelWebhookEdit();
+    _webhookHideToken();
+    await loadWebhooks(currentGuildId);
+  } catch (e) {
+    console.error("Failed to delete webhook:", e);
+    showToast("サーバーとの通信に失敗しました", "error");
+  }
+}
+
+async function rotateWebhookToken(webhookId) {
+  const h = WEBHOOKS_DATA.find(x => x.webhook_id === webhookId);
+  if (!confirm(`Webhook「${h ? (h.name || h.webhook_id) : webhookId}」のトークンを再発行しますか？\n今のトークンはすぐに使えなくなります。`)) return;
+  try {
+    const res = await fetch(`/api/webhooks/${encodeURIComponent(webhookId)}/rotate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ guild_id: currentGuildId }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showToast(data.error || "再発行に失敗しました", "error");
+      return;
+    }
+    showToast("トークンを再発行しました。今すぐコピーしてください", "success");
+    _webhookShowToken(h ? h.url : "", data.token);
+    document.getElementById("webhook-token-panel").scrollIntoView({ behavior: "smooth", block: "center" });
+  } catch (e) {
+    console.error("Failed to rotate webhook token:", e);
+    showToast("サーバーとの通信に失敗しました", "error");
+  }
+}
+
+window.loadWebhooks = loadWebhooks;
+window.renderWebhooksTable = renderWebhooksTable;
+window.submitWebhookForm = submitWebhookForm;
+window.editWebhook = editWebhook;
+window.cancelWebhookEdit = cancelWebhookEdit;
+window.deleteWebhook = deleteWebhook;
+window.rotateWebhookToken = rotateWebhookToken;
 window.openMemberVoiceEditModal = openMemberVoiceEditModal;
 window.closeMemberVoiceModal = closeMemberVoiceModal;
 window.updateMemberEditSpeed = updateMemberEditSpeed;

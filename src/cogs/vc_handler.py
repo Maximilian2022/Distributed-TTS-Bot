@@ -2429,6 +2429,88 @@ class VCHandlerCog(commands.Cog):
         # キューの先頭に最優先で挿入 (O(1))
         state.push_front(alert_item)
 
+    async def enqueue_webhook_message(
+        self,
+        guild: discord.Guild,
+        text: str,
+        speaker_id: str = "",
+        source_name: str = "",
+        priority: bool = False,
+    ) -> str:
+        """外部 Webhook で受け付けた文を、この Bot が接続中の VC の読み上げキューへ投入する。
+
+        サーバー辞書と NG ワードを通常メッセージと同様に適用する。priority=True の場合は防災速報と同様に
+        再生中の読み上げを中断して先頭へ割り込む。戻り値: "queued" / "not_connected" / "nothing_to_speak"
+        """
+        vc: Optional[discord.VoiceClient] = guild.voice_client
+        if vc is None or not vc.is_connected():
+            return "not_connected"
+
+        state = self.get_guild_state(guild.id)
+        guild_settings = await self.db.get_guild_settings(guild.id, self.config)
+        guild_dict_words, ng_words = await asyncio.gather(
+            self.db.get_dictionary_words(guild.id),
+            self.db.get_ng_words(guild.id),
+        )
+        max_length = guild_settings.get("max_text_length", self.config.max_text_length)
+        cleaned = self.text_cleaner.clean(
+            raw_text=text,
+            guild=guild,
+            dictionary_entries=guild_dict_words,
+            ng_words=ng_words,
+            max_length=max_length,
+        )
+        if not cleaned or not cleaned.strip():
+            return "nothing_to_speak"
+
+        if speaker_id not in self.config.voices:
+            speaker_id = guild_settings.get("default_speaker", self.config.default_speaker)
+            if speaker_id not in self.config.voices:
+                speaker_id = self.config.default_speaker
+
+        t_now = time.time()
+        spec_timeout = float(guild_settings.get("speculative_timeout_seconds", 2.5) or 2.5)
+        item = QueueItem(
+            text=cleaned,
+            user_id=0,
+            user_name=f"Webhook: {source_name}" if source_name else "Webhook",
+            speaker_id=speaker_id,
+            pitch="0",
+            speed=float(self.config.default_speed or 1.0),
+            volume=1.0,
+            author_prefix="",
+            discord_created_at=t_now,
+            received_at=t_now,
+            queued_at=t_now,
+            speculative_timeout=spec_timeout,
+        )
+
+        if priority:
+            # 防災速報と同様に再生中・合成待ちの読み上げを中断して最優先で割り込む
+            state.abort_current_event.set()
+            if vc.is_playing():
+                vc.stop()
+            state.push_front(item)
+        else:
+            if state.is_playing or not state.queue.empty():
+                await self._share_chunks_for_prefetch(item)
+                item.synth_task = safe_create_task(
+                    self._prefetch_chunks(item, speculative_timeout=spec_timeout),
+                    name=f"prefetch_webhook_{guild.id}_{int(t_now * 1000)}"
+                )
+            await state.enqueue_bounded(item)
+
+        if state.play_task is None or state.play_task.done():
+            state.play_task = safe_create_task(
+                self._playback_loop(guild, state),
+                name=f"playback_loop_{guild.id}"
+            )
+        logger.info(
+            f"🔗 [Webhook] Queued message from '{source_name or 'Webhook'}' in guild '{guild.name}' "
+            f"(priority={priority}): '{cleaned[:40]}'"
+        )
+        return "queued"
+
     # --- メッセージ監視イベント ---
 
     @commands.Cog.listener()

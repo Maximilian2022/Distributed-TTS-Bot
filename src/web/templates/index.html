@@ -749,6 +749,7 @@
             <div class="sub-tabs-nav">
               <button class="sub-tab-btn active" id="tab-btn-config" data-subtab="config">⚙️ ボット設定 (自動参加/防災)</button>
               <button class="sub-tab-btn" id="tab-btn-member-voices" data-subtab="member-voices">👥 メンバー音声設定一覧</button>
+              <button class="sub-tab-btn" id="tab-btn-webhooks" data-subtab="webhooks">🔗 Webhook</button>
             </div>
 
             <!-- サブタブ1: ボット設定 -->
@@ -1280,6 +1281,101 @@
                 </div>
               </div>
             </div> <!-- end #subtab-member-voices -->
+
+            <div id="subtab-webhooks" class="sub-tab-pane">
+              <div class="section-title">🔗 Webhook 読み上げ (管理者専用)</div>
+              <div class="section-desc">外部のスクリプトなどから HTTP で送った文章を、指定したボイスチャンネルで読み上げます。Bot がその VC に接続していて、人がいるときだけ読み上げます (Bot が自分から参加することはありません)。</div>
+
+              <div id="webhooks-forbidden-card" class="card" style="display:none;background:rgba(255,71,87,0.1);border-color:rgba(255,71,87,0.3);text-align:center;padding:32px;">
+                <h3 style="color:#ff4757;margin-top:0;">🔒 アクセス権限がありません</h3>
+                <p style="color:var(--text-muted);font-size:14px;">このページはサーバー管理者、または管理ロールを保持するメンバーのみ閲覧・操作できます。</p>
+              </div>
+
+              <div id="webhooks-content-area">
+                <!-- 作成 / 編集フォーム -->
+                <div class="card" style="margin-bottom:16px;">
+                  <h3 id="webhook-form-title" style="margin-top:0;font-size:16px;">➕ Webhook を作成</h3>
+                  <input type="hidden" id="webhook-edit-id" value="">
+                  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;">
+                    <div class="form-group">
+                      <label for="webhook-name" class="form-label">名前</label>
+                      <input type="text" id="webhook-name" class="form-input" maxlength="50" placeholder="例: 地震速報スクリプト">
+                    </div>
+                    <div class="form-group">
+                      <label for="webhook-vc" class="form-label">読み上げ先のボイスチャンネル</label>
+                      <select id="webhook-vc" class="form-select"></select>
+                    </div>
+                    <div class="form-group">
+                      <label for="webhook-speaker" class="form-label">話者</label>
+                      <select id="webhook-speaker" class="form-select"></select>
+                    </div>
+                  </div>
+                  <div style="display:flex;gap:8px;margin-top:8px;">
+                    <button type="button" id="webhook-submit-btn" class="btn btn-primary btn-sm" onclick="submitWebhookForm()">➕ 作成</button>
+                    <button type="button" id="webhook-cancel-btn" class="btn btn-secondary btn-sm" onclick="cancelWebhookEdit()" style="display:none;">キャンセル</button>
+                  </div>
+
+                  <div id="webhook-token-panel" hidden style="margin-top:14px;font-size:13px;background:rgba(250,166,26,0.08);border:1px solid rgba(250,166,26,0.3);padding:10px 12px;border-radius:6px;">
+                    <div style="color:#faa61a;font-weight:600;margin-bottom:6px;">⚠️ トークンはこの画面でのみ表示されます。今すぐコピーして安全な場所に保管してください。</div>
+                    <div style="margin-bottom:4px;">URL</div>
+                    <div style="display:flex;gap:6px;align-items:center;margin-bottom:8px;">
+                      <code id="webhook-issued-url" style="flex:1;word-break:break-all;background:#111;padding:6px 8px;border-radius:4px;"></code>
+                      <button type="button" class="btn btn-secondary btn-sm" onclick="copyToClipboard('webhook-issued-url', this)">📋 コピー</button>
+                    </div>
+                    <div style="margin-bottom:4px;">トークン</div>
+                    <div style="display:flex;gap:6px;align-items:center;">
+                      <code id="webhook-issued-token" style="flex:1;word-break:break-all;background:#111;padding:6px 8px;border-radius:4px;"></code>
+                      <button type="button" class="btn btn-secondary btn-sm" onclick="copyToClipboard('webhook-issued-token', this)">📋 コピー</button>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- 一覧 -->
+                <div class="card" style="padding:0;overflow:hidden;margin-bottom:16px;">
+                  <div style="display:flex;justify-content:space-between;align-items:center;padding:12px 16px;">
+                    <span id="webhooks-count-badge" class="badge" style="background:#5865f2;color:white;font-size:13px;padding:4px 10px;">🔗 Webhook: 0件</span>
+                    <button type="button" class="btn btn-secondary btn-sm" onclick="loadWebhooks(currentGuildId)">🔄 更新</button>
+                  </div>
+                  <div class="table-container" style="overflow-x:auto;">
+                    <table class="data-table" style="width:100%;margin-bottom:0;">
+                      <thead>
+                        <tr>
+                          <th>名前</th>
+                          <th>ボイスチャンネル</th>
+                          <th>話者</th>
+                          <th>最終利用</th>
+                          <th style="text-align:right;">操作</th>
+                        </tr>
+                      </thead>
+                      <tbody id="webhooks-table-body"></tbody>
+                    </table>
+                  </div>
+                </div>
+
+                <!-- 使い方 -->
+                <div class="card">
+                  <h3 style="margin-top:0;font-size:16px;">📖 使い方</h3>
+                  <p style="font-size:13px;color:var(--text-muted);margin-top:0;">
+                    URL に <code>POST</code> で JSON を送ります。トークンは <code>Authorization: Bearer</code> ヘッダーで渡してください。
+                    <code>text</code> は <span id="webhook-limit-text">200</span> 文字まで、1 つの Webhook につき 1 分間に <span id="webhook-limit-rate">10</span> 回までです。
+                    <code>"priority": true</code> を付けると、読み上げ中の音声を止めて最優先で読み上げます (緊急通知向け)。
+                  </p>
+                  <div style="font-size:12px;margin-bottom:4px;">curl</div>
+                  <pre id="webhook-example-curl" style="background:#111;padding:10px;border-radius:6px;font-size:11px;overflow-x:auto;color:#10b981;margin:0 0 10px;border:1px solid rgba(255,255,255,0.06);font-family:monospace;"></pre>
+                  <div style="font-size:12px;margin-bottom:4px;">Python</div>
+                  <pre id="webhook-example-python" style="background:#111;padding:10px;border-radius:6px;font-size:11px;overflow-x:auto;color:#38bdf8;margin:0 0 10px;border:1px solid rgba(255,255,255,0.06);font-family:monospace;"></pre>
+                  <div style="font-size:12px;color:var(--text-muted);">
+                    応答は JSON です。<code>{"delivered": true}</code> なら読み上げキューに入りました。読み上げなかった場合は <code>delivered: false</code> と理由 (<code>reason</code>) が返ります。
+                    <ul style="margin:6px 0 0;padding-left:20px;">
+                      <li><code>no_bot_in_vc</code>: Bot がその VC に接続していない</li>
+                      <li><code>no_humans</code>: VC に人がいない</li>
+                      <li><code>nothing_to_speak</code>: 辞書・NG ワード処理の結果、読み上げる文字が残らなかった</li>
+                    </ul>
+                    401 はトークン誤り、400 は本文の形式誤り、413 は本文が大きすぎる、429 は回数制限です (<code>Retry-After</code> 秒後に再送してください)。
+                  </div>
+                </div>
+              </div>
+            </div> <!-- end #subtab-webhooks -->
           </section> <!-- end #tab-server -->
 
           <!-- 5. システム統制タブ (管理者専用) -->

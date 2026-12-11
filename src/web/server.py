@@ -131,6 +131,7 @@ class WebServer:
         self._user_cache: Dict[int, Tuple[float, Optional[discord.User]]] = {}
         # WebUI API レート制限用スライディングバッファ
         self._rate_limits: Dict[str, deque] = {}
+        self._webhook_rate: Dict[str, deque] = {}  # webhook_id -> 受付時刻 (Webhook 単位のレート制限)
         self._rate_limit_cleanup_counter = 0
         self._failed_password_attempts: Dict[str, List[float]] = {}
         self._cached_stats_data: Optional[Dict[str, Any]] = None
@@ -639,6 +640,13 @@ class WebServer:
         self.app.router.add_post("/api/mycoeiroink/upload", self.api_upload_mycoeiroink_zip)
         self.app.router.add_post("/api/mycoeiroink/upload/chunk", self.api_upload_mycoeiroink_chunk)
         self.app.router.add_get("/api/character_terms", self.api_get_character_terms)
+        # 外部 Webhook: 受け付けた文を指定 VC で読み上げ (受付はトークン認証、管理は WebUI のサーバー管理権限)
+        self.app.router.add_post("/api/webhook/{webhook_id}", self.api_webhook_receive)
+        self.app.router.add_get("/api/webhooks", self.api_list_webhooks)
+        self.app.router.add_post("/api/webhooks", self.api_create_webhook)
+        self.app.router.add_put("/api/webhooks/{webhook_id}", self.api_update_webhook)
+        self.app.router.add_delete("/api/webhooks/{webhook_id}", self.api_delete_webhook)
+        self.app.router.add_post("/api/webhooks/{webhook_id}/rotate", self.api_rotate_webhook_token)
         self.app.router.add_post("/api/disaster/test", self.api_trigger_disaster_test)
         self.app.router.add_post("/api/disaster/config", self.api_update_disaster_config)
         self.app.router.add_get("/api/logs", self.api_get_logs)
@@ -888,7 +896,10 @@ class WebServer:
         is_ha_secret_call = path.startswith("/api/ha/") and bool(
             request.headers.get("X-HA-Secret") or request.headers.get("Authorization")
         )
-        if is_wan and request.method in ("POST", "PUT", "DELETE") and path.startswith("/api/") and not is_machine_worker_api and not is_ha_secret_call:
+        # 外部 Webhook 受付は Cookie ではなく Bearer トークンで認証するため CSRF の対象外 (スクリプトは Origin を送らない)
+        is_webhook_token_call = path.startswith("/api/webhook/") and bool(request.headers.get("Authorization"))
+        if (is_wan and request.method in ("POST", "PUT", "DELETE") and path.startswith("/api/")
+                and not is_machine_worker_api and not is_ha_secret_call and not is_webhook_token_call):
             origin = request.headers.get("Origin") or ""
             referer = request.headers.get("Referer") or ""
             allowed_hosts = set()
@@ -3238,6 +3249,211 @@ class WebServer:
             })
 
         return web.json_response({"roles": roles_list, "guild_id": str(guild.id)})
+
+    # --- 外部 Webhook (受け付けた文を指定 VC で読み上げ) ---
+
+    WEBHOOK_MAX_TEXT = 200
+    WEBHOOK_MAX_BODY_BYTES = 4096
+    WEBHOOK_RATE_PER_MINUTE = 10
+    WEBHOOK_MAX_PER_GUILD = 20
+
+    def _webhook_public_url(self, request: web.Request, webhook_id: str) -> str:
+        dash = getattr(self.config, "web_dashboard_url", "") or ""
+        base = dash.rstrip("/") if dash.startswith("http") else self._get_master_base_url(request)
+        return f"{base}/api/webhook/{webhook_id}"
+
+    def _webhook_to_json(self, request: web.Request, hook: Dict[str, Any], guild: Any = None) -> Dict[str, Any]:
+        vc_id = int(hook.get("voice_channel_id") or 0)
+        vc = guild.get_channel(vc_id) if guild else None
+        speaker_id = hook.get("speaker_id") or ""
+        voice_cfg = self.config.voices.get(speaker_id) if speaker_id else None
+        return {
+            "webhook_id": hook["webhook_id"],
+            "name": hook.get("name") or "",
+            "voice_channel_id": str(vc_id),
+            "voice_channel_name": vc.name if vc else "(削除されたチャンネル)",
+            "speaker_id": speaker_id,
+            "speaker_name": voice_cfg.name if voice_cfg else "",
+            "created_at": hook.get("created_at"),
+            "last_used_at": hook.get("last_used_at"),
+            "url": self._webhook_public_url(request, hook["webhook_id"]),
+        }
+
+    def _validate_webhook_fields(self, guild: Any, data: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        name = str(data.get("name") or "").strip()[:50]
+        try:
+            vc_id = int(data.get("voice_channel_id") or 0)
+        except (TypeError, ValueError):
+            vc_id = 0
+        channel = guild.get_channel(vc_id) if vc_id else None
+        if not isinstance(channel, discord.VoiceChannel):
+            return None, "読み上げ先のボイスチャンネルを選択してください。"
+        speaker_id = str(data.get("speaker_id") or "").strip()
+        if speaker_id and speaker_id not in self.config.voices:
+            return None, "指定された話者が見つかりません。"
+        return {"name": name, "voice_channel_id": vc_id, "speaker_id": speaker_id}, None
+
+    async def _require_webhook_admin(self, request: web.Request, guild_id_param: Any) -> Tuple[Any, Optional[web.Response]]:
+        guild, perms = await self._get_guild_and_perms(request, guild_id_param)
+        if not (perms["is_admin"] or perms["has_role"]):
+            return guild, web.json_response(
+                {"error": "Access denied. Administrator or assigned role required to manage webhooks."}, status=403
+            )
+        return guild, None
+
+    @staticmethod
+    async def _read_webhook_json(request: web.Request) -> Optional[Dict[str, Any]]:
+        try:
+            data = await request.json()
+        except ValueError:
+            return None
+        return data if isinstance(data, dict) else None
+
+    async def api_list_webhooks(self, request: web.Request) -> web.Response:
+        guild, denied = await self._require_webhook_admin(request, request.query.get("guild_id"))
+        if denied:
+            return denied
+        hooks = await self.db.list_guild_webhooks(guild.id)
+        return web.json_response({
+            "guild_id": str(guild.id),
+            "webhooks": [self._webhook_to_json(request, h, guild) for h in hooks],
+            "limits": {"max_text": self.WEBHOOK_MAX_TEXT, "rate_per_minute": self.WEBHOOK_RATE_PER_MINUTE},
+        })
+
+    async def api_create_webhook(self, request: web.Request) -> web.Response:
+        data = await self._read_webhook_json(request)
+        if data is None:
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
+        guild, denied = await self._require_webhook_admin(request, data.get("guild_id"))
+        if denied:
+            return denied
+        fields, err = self._validate_webhook_fields(guild, data)
+        if err:
+            return web.json_response({"error": err}, status=400)
+        if len(await self.db.list_guild_webhooks(guild.id)) >= self.WEBHOOK_MAX_PER_GUILD:
+            return web.json_response({"error": f"Webhook は 1 サーバーあたり {self.WEBHOOK_MAX_PER_GUILD} 個までです。"}, status=400)
+        user = self._require_auth(request)
+        hook, token = await self.db.create_guild_webhook(
+            guild.id, fields["voice_channel_id"], fields["name"], fields["speaker_id"], int(user.get("user_id") or 0)
+        )
+        logger.info(f"🔗 [Webhook] Created webhook {hook['webhook_id']} for guild {guild.id} by user {user.get('user_id')}")
+        return web.json_response({"success": True, "webhook": self._webhook_to_json(request, hook, guild), "token": token})
+
+    async def api_update_webhook(self, request: web.Request) -> web.Response:
+        data = await self._read_webhook_json(request)
+        if data is None:
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
+        guild, denied = await self._require_webhook_admin(request, data.get("guild_id"))
+        if denied:
+            return denied
+        fields, err = self._validate_webhook_fields(guild, data)
+        if err:
+            return web.json_response({"error": err}, status=400)
+        webhook_id = request.match_info.get("webhook_id", "")
+        ok = await self.db.update_guild_webhook(
+            webhook_id, guild.id, fields["voice_channel_id"], fields["name"], fields["speaker_id"]
+        )
+        if not ok:
+            return web.json_response({"error": "Webhook not found"}, status=404)
+        hook = await self.db.get_guild_webhook(webhook_id)
+        return web.json_response({"success": True, "webhook": self._webhook_to_json(request, hook, guild)})
+
+    async def api_delete_webhook(self, request: web.Request) -> web.Response:
+        guild, denied = await self._require_webhook_admin(request, request.query.get("guild_id"))
+        if denied:
+            return denied
+        webhook_id = request.match_info.get("webhook_id", "")
+        if not await self.db.delete_guild_webhook(webhook_id, guild.id):
+            return web.json_response({"error": "Webhook not found"}, status=404)
+        self._webhook_rate.pop(webhook_id, None)
+        logger.info(f"🔗 [Webhook] Deleted webhook {webhook_id} for guild {guild.id}")
+        return web.json_response({"success": True})
+
+    async def api_rotate_webhook_token(self, request: web.Request) -> web.Response:
+        data = (await self._read_webhook_json(request) if request.can_read_body else None) or {}
+        guild, denied = await self._require_webhook_admin(request, data.get("guild_id") or request.query.get("guild_id"))
+        if denied:
+            return denied
+        webhook_id = request.match_info.get("webhook_id", "")
+        token = await self.db.rotate_guild_webhook_token(webhook_id, guild.id)
+        if not token:
+            return web.json_response({"error": "Webhook not found"}, status=404)
+        logger.info(f"🔗 [Webhook] Rotated token of webhook {webhook_id} for guild {guild.id}")
+        return web.json_response({"success": True, "token": token})
+
+    def _webhook_rate_limited(self, webhook_id: str) -> bool:
+        now = time.time()
+        q = self._webhook_rate.setdefault(webhook_id, deque())
+        while q and q[0] <= now - 60.0:
+            q.popleft()
+        if len(q) >= self.WEBHOOK_RATE_PER_MINUTE:
+            return True
+        q.append(now)
+        return False
+
+    def _find_bot_in_voice_channel(self, guild_id: int, voice_channel_id: int) -> Optional[Tuple[Any, Any, Any]]:
+        """指定 VC に接続中の Bot を探す (Bot は複数台。同じサーバーでも VC ごとに担当 Bot が異なる)"""
+        bots = self.bot_pool.get_all_bots() if self.bot_pool and hasattr(self.bot_pool, "get_all_bots") else [self.bot]
+        for bot in bots:
+            if bot is None:
+                continue
+            guild = bot.get_guild(guild_id)
+            vc = guild.voice_client if guild else None
+            if vc and vc.is_connected() and vc.channel and vc.channel.id == voice_channel_id:
+                return bot, guild, vc
+        return None
+
+    async def api_webhook_receive(self, request: web.Request) -> web.Response:
+        """外部スクリプトからの文を受け付け、指定 VC に Bot が居て人がいれば読み上げる (Bearer トークン認証)"""
+        webhook_id = request.match_info.get("webhook_id", "")
+        auth_header = request.headers.get("Authorization", "")
+        token = auth_header[7:].strip() if auth_header[:7].lower() == "bearer " else ""
+        hook = await self.db.verify_guild_webhook(webhook_id, token) if token else None
+        if not hook:
+            # 存在しない ID と誤ったトークンを区別しない (ID の総当たり探索を防ぐ)
+            return web.json_response({"error": "Unauthorized"}, status=401)
+
+        if request.content_length is not None and request.content_length > self.WEBHOOK_MAX_BODY_BYTES:
+            return web.json_response({"error": "Payload too large"}, status=413)
+        try:
+            raw = await request.content.read(self.WEBHOOK_MAX_BODY_BYTES + 1)
+            if len(raw) > self.WEBHOOK_MAX_BODY_BYTES:
+                return web.json_response({"error": "Payload too large"}, status=413)
+            data = json.loads(raw.decode("utf-8")) if raw else {}
+        except (UnicodeDecodeError, ValueError):
+            return web.json_response({"error": "Body must be JSON like {\"text\": \"...\"}"}, status=400)
+        if not isinstance(data, dict):
+            return web.json_response({"error": "Body must be a JSON object"}, status=400)
+        text = data.get("text")
+        if not isinstance(text, str) or not text.strip():
+            return web.json_response({"error": "\"text\" is required"}, status=400)
+        text = text.strip()
+        if len(text) > self.WEBHOOK_MAX_TEXT:
+            return web.json_response({"error": f"\"text\" must be {self.WEBHOOK_MAX_TEXT} characters or less"}, status=400)
+        priority = data.get("priority", False) is True
+
+        if self._webhook_rate_limited(webhook_id):
+            return web.json_response(
+                {"error": "Too Many Requests", "limit_per_minute": self.WEBHOOK_RATE_PER_MINUTE},
+                status=429, headers={"Retry-After": "60"}
+            )
+
+        found = self._find_bot_in_voice_channel(int(hook["guild_id"]), int(hook["voice_channel_id"]))
+        if not found:
+            return web.json_response({"delivered": False, "reason": "no_bot_in_vc"})
+        bot, guild, vc = found
+        if not any(not m.bot for m in vc.channel.members):
+            return web.json_response({"delivered": False, "reason": "no_humans"})
+        cog = bot.get_cog("VCHandlerCog")
+        if cog is None or not hasattr(cog, "enqueue_webhook_message"):
+            return web.json_response({"delivered": False, "reason": "unavailable"}, status=503)
+
+        result = await cog.enqueue_webhook_message(
+            guild, text, speaker_id=hook.get("speaker_id") or "", source_name=hook.get("name") or "", priority=priority
+        )
+        if result != "queued":
+            return web.json_response({"delivered": False, "reason": result})
+        return web.json_response({"delivered": True, "priority": priority})
 
     async def api_get_guild_channels(self, request: web.Request) -> web.Response:
         """指定ギルドのボイスチャンネル・テキストチャンネル一覧を返却"""
