@@ -12,11 +12,12 @@ from pathlib import Path
 import emoji
 import logging
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import List, Tuple, Optional, Dict, Any
 import discord
 from src.utils.streaming_audio import calc_beep_duration
 from src.utils.latency_profiler import latency_profiler
+from src.utils.mecari_bridge import analyze_hybrid, warmup_mecari, count_kana_moras
 
 logger = logging.getLogger(__name__)
 
@@ -322,6 +323,26 @@ def _build_kata_to_hira_trans() -> Dict[int, str]:
 
 _KATA_TO_HIRA_TRANS = _build_kata_to_hira_trans()
 
+# Mecari 細粒度分割の段階導入フラグ (off / shadow / on) の参照先。
+# 先行合成と再生側で分割結果を一致させる (キャッシュキー一致) ため、呼び出し元ごとの引数ではなく
+# TTSManager 起動時に登録された AppConfig を共通参照する。/reload は同じオブジェクトを書き換えるので追従する。
+_FINE_SPLIT_CONFIG: Optional[Any] = None
+
+
+def register_fine_split_config(cfg: Any) -> None:
+    global _FINE_SPLIT_CONFIG
+    _FINE_SPLIT_CONFIG = cfg
+
+
+def get_mecari_fine_split_mode() -> str:
+    mode = str(getattr(_FINE_SPLIT_CONFIG, "mecari_fine_split", "off") or "off").lower()
+    return mode if mode in ("off", "shadow", "on") else "off"
+
+
+# モーラ数算出は mecari_bridge の単一実装を共用する (TTSManager のプロソディ照合と数え方を一致させる)
+_count_kana_moras = count_kana_moras
+
+
 # テキスト前処理・スラング正規化用の事前コンパイル定数 (PERF)
 _RE_DEMOJI_COLON = re.compile(r':([a-zA-Z0-9_\u3000-\u303f\u3040-\u309f\u30a0-\u30ff\uff00-\uffef\u4e00-\u9faf]+):')
 _RE_SLANG_W_REPEAT = re.compile(r'[wｗW]{2,}')
@@ -459,7 +480,14 @@ def warmup_morphological_tokenizers():
     except Exception as e:
         logger.debug(f"English/e2k/CommonDict warm-up skipped: {e}")
 
-    # 4. TextCleaner の文章分割パイプライン全体のホットウォーム
+    # 4. Mecari ハイブリッドエンジンのホットウォーム (未導入時は安全スキップ)
+    mecari_ready = False
+    try:
+        mecari_ready = warmup_mecari()
+    except Exception as e:
+        logger.debug(f"Mecari warm-up skipped: {e}")
+
+    # 5. TextCleaner の文章分割パイプライン全体のホットウォーム
     try:
         for sample in warm_samples:
             _ = TextCleaner.split_into_chunks(sample, author_prefix="テストユーザー")
@@ -469,7 +497,7 @@ def warmup_morphological_tokenizers():
     elapsed_ms = (time.perf_counter() - t_start) * 1000.0
     logger.info(
         f"✨ [TextCleaner] 形態素解析・英語辞書ホットウォーム完了 "
-        f"(SudachiPy/Janome/Dict={len(_SYSTEM_ENGLISH_KANA_DICT)}+{len(_CUSTOM_ENGLISH_KANA_DICT)}, 所要時間: {elapsed_ms:.1f}ms)"
+        f"(SudachiPy/Janome/Mecari={'ON' if mecari_ready else 'OFF'}/Dict={len(_SYSTEM_ENGLISH_KANA_DICT)}+{len(_CUSTOM_ENGLISH_KANA_DICT)}, 所要時間: {elapsed_ms:.1f}ms)"
     )
 
 _SPLIT_DIAG_THRESHOLD_MS = 500.0
@@ -487,6 +515,10 @@ class TextChunk:
     beep_duration_sec: float = 0.4
     is_followed_by_beep: bool = False
     local_text: Optional[str] = None
+    precomputed_query: Optional[Dict[str, Any]] = None
+    precomputed_prosody_detail: Optional[List[Any]] = None
+    boundary_trim_start: bool = False
+    boundary_trim_end: bool = False
 
 class TextCleaner:
     def __init__(self, max_length: int = 50):
@@ -1307,11 +1339,45 @@ class TextCleaner:
     @classmethod
     def convert_kanji_for_local_tts(cls, text: str) -> str:
         """
-        ローカルTTS (VOICEVOX / SHAREVOX / COEIROINK / OpenJTalk) 向けの安全かな補完。
-        - クラウドTTS向け原文は変更せず、ローカル合成直前に漢字を含む一般トークンのみをひらがな化する。
-        - 助詞（は/へ/を）、数詞＋助数詞、カタカナ/ひらがな、記号、OOV未知語、<<__BEEP:N__>> は元表記を厳格保護する。
-        - 漢字を1文字も含まないテキストは 0.001ms 以下のファストパスで即返却する。
+        ローカルTTS (VOICEVOX / SHAREVOX / COEIROINK / OpenJTalk) 向けの読み解決。
+        - Mecari 利用可能時 (ハイブリッド/パターンA):
+          SudachiPy 制約付き Mecari を用いて、漢字表記を原則保護したまま
+          英数字混在 (例: 5s -> ゴエス) や OOV 難読語のみピンポイントに読み補助する。
+        - Mecari 未導入時 (フォールバック):
+          従来の SudachiPy 安全漢字かな補完を実行する。
+        - 漢字も半角英字も含まないテキストは 0.001ms 以下のファストパスで即返却する。
         """
+        if not text:
+            return text
+        has_kanji = bool(_RE_CONTAINS_KANJI.search(text))
+        has_ascii = bool(_RE_ASCII_ALPHA.search(text))
+        if not has_kanji and not has_ascii:
+            return text
+
+        if not _skip_morph.get():
+            segments = _RE_BEEP_SPLIT.split(text)
+            hybrid_parts: List[str] = []
+            for seg in segments:
+                if not seg:
+                    continue
+                if _RE_BEEP_TAG.fullmatch(seg) or (not _RE_CONTAINS_KANJI.search(seg) and not _RE_ASCII_ALPHA.search(seg)):
+                    hybrid_parts.append(seg)
+                    continue
+                h_res = analyze_hybrid(seg, get_sudachi_tokenizer, apply_reading_assist=True)
+                if h_res is not None:
+                    hybrid_parts.append(h_res.local_text)
+                else:
+                    # Mecari 未導入・解析失敗の区間は、その区間だけ従来の SudachiPy かな補完へフォールバック
+                    hybrid_parts.append(cls._convert_kanji_sudachi(seg))
+            return "".join(hybrid_parts)
+
+        if not has_kanji:
+            return text
+        return cls._convert_kanji_sudachi(text)
+
+    @classmethod
+    def _convert_kanji_sudachi(cls, text: str) -> str:
+        """従来の SudachiPy 安全漢字かな補完 (Mecari 未導入・解析失敗時のフォールバック)。"""
         if not text or not _RE_CONTAINS_KANJI.search(text):
             return text
 
@@ -1428,6 +1494,17 @@ class TextCleaner:
         if len(raw_text) < effective_thresh or len(_RE_STRIP_PUNCT_SPACES.sub('', raw_text)) <= _FASTPATH_MAX_CHARS:
             return [(sentence, delim)]
 
+        if not _skip_morph.get():
+            mecari_pieces = TextCleaner._split_by_mecari_phrases(
+                raw_text,
+                delim=delim,
+                max_chars=max(min_head_chars + min_tail_chars, len(raw_text) // 2 + 4),
+                min_chunk_chars=min_head_chars,
+                min_tail_chars=min_tail_chars,
+            )
+            if mecari_pieces and len(mecari_pieces) > 1:
+                return mecari_pieces
+
         # 1. SudachiPy 形態素解析器の取得を試みる (最優先: Rust製超高速・最新辞書)
         tokenizer, split_mode = get_sudachi_tokenizer()
 
@@ -1447,12 +1524,11 @@ class TextCleaner:
                         if surface in {'ので', 'から', 'けど', 'けれど', 'たら', 'なら', 'が'}:
                             is_split_target = True
                         elif surface in {'て', 'で'}:
-                            # 「て/で」の接続: 直後が補助動詞（非自立動詞: いる、みる、おく、しまう等）や助詞（てから、ては等）は除外
-                            # 自立語（名詞・副詞・形容詞・一般動詞など）が後続する場合のみ自然な文節境界として分割
+                            # 「て/で」の接続: 直後が補助動詞・助詞・助動詞(られ 等)は除外し自然な文節境界のみ分割
                             if i + 1 < len(tokens):
                                 next_tok = tokens[i + 1]
                                 n_pos = next_tok.part_of_speech()
-                                is_aux = (n_pos[0] == '動詞' and any('非自立' in p for p in n_pos)) or (n_pos[0] == '助詞')
+                                is_aux = (n_pos[0] == '動詞' and any('非自立' in p for p in n_pos)) or (n_pos[0] in ('助詞', '助動詞'))
                                 if not is_aux:
                                     is_split_target = True
                         if is_split_target:
@@ -1590,12 +1666,185 @@ class TextCleaner:
         return merged if len(merged) > 1 else [(text, delim)]
 
     @staticmethod
+    def _split_by_mecari_phrases(
+        text: str,
+        delim: str = "",
+        max_chars: int = _MAX_CHUNK_CHARS,
+        min_chunk_chars: int = 4,
+        min_tail_chars: int = 4,
+        allow_slack: int = 5,
+        strict_max: bool = False,
+    ) -> Optional[List[Tuple[str, str]]]:
+        """
+        Mecari のアクセント句境界 (^) だけを使って安全にチャンク分割する。
+        アクセント句の途中 (活用語尾・助詞1文字等) での切断を物理的に防ぐ。
+        strict_max=True (ハードキャップ用) では max_chars を超える吸収 (短句スラック・短い末尾の前方結合) を行わない。
+        """
+        if strict_max:
+            allow_slack = 0
+        if _skip_morph.get() or not text or len(text) <= max_chars:
+            return None
+        h_res = analyze_hybrid(text, get_sudachi_tokenizer, apply_reading_assist=True)
+        if h_res is None or not h_res.orig_phrase_boundaries:
+            return None
+
+        pts = [0] + h_res.orig_phrase_boundaries + [len(text)]
+        phrase_slices = [text[pts[i]:pts[i + 1]] for i in range(len(pts) - 1) if text[pts[i]:pts[i + 1]]]
+        if len(phrase_slices) <= 1:
+            return None
+
+        grouped: List[str] = []
+        cur = ""
+        for idx, ps in enumerate(phrase_slices):
+            if not cur:
+                cur = ps
+                continue
+            cand = cur + ps
+            cur_eff = len(_RE_STRIP_PUNCT_SPACES.sub('', cur))
+            cand_eff = len(_RE_STRIP_PUNCT_SPACES.sub('', cand))
+            # 次のアクセント句を加えると上限を超えるか判定 (ただし cur が短すぎる時はまとめる)
+            if cand_eff <= max_chars or cur_eff < min_chunk_chars:
+                cur = cand
+            elif len(ps.strip()) <= 3 and cand_eff <= max_chars + allow_slack:
+                # 3文字以下の短い句は次チャンクに孤立させず、少し許容して前へ吸収
+                cur = cand
+            else:
+                grouped.append(cur.strip())
+                cur = ps
+        if cur.strip():
+            rem = cur.strip()
+            rem_eff = len(_RE_STRIP_PUNCT_SPACES.sub('', rem))
+            merged_fits = (
+                not strict_max
+                or (grouped and len(_RE_STRIP_PUNCT_SPACES.sub('', grouped[-1])) + rem_eff <= max_chars)
+            )
+            if grouped and rem_eff < min_tail_chars and merged_fits:
+                grouped[-1] = grouped[-1] + rem
+            else:
+                grouped.append(rem)
+
+        grouped = [g for g in grouped if g]
+        if len(grouped) <= 1:
+            return None
+        out: List[Tuple[str, str]] = []
+        for idx, g in enumerate(grouped):
+            out.append((g, "mecari_phrase" if idx < len(grouped) - 1 else delim))
+        return out
+
+    @staticmethod
+    def _split_by_mecari_phrases_fine(
+        text: str,
+        delim: str = "",
+        is_head_segment: bool = False,
+        head_target_moras: int = 9,
+        body_target_moras: int = 13,
+        min_moras: int = 5,
+        max_chunks: int = 6,
+    ) -> Optional[List[Tuple[str, str]]]:
+        """
+        ローカル分散系 (VOICEVOX / SHAREVOX / COEIROINK) 向けに、
+        Mecari のアクセント句境界 (^) をモーラ数基準で細粒度分割する。
+        10モーラ以下の短文は分割せず単独キャッシュヒット率を保護し、
+        超長文も max_chunks 程度までに抑えて過度な細切れを防ぐ。
+        """
+        if _skip_morph.get() or not text:
+            return None
+        h_res = analyze_hybrid(text, get_sudachi_tokenizer, apply_reading_assist=True)
+        if h_res is None or not h_res.orig_phrase_boundaries:
+            return None
+
+        pts = [0] + h_res.orig_phrase_boundaries + [len(text)]
+        phrase_slices: List[str] = []
+        phrase_moras: List[int] = []
+        phrases_meta = h_res.phrases if len(h_res.phrases) == len(pts) - 1 else None
+        for idx in range(len(pts) - 1):
+            ps = text[pts[idx]:pts[idx + 1]]
+            if not ps:
+                continue
+            m_cnt = 0
+            if phrases_meta is not None:
+                m_cnt = _count_kana_moras(str(phrases_meta[idx].get("pron_hira") or ""))
+            if m_cnt <= 0:
+                m_cnt = len(_RE_STRIP_PUNCT_SPACES.sub('', ps))
+            phrase_slices.append(ps)
+            phrase_moras.append(max(0, m_cnt))
+
+        if len(phrase_slices) <= 1:
+            return None
+
+        total_moras = sum(phrase_moras)
+        if total_moras <= min_moras * 2:
+            return None
+
+        effective_body_target = max(body_target_moras, (total_moras + max_chunks - 1) // max_chunks)
+
+        grouped: List[Tuple[str, int]] = []
+        cur_text = ""
+        cur_moras = 0
+        for ps, pm in zip(phrase_slices, phrase_moras):
+            if not cur_text:
+                cur_text = ps
+                cur_moras = pm
+                continue
+            is_head_group = (is_head_segment and not grouped)
+            target = head_target_moras if is_head_group else effective_body_target
+            if cur_moras < min_moras or (cur_moras + pm <= target):
+                cur_text += ps
+                cur_moras += pm
+            elif not is_head_group and pm <= 3 and (cur_moras + pm <= target + 3):
+                cur_text += ps
+                cur_moras += pm
+            else:
+                g_txt = cur_text.strip()
+                if g_txt:
+                    grouped.append((g_txt, cur_moras))
+                cur_text = ps
+                cur_moras = pm
+
+        if cur_text.strip():
+            rem_text = cur_text.strip()
+            if grouped and cur_moras < min_moras:
+                prev_text, prev_moras = grouped[-1]
+                grouped[-1] = (prev_text + rem_text, prev_moras + cur_moras)
+            else:
+                grouped.append((rem_text, cur_moras))
+
+        grouped = [(g, m) for g, m in grouped if g]
+        while len(grouped) > max_chunks and len(grouped) > 1:
+            # 先頭チャンク (index 0, TTFS保護) を除いた隣接最小ペア優先でマージし、max_chunks 以内に収める
+            start_idx = 1 if (is_head_segment and len(grouped) > 2) else 0
+            merge_idx = min(
+                range(start_idx, len(grouped) - 1),
+                key=lambda i: grouped[i][1] + grouped[i + 1][1],
+            )
+            t_a, m_a = grouped[merge_idx]
+            t_b, m_b = grouped[merge_idx + 1]
+            grouped[merge_idx:merge_idx + 2] = [(t_a + t_b, m_a + m_b)]
+
+        if len(grouped) <= 1:
+            return None
+        return [
+            (g, "mecari_phrase" if idx < len(grouped) - 1 else delim)
+            for idx, (g, _) in enumerate(grouped)
+        ]
+
+    @staticmethod
     def _hardcap_slice(text: str, delim: str = "", max_chars: int = _MAX_CHUNK_CHARS) -> List[Tuple[str, str]]:
-        """指定文字数（通常30文字、動的設定時は10〜14文字）を超える塊を、形態素自立語境界または強制スライスで安全分割"""
+        """指定文字数（通常30文字、動的設定時は10〜14文字）を超える塊を、Mecariアクセント句境界または形態素自立語境界で安全分割"""
         effective_max = max(_MIN_PART_CHARS * 2, max_chars)
         raw_len = len(_RE_STRIP_PUNCT_SPACES.sub('', text))
         if raw_len <= effective_max:
             return [(text, delim)]
+
+        mecari_slices = TextCleaner._split_by_mecari_phrases(
+            text, delim=delim, max_chars=effective_max, min_chunk_chars=max(4, _MIN_PART_CHARS), min_tail_chars=4,
+            strict_max=True,
+        )
+        if mecari_slices and len(mecari_slices) > 1:
+            # ハードキャップは TTFS 用の動的上限 (先頭チャンク等) を守る最終防衛線なので上限超過は許さない。
+            # 単一アクセント句自体が上限を超える場合は従来の形態素境界スライスへ委ねる
+            if all(len(_RE_STRIP_PUNCT_SPACES.sub('', s)) <= effective_max for s, _ in mecari_slices):
+                return mecari_slices
 
         tokenizer, split_mode = get_sudachi_tokenizer()
         slices: List[Tuple[str, str]] = []
@@ -1763,6 +2012,8 @@ class TextCleaner:
                 resolved_engine = "edge"
 
         is_cloud_engine = bool(resolved_engine and resolved_engine.lower() in {"edge", "azure", "google"})
+        is_local_prosody_engine = bool(resolved_engine and resolved_engine.lower() in {"voicevox", "sharevox", "coeiroink"})
+        fine_split_mode = get_mecari_fine_split_mode() if is_local_prosody_engine else "off"
         system_hardcap = 38 if is_cloud_engine else _MAX_CHUNK_CHARS
         effective_max_chars = max_chunk_chars or system_hardcap
 
@@ -1844,7 +2095,8 @@ class TextCleaner:
                         next_is_beep=next_is_beep,
                         max_first_chunk_chars=effective_first_chars if is_first_plain_seg else None,
                         max_chunk_chars=effective_max_chars,
-                        is_first_plain_segment=is_first_plain_seg
+                        is_first_plain_segment=is_first_plain_seg,
+                        fine_mecari_split=fine_split_mode,
                     )
                     chunks.extend(plain_chunks)
                     if plain_chunks:
@@ -1855,7 +2107,8 @@ class TextCleaner:
                 next_is_beep=False,
                 max_first_chunk_chars=effective_first_chars,
                 max_chunk_chars=effective_max_chars,
-                is_first_plain_segment=True
+                is_first_plain_segment=True,
+                fine_mecari_split=fine_split_mode,
             ))
 
         # 分割結果が空なら全文を1パーツとして扱う (ただし発音可能文字を1文字も含まない記号列は除外)
@@ -1935,21 +2188,39 @@ class TextCleaner:
         if head_idx is None or len(chunks[head_idx].text) <= head_chars:
             return chunks
         orig = chunks[head_idx]
-        pieces = TextCleaner._hardcap_slice(orig.text, max_chars=head_chars)
-        head = pieces[0][0] if pieces else ""
-        if not head or len(head) >= len(orig.text):
-            return chunks
-        if orig.text.startswith(head):
-            rest = orig.text[len(head):].strip()
-        else:
-            rest = "".join(p for p, _ in pieces[1:])
+
+        # Mecari アクセント句境界優先 (活用語尾や助詞1文字でのブツ切りを防止)
+        head = ""
+        rest = ""
+        if not _skip_morph.get():
+            h_res = analyze_hybrid(orig.text, get_sudachi_tokenizer, apply_reading_assist=True)
+            if h_res is not None and h_res.orig_phrase_boundaries:
+                # head_chars 以下で最大、または head_chars+6 以内で最初の境界を選ぶ (残り4文字以上)
+                valid_b = [b for b in h_res.orig_phrase_boundaries if b >= 4 and (len(orig.text) - b) >= 4]
+                if valid_b:
+                    under = [b for b in valid_b if b <= head_chars]
+                    chosen = under[-1] if under else next((b for b in valid_b if b <= head_chars + 6), None)
+                    if chosen is not None:
+                        head = orig.text[:chosen].strip()
+                        rest = orig.text[chosen:].strip()
+
+        if not head or not rest:
+            pieces = TextCleaner._hardcap_slice(orig.text, max_chars=head_chars)
+            head = pieces[0][0] if pieces else ""
+            if not head or len(head) >= len(orig.text):
+                return chunks
+            if orig.text.startswith(head):
+                rest = orig.text[len(head):].strip()
+            else:
+                rest = "".join(p for p, _ in pieces[1:])
         if not rest:
             return chunks
-        head_chunk = TextChunk(text=head, pause_after_ms=0)
+        head_chunk = TextChunk(text=head, pause_after_ms=0, boundary_trim_end=True)
         rest_chunk = TextChunk(
             text=rest,
             pause_after_ms=orig.pause_after_ms,
             is_followed_by_beep=orig.is_followed_by_beep,
+            boundary_trim_start=True,
         )
         return chunks[:head_idx] + [head_chunk, rest_chunk] + chunks[head_idx + 1:]
 
@@ -1959,7 +2230,8 @@ class TextCleaner:
         next_is_beep: bool = False,
         max_first_chunk_chars: Optional[int] = None,
         max_chunk_chars: int = _MAX_CHUNK_CHARS,
-        is_first_plain_segment: bool = True
+        is_first_plain_segment: bool = True,
+        fine_mecari_split: Any = "off",
     ) -> List['TextChunk']:
         """
         純粋な自然言語テキスト（メタタグを含まないプレーンテキスト）を、
@@ -2077,7 +2349,28 @@ class TextCleaner:
 
         # 6. 長文に対する形態素（SudachiPy / Janome / 接続助詞・接続詞）での分割 (全チャンク動的閾値連動)
         morph_refined: List[Tuple[str, str]] = []
+        # 後方互換: bool で渡された場合は True=on / False=off とみなす
+        if isinstance(fine_mecari_split, bool):
+            fine_mode = "on" if fine_mecari_split else "off"
+        else:
+            fine_mode = str(fine_mecari_split or "off").lower()
         for idx, (sentence, delim) in enumerate(ending_refined):
+            if fine_mode in ("on", "shadow") and not _skip_morph.get():
+                fine_pieces = TextCleaner._split_by_mecari_phrases_fine(
+                    sentence,
+                    delim=delim,
+                    is_head_segment=(idx == 0 and is_first_plain_segment),
+                )
+                if fine_pieces and len(fine_pieces) > 1:
+                    if fine_mode == "on":
+                        morph_refined.extend(fine_pieces)
+                        continue
+                    # shadow: 分割案を記録するだけで、実際の分割は従来どおり
+                    logger.info(
+                        f"🔬 [MecariFineSplit:shadow] {len(fine_pieces)}分割案 "
+                        f"(文字数={[len(p) for p, _ in fine_pieces]}, 先頭='{fine_pieces[0][0][:15]}')"
+                    )
+
             raw_len = len(_RE_STRIP_PUNCT_SPACES.sub('', sentence))
             # 14文字以下の短文は形態素解析を完全バイパス (ファストパス: CPU縮退時でも声色維持・遅延ゼロ)
             if raw_len <= _FASTPATH_MAX_CHARS:
@@ -2117,6 +2410,7 @@ class TextCleaner:
 
         # 8. TextChunk の構築
         chunks: List[TextChunk] = []
+        prev_was_mecari_boundary = False
         for idx, (sentence, delim) in enumerate(final_sentences):
             is_last = (idx == len(final_sentences) - 1)
             if is_last:
@@ -2139,13 +2433,25 @@ class TextCleaner:
                 pause_ms = 80
             elif delim == 'conj':
                 pause_ms = 85
+            elif delim == 'mecari_phrase':
+                pause_ms = 10
             elif delim == 'hardcap':
                 pause_ms = 60
             else:
                 pause_ms = 90
 
             is_followed = (is_last and next_is_beep)
-            chunks.append(TextChunk(text=sentence, pause_after_ms=pause_ms, is_followed_by_beep=is_followed))
+            # 句読点の無いアクセント句境界 (mecari_phrase) で切った箇所は、全体プロソディ注入の成否に関わらず
+            # 前後の無音を短縮して文中の不自然な途切れ (既定 0.1s + 0.1s) を防ぐ (先頭チャンク分割と同じ扱い)
+            is_mecari_boundary = (delim == 'mecari_phrase' and not is_last)
+            chunks.append(TextChunk(
+                text=sentence,
+                pause_after_ms=pause_ms,
+                is_followed_by_beep=is_followed,
+                boundary_trim_start=prev_was_mecari_boundary,
+                boundary_trim_end=is_mecari_boundary,
+            ))
+            prev_was_mecari_boundary = is_mecari_boundary
 
         # 9. 記号のみチャンクの安全統合 (Azure/Edge-TTSの44byte空音声・発音不能エラー完全防止)
         # 先頭チャンクが記号のみの場合は次チャンク先頭へ前方吸着し、全文が記号のみなら空リストを返却する

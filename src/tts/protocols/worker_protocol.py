@@ -73,6 +73,10 @@ class SynthesizeRequest:
     pitch: float = 0.0            # 音高
     priority: int = 0             # 優先度 (0: 通常, 1: 優先)
     timeout_ms: int = 5000        # タイムアウトミリ秒
+    query_data: Optional[Dict[str, Any]] = None          # VOICEVOX/SHAREVOX用 事前計算済みAudioQuery
+    prosody_detail: Optional[List[Any]] = None           # COEIROINK用 事前計算済みprosodyDetail
+    pre_phoneme_length: Optional[float] = None           # チャンク境界の開始無音長制御
+    post_phoneme_length: Optional[float] = None          # チャンク境界の終了無音長制御
     type: str = "synthesize_request"
 
 @dataclass

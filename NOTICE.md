@@ -27,7 +27,8 @@ See the [LICENSE](LICENSE) file for the full license text.
 - **License**: [GNU General Public License v2 (GPLv2)](https://www.gnu.org/licenses/old-licenses/gpl-2.0.html)
 - **Note**: This dependency is completely optional. Distributed-TTS-Bot core operates independently without `alkana`.
 
-### 4. Other Python Libraries
+### 4. Other Python / Native Libraries
+- **google/mecari**: Apache License 2.0 (Copyright Google LLC)
 - **discord.py**: MIT License (Copyright (c) 2015-present Rapptz)
 - **aiohttp**: Apache License 2.0
 - **aiosqlite**: MIT License

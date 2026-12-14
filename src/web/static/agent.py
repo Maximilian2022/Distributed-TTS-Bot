@@ -263,7 +263,7 @@ AUTO_UPDATE_CHECK_INTERVAL = int(os.getenv("AUTO_UPDATE_CHECK_INTERVAL", "60"))
 try:
     from src.version import AGENT_VERSION
 except ImportError:
-    AGENT_VERSION = "3.15.5"
+    AGENT_VERSION = "3.15.6"
 # ハートビート経由の自動更新: 同一ノードでの再試行間隔 (秒) と、Master ドレイン後の推論排出待ち (秒)
 AUTO_UPDATE_COOLDOWN_SECONDS = 900
 AUTO_UPDATE_DRAIN_GRACE_SECONDS = 15
@@ -748,7 +748,11 @@ async def synthesize_local(
     intonation: float = 1.0,
     volume: float = 1.0,
     speaker_uuid: str = "",
-    style_id: int = 0
+    style_id: int = 0,
+    query_data: Optional[dict] = None,
+    prosody_detail: Optional[list] = None,
+    pre_phoneme_length: Optional[float] = None,
+    post_phoneme_length: Optional[float] = None,
 ) -> bytes:
     """ローカル稼働エンジン (VOICEVOX / SHAREVOX / COEIROINK) を呼び出してWAV音声バイナリを生成"""
     engine_lower = engine.lower()
@@ -762,25 +766,32 @@ async def synthesize_local(
         if engine_lower in ("voicevox", "sharevox"):
             port = 50021 if engine_lower == "voicevox" else 50025
 
-            # 1. audio_query
-            status, body = await engine_request(
-                session, "POST", port, "/audio_query",
-                timeout=query_timeout, params={"text": text, "speaker": speaker_id},
-            )
-            if status != 200:
-                raise RuntimeError(f"{engine} audio_query failed ({status}): {body.decode('utf-8', 'replace')}")
-            query_data = json.loads(body)
+            # 1. audio_query (事前計算済みクエリがあればスキップして直で /synthesis)
+            if isinstance(query_data, dict) and query_data.get("accent_phrases"):
+                q_payload = dict(query_data)
+            else:
+                status, body = await engine_request(
+                    session, "POST", port, "/audio_query",
+                    timeout=query_timeout, params={"text": text, "speaker": speaker_id},
+                )
+                if status != 200:
+                    raise RuntimeError(f"{engine} audio_query failed ({status}): {body.decode('utf-8', 'replace')}")
+                q_payload = json.loads(body)
 
             # パラメータ適用
-            query_data["speedScale"] = speed
-            query_data["pitchScale"] = pitch
-            query_data["intonationScale"] = intonation
-            query_data["volumeScale"] = volume
+            q_payload["speedScale"] = speed
+            q_payload["pitchScale"] = pitch
+            q_payload["intonationScale"] = intonation
+            q_payload["volumeScale"] = volume
+            if pre_phoneme_length is not None:
+                q_payload["prePhonemeLength"] = float(pre_phoneme_length)
+            if post_phoneme_length is not None:
+                q_payload["postPhonemeLength"] = float(post_phoneme_length)
 
             # 2. synthesis
             status, body = await engine_request(
                 session, "POST", port, "/synthesis",
-                timeout=synth_timeout, params={"speaker": speaker_id}, json_body=query_data,
+                timeout=synth_timeout, params={"speaker": speaker_id}, json_body=q_payload,
             )
             if status != 200:
                 raise RuntimeError(f"{engine} synthesis failed ({status}): {body.decode('utf-8', 'replace')}")
@@ -796,10 +807,12 @@ async def synthesize_local(
                 "pitchScale": pitch,
                 "intonationScale": intonation,
                 # COEIROINK v2 の /v1/synthesis はこれらが必須 (欠けると HTTP 422)
-                "prePhonemeLength": 0.1,
-                "postPhonemeLength": 0.1,
+                "prePhonemeLength": float(pre_phoneme_length) if pre_phoneme_length is not None else 0.1,
+                "postPhonemeLength": float(post_phoneme_length) if post_phoneme_length is not None else 0.1,
                 "outputSamplingRate": 24000,
             }
+            if isinstance(prosody_detail, list) and prosody_detail:
+                payload["prosodyDetail"] = prosody_detail
             status, body = await engine_request(
                 session, "POST", 50031, "/v1/synthesis",
                 timeout=synth_timeout, json_body=payload,
@@ -833,7 +846,11 @@ async def _handle_ws_synth_request(ws, req_id: str, data: dict):
             intonation=intonation,
             volume=volume,
             speaker_uuid=speaker_uuid,
-            style_id=style_id
+            style_id=style_id,
+            query_data=data.get("query_data"),
+            prosody_detail=data.get("prosody_detail"),
+            pre_phoneme_length=data.get("pre_phoneme_length"),
+            post_phoneme_length=data.get("post_phoneme_length"),
         )
         audio_b64 = base64.b64encode(audio_bytes).decode("ascii")
         await ws.send_json({
@@ -869,6 +886,7 @@ async def ws_client_loop(master_ws_url: str, secret: str, node_id: str, agent: O
                     reconnect_delay = 3.0
 
                     specs = dict(agent.specs) if (agent and hasattr(agent, "specs")) else {}
+                    specs["supports_precomputed_query"] = True
                     installed_names = agent.ram_manager.get_installed_model_names() if (agent and getattr(agent, "ram_manager", None)) else []
                     installed_map = agent.ram_manager.get_installed_models_map() if (agent and getattr(agent, "ram_manager", None)) else {}
                     if installed_names:

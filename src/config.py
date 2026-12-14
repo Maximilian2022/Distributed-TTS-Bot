@@ -90,6 +90,8 @@ class AppConfig:
     head_route_earliest: str = "off"       # 先頭本文パーツを完了予測最短ノードへ割当
     head_dynamic_length: str = "off"       # 先頭本文パーツ長の動的決定
     chunk_singleflight: str = "off"        # 同一パーツのローカル合成の二重発注防止
+    mecari_fine_split: str = "off"         # ローカルTTS向け Mecari アクセント句境界の細粒度モーラ分割
+    prosody_kana_mode: str = "fallback"    # Mecari カナ/音素由来プロソディ利用モード ("off" / "fallback" / "always")
     max_silence_default_seconds: float = 1.5  # 最大許容沈黙 (遅い・止まったと感じるまで)
     az_margin_seconds: float = 0.68        # 投機先クラウドの先行発射マージン (Azure 実測 p99=674ms + Early Hedge / Late Commit)
     head_plan_pessimism: float = 1.5       # 先頭長計画時の合成時間悲観係数
@@ -310,6 +312,7 @@ class AppConfig:
             self.discord_token = preserved_discord_token
 
 ROLLOUT_MODES = ("off", "shadow", "on")
+PROSODY_KANA_MODES = ("off", "fallback", "always")
 
 
 def normalize_rollout_mode(value: Any) -> str:
@@ -318,6 +321,12 @@ def normalize_rollout_mode(value: Any) -> str:
     if v in ("true", "1", "yes"):
         return "on"
     return v if v in ROLLOUT_MODES else "off"
+
+
+def normalize_prosody_kana_mode(value: Any) -> str:
+    """Mecari 由来プロソディ救済・検証フラグを off / fallback / always に正規化 (未指定・不正値は fallback)"""
+    v = str(value or "").strip().lower()
+    return v if v in PROSODY_KANA_MODES else "fallback"
 
 
 def load_config(config_path: str = "config.yaml") -> AppConfig:
@@ -375,8 +384,9 @@ def load_config(config_path: str = "config.yaml") -> AppConfig:
         cfg.tts_fallback = tts_raw.get("fallback", cfg.tts_fallback)
         cfg.speculative_timeout_seconds = float(tts_raw.get("speculative_timeout_seconds", cfg.speculative_timeout_seconds))
         stream_raw = tts_raw.get("streaming", {}) or {}
-        for _flag in ("stream_tl_speculative", "head_route_earliest", "head_dynamic_length", "chunk_singleflight"):
+        for _flag in ("stream_tl_speculative", "head_route_earliest", "head_dynamic_length", "chunk_singleflight", "mecari_fine_split"):
             setattr(cfg, _flag, normalize_rollout_mode(stream_raw.get(_flag, getattr(cfg, _flag))))
+        cfg.prosody_kana_mode = normalize_prosody_kana_mode(stream_raw.get("prosody_kana_mode", cfg.prosody_kana_mode))
         cfg.max_silence_default_seconds = float(stream_raw.get("max_silence_default_seconds", cfg.max_silence_default_seconds))
         cfg.az_margin_seconds = float(stream_raw.get("az_margin_seconds", cfg.az_margin_seconds))
         cfg.head_plan_pessimism = float(stream_raw.get("head_plan_pessimism", cfg.head_plan_pessimism))
@@ -482,8 +492,9 @@ def load_config(config_path: str = "config.yaml") -> AppConfig:
         except ValueError:
             pass
     cfg.speculative_timeout_seconds = float(os.getenv("SPECULATIVE_TIMEOUT_SECONDS", cfg.speculative_timeout_seconds))
-    for _flag in ("stream_tl_speculative", "head_route_earliest", "head_dynamic_length", "chunk_singleflight"):
+    for _flag in ("stream_tl_speculative", "head_route_earliest", "head_dynamic_length", "chunk_singleflight", "mecari_fine_split"):
         setattr(cfg, _flag, normalize_rollout_mode(os.getenv(_flag.upper(), getattr(cfg, _flag))))
+    cfg.prosody_kana_mode = normalize_prosody_kana_mode(os.getenv("PROSODY_KANA_MODE", cfg.prosody_kana_mode))
     cfg.cloudflare_tunnel_token = os.getenv("CLOUDFLARE_TUNNEL_TOKEN", cfg.cloudflare_tunnel_token).strip()
 
     # Web UI & OAuth2 環境変数 (汎用WEB_BASE_URL対応)

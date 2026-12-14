@@ -1926,6 +1926,9 @@ class VCHandlerCog(commands.Cog):
             is_head = (route_mode == "on" and chunk_idx == head_idx)
             chunk_avoid = None if is_head else avoid_nodes
 
+            pre_len = 0.02 if getattr(ch, "boundary_trim_start", False) else None
+            post_len = 0.02 if getattr(ch, "boundary_trim_end", False) else None
+
             b, p, w, c = await self.tts_manager.get_chunk_audio(
                 text=ch.text,
                 speaker_id=item.speaker_id,
@@ -1941,6 +1944,10 @@ class VCHandlerCog(commands.Cog):
                 depletion_deadline_fn=depletion_fn,
                 guild_id=guild.id,
                 pre_resolved_local_text=getattr(ch, "local_text", None),
+                precomputed_query=getattr(ch, "precomputed_query", None),
+                precomputed_prosody_detail=getattr(ch, "precomputed_prosody_detail", None),
+                pre_phoneme_length=pre_len,
+                post_phoneme_length=post_len,
             )
             t_e = time.time()
             c_meta = (
@@ -1960,12 +1967,31 @@ class VCHandlerCog(commands.Cog):
         # 最初のチャンク（プレフィックスまたは第1文）
         first_chunk = all_chunks[0]
         first_is_longest = (longest_idx == 0)
+        first_is_non_body = bool(getattr(first_chunk, "is_name_prefix", False) or getattr(first_chunk, "is_beep", False))
+
+        async def _prepare_prosody_safe() -> None:
+            if not is_local_engine or len(body_indices) < 2:
+                return
+            if not hasattr(self.tts_manager, "prepare_distributed_prosody"):
+                return
+            try:
+                await self.tts_manager.prepare_distributed_prosody(
+                    all_chunks,
+                    item.speaker_id,
+                    guild_id=guild.id,
+                    local_tts_kanji_reading=item.local_tts_kanji_reading,
+                )
+            except Exception as pros_err:
+                logger.debug(f"Distributed prosody preparation skipped: {pros_err}")
 
         # チャンクが複数ある場合は、第1チャンクと並行して後続チャンクの合成タスクも直ちにバックグラウンド起動！
         remaining_tasks = []
         all_created_tasks: List[asyncio.Task] = []
 
         try:
+            if not first_is_non_body:
+                await _prepare_prosody_safe()
+
             # 第0チャンクを必ず最初にスケジュールし、後続チャンクが先にワーカーセマフォを奪う逆転現象を根絶
             c0_task = asyncio.create_task(_synth_chunk(
                 first_chunk,
@@ -1975,6 +2001,9 @@ class VCHandlerCog(commands.Cog):
                 avoid_nodes=turn_avoid_nodes
             ))
             all_created_tasks.append(c0_task)
+
+            if first_is_non_body and len(all_chunks) > 1:
+                await _prepare_prosody_safe()
 
             if len(all_chunks) > 1:
                 cum_headroom_sec = _estimate_chunk_play_sec(first_chunk)

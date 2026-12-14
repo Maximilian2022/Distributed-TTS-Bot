@@ -119,6 +119,102 @@ class VoicevoxTTSClient(BaseTTSClient):
             dyn *= 1.5
         return round(min(25.0, max(6.0, dyn, float(base_timeout or 6.0) * 0.6)), 2)
 
+    def _resolve_query_target_url(self, guild_id: Optional[Any] = None) -> Optional[str]:
+        """全体プロソディ解析用の HTTP ノード URL (ギルド専用 -> GPU -> priority 順) を解決する。"""
+        if self.node_pool:
+            candidates = [
+                n for n in getattr(self.node_pool, "nodes", [])
+                if getattr(n, "is_available", False) and not getattr(n, "is_ws", False) and getattr(n, "url", "")
+            ]
+            if not candidates:
+                return None
+            gid_str = str(guild_id) if guild_id is not None else None
+            candidates.sort(
+                key=lambda n: (
+                    0 if (gid_str and getattr(n, "exclusive_guild_id", None) == gid_str) else 1,
+                    0 if getattr(n, "has_gpu", False) else 1,
+                    getattr(n, "priority", 50),
+                )
+            )
+            return candidates[0].url
+        if self.is_available() and self.base_url:
+            return self.base_url
+        return None
+
+    async def fetch_audio_query(
+        self,
+        text: str,
+        voice_name: str,
+        guild_id: Optional[Any] = None,
+        timeout_seconds: float = 1.5,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        全文一括の /audio_query を HTTP ノードへ 1 回だけ発行して事前計算クエリ JSON を取得する。
+        対応ノード不在時・失敗時は None を返し、呼び出し元の通常チャンク合成へ安全フォールバックする。
+        """
+        if not text:
+            return None
+        target_url = self._resolve_query_target_url(guild_id=guild_id)
+        if not target_url:
+            return None
+
+        session = await self._get_session()
+        style_id = self._extract_style_id(voice_name)
+        encoded_text = urllib.parse.quote(text)
+        query_url = f"{target_url}/audio_query?text={encoded_text}&speaker={style_id}"
+        try:
+            async with session.post(query_url, timeout=aiohttp.ClientTimeout(total=timeout_seconds)) as q_resp:
+                if q_resp.status != 200:
+                    return None
+                return await q_resp.json()
+        except Exception:
+            return None
+
+    async def fetch_audio_query_from_kana(
+        self,
+        kana: str,
+        voice_name: str,
+        guild_id: Optional[Any] = None,
+        timeout_seconds: float = 1.5,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        AquesTalk 風カナ文字列から /accent_phrases?is_kana=true を 1 回だけ呼び出し、
+        標準 AudioQuery 互換辞書を組み立てて返す。
+        """
+        if not kana:
+            return None
+        target_url = self._resolve_query_target_url(guild_id=guild_id)
+        if not target_url:
+            return None
+
+        session = await self._get_session()
+        style_id = self._extract_style_id(voice_name)
+        encoded_kana = urllib.parse.quote(kana)
+        ap_url = f"{target_url}/accent_phrases?text={encoded_kana}&speaker={style_id}&is_kana=true"
+        try:
+            async with session.post(ap_url, timeout=aiohttp.ClientTimeout(total=timeout_seconds)) as resp:
+                if resp.status != 200:
+                    return None
+                aps = await resp.json()
+                if not isinstance(aps, list) or not aps:
+                    return None
+                return {
+                    "accent_phrases": aps,
+                    "speedScale": 1.0,
+                    "pitchScale": 0.0,
+                    "intonationScale": 1.0,
+                    "volumeScale": 1.0,
+                    "prePhonemeLength": 0.1,
+                    "postPhonemeLength": 0.1,
+                    "pauseLength": None,
+                    "pauseLengthScale": 1.0,
+                    "outputSamplingRate": 24000,
+                    "outputStereo": False,
+                    "kana": kana,
+                }
+        except Exception:
+            return None
+
     async def synthesize(
         self,
         text: str,
@@ -129,6 +225,9 @@ class VoicevoxTTSClient(BaseTTSClient):
         prefer_earliest_finish: bool = False,
         avoid_nodes: Optional[Set[str]] = None,
         guild_id: Optional[Any] = None,
+        precomputed_query: Optional[Dict[str, Any]] = None,
+        pre_phoneme_length: Optional[float] = None,
+        post_phoneme_length: Optional[float] = None,
     ) -> bytes:
         """
         指定されたテキストとスタイルIDでVOICEVOX音声合成を実行
@@ -159,11 +258,23 @@ class VoicevoxTTSClient(BaseTTSClient):
                         voice_name=voice_name,
                         pitch=pitch,
                         speed=speed,
-                        timeout_seconds=worker_timeout
+                        timeout_seconds=worker_timeout,
+                        query_data=precomputed_query,
+                        pre_phoneme_length=pre_phoneme_length,
+                        post_phoneme_length=post_phoneme_length,
                     )
                 else:
                     res = await self._synthesize_on_node(
-                        node.url, text, voice_name, pitch, speed, timeout_seconds=worker_timeout, has_gpu=node_has_gpu
+                        node.url,
+                        text,
+                        voice_name,
+                        pitch,
+                        speed,
+                        timeout_seconds=worker_timeout,
+                        has_gpu=node_has_gpu,
+                        precomputed_query=precomputed_query,
+                        pre_phoneme_length=pre_phoneme_length,
+                        post_phoneme_length=post_phoneme_length,
                     )
                 latency_ms = (time.time() - t0) * 1000.0
                 self.last_worker_label = node.summary_label
@@ -174,7 +285,16 @@ class VoicevoxTTSClient(BaseTTSClient):
         else:
             dyn_timeout = self.calculate_synthesis_timeout(len(text), has_gpu=False, base_timeout=self.timeout_seconds)
             res = await self._synthesize_on_node(
-                self.base_url, text, voice_name, pitch, speed, timeout_seconds=dyn_timeout, has_gpu=False
+                self.base_url,
+                text,
+                voice_name,
+                pitch,
+                speed,
+                timeout_seconds=dyn_timeout,
+                has_gpu=False,
+                precomputed_query=precomputed_query,
+                pre_phoneme_length=pre_phoneme_length,
+                post_phoneme_length=post_phoneme_length,
             )
             latency_ms = (time.time() - t0) * 1000.0
             self.last_worker_label = "local_master (CPU)"
@@ -191,7 +311,10 @@ class VoicevoxTTSClient(BaseTTSClient):
         pitch: str = "0%",
         speed: float = 1.0,
         timeout_seconds: Optional[float] = None,
-        has_gpu: bool = True
+        has_gpu: bool = True,
+        precomputed_query: Optional[Dict[str, Any]] = None,
+        pre_phoneme_length: Optional[float] = None,
+        post_phoneme_length: Optional[float] = None,
     ) -> bytes:
         session = await self._get_session()
         style_id = self._extract_style_id(voice_name)
@@ -204,19 +327,22 @@ class VoicevoxTTSClient(BaseTTSClient):
         query_timeout = aiohttp.ClientTimeout(total=query_timeout_sec)
         synth_timeout = aiohttp.ClientTimeout(total=eff_timeout)
 
-        # 1. 音声合成用クエリの作成
-        query_url = f"{target_url}/audio_query?text={encoded_text}&speaker={style_id}"
-        try:
-            async with session.post(query_url, timeout=query_timeout) as q_resp:
-                if q_resp.status != 200:
-                    err_msg = await q_resp.text()
-                    logger.error(f"VOICEVOX audio_query failed on {target_url} ({q_resp.status}): {err_msg}")
-                    raise TTSError(f"VOICEVOX audio_query HTTP {q_resp.status}: {err_msg}")
-                query_data = await q_resp.json()
-        except asyncio.TimeoutError:
-            raise TTSConnectionError(f"VOICEVOX audio_query timed out on {target_url} after {query_timeout_sec}s")
-        except aiohttp.ClientError as e:
-            raise TTSConnectionError(f"VOICEVOX network error during audio_query on {target_url}: {e}")
+        # 1. 音声合成用クエリの作成 (事前計算済みクエリがあれば /audio_query をスキップ)
+        if isinstance(precomputed_query, dict) and precomputed_query.get("accent_phrases"):
+            query_data = dict(precomputed_query)
+        else:
+            query_url = f"{target_url}/audio_query?text={encoded_text}&speaker={style_id}"
+            try:
+                async with session.post(query_url, timeout=query_timeout) as q_resp:
+                    if q_resp.status != 200:
+                        err_msg = await q_resp.text()
+                        logger.error(f"VOICEVOX audio_query failed on {target_url} ({q_resp.status}): {err_msg}")
+                        raise TTSError(f"VOICEVOX audio_query HTTP {q_resp.status}: {err_msg}")
+                    query_data = await q_resp.json()
+            except asyncio.TimeoutError:
+                raise TTSConnectionError(f"VOICEVOX audio_query timed out on {target_url} after {query_timeout_sec}s")
+            except aiohttp.ClientError as e:
+                raise TTSConnectionError(f"VOICEVOX network error during audio_query on {target_url}: {e}")
 
         # 2. パラメータ調整
         pitch_scale = self._convert_pitch_to_scale(pitch)
@@ -225,6 +351,10 @@ class VoicevoxTTSClient(BaseTTSClient):
         query_data["pitchScale"] = pitch_scale
         # 出力サンプリングレートを24000Hzに明示
         query_data["outputSamplingRate"] = 24000
+        if pre_phoneme_length is not None:
+            query_data["prePhonemeLength"] = float(pre_phoneme_length)
+        if post_phoneme_length is not None:
+            query_data["postPhonemeLength"] = float(post_phoneme_length)
 
         # 3. 音声波形合成
         synthesis_url = f"{target_url}/synthesis?speaker={style_id}"

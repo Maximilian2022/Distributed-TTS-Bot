@@ -21,7 +21,12 @@ from src.cogs.vc_handler import (
 from src.config import AppConfig, VoiceConfig
 from src.database import Database
 from src.tts.manager import TTSManager
+from src.utils.mecari_bridge import is_mecari_available
 from src.utils.text_cleaner import TextCleaner
+
+# Mecari 導入環境では漢字保持＋局所読み補助の新経路が優先されるため、従来の SudachiPy かな補完
+# (Mecari 未導入・解析失敗時のフォールバック) を検証するテストでは Mecari を未導入扱いにする。
+_NO_MECARI = patch("src.utils.text_cleaner.analyze_hybrid", return_value=None)
 from src.web.server import WebServer
 
 
@@ -36,6 +41,12 @@ def _make_dummy_wav(frames: int = 240) -> bytes:
 
 
 class TestLocalTtsKanjiReading(unittest.TestCase):
+    """Mecari 未導入時 (SudachiPy フォールバック) の安全かな補完。"""
+
+    def setUp(self):
+        _NO_MECARI.start()
+        self.addCleanup(_NO_MECARI.stop)
+
     def test_safe_kanji_conversion_and_protections(self):
         # 漢字を含まないテキストはファストパスでそのまま返却
         plain = "こんにちは、DirectXとカタカナ123!"
@@ -84,6 +95,39 @@ class TestLocalTtsKanjiReading(unittest.TestCase):
         self.assertIn("せつな", out_hard)
         self.assertIn("きっすい", out_hard)
         self.assertIn("こもる", out_hard)
+
+
+@unittest.skipUnless(is_mecari_available(), "libmecari_bridge.so / モデル未導入環境")
+class TestLocalTtsKanjiReadingMecari(unittest.TestCase):
+    """Mecari 導入時: 漢字表記を原則保持し、英数字混在や未知語のみを局所的に読み補助する。"""
+
+    def test_keeps_kanji_and_assists_ascii(self):
+        # 辞書既知の漢字は VOICEVOX 側 (OpenJTalk) の読み・アクセントを活かすため漢字のまま渡す
+        self.assertEqual(TextCleaner.convert_kanji_for_local_tts("薔薇を見て行ってみよう"), "薔薇を見て行ってみよう")
+
+        # 半角英字はカタカナ読みへ補助し、かな・数字・記号は元表記を維持する
+        out_plain = TextCleaner.convert_kanji_for_local_tts("こんにちは、DirectXとカタカナ123!")
+        self.assertNotRegex(out_plain, r"[A-Za-z]")
+        self.assertTrue(out_plain.startswith("こんにちは、"))
+        self.assertIn("カタカナ123", out_plain)
+
+        # 数字＋英字の連結 (5s) はまとめて読む
+        self.assertIn("ゴエス", TextCleaner.convert_kanji_for_local_tts("5sでリスポーンする"))
+
+    def test_beep_tag_is_preserved(self):
+        out = TextCleaner.convert_kanji_for_local_tts("今日は<<__BEEP:1__>>でAPIを見る")
+        self.assertIn("<<__BEEP:1__>>", out)
+        self.assertIn("今日は", out)
+        self.assertNotIn("API", out)
+
+    def test_falls_back_to_sudachi_per_segment_when_mecari_fails(self):
+        # Mecari の解析が失敗した区間は、その区間だけ従来の SudachiPy かな補完になる
+        with _NO_MECARI:
+            self.assertEqual(
+                TextCleaner.convert_kanji_for_local_tts("方角を見る"),
+                TextCleaner._convert_kanji_sudachi("方角を見る"),
+            )
+            self.assertNotIn("方角", TextCleaner.convert_kanji_for_local_tts("方角を見る"))
 
 
 class TestCommonReadingDictAndMMO(unittest.TestCase):
@@ -203,6 +247,9 @@ class TestTTSManagerLocalKanjiRouting(unittest.IsolatedAsyncioTestCase):
         self._tmpdir.cleanup()
 
     async def test_local_tts_only_kanji_conversion_and_cache_isolation(self):
+        # かな補完が実際に文字列を変える経路 (SudachiPy フォールバック) でキャッシュ分離を検証する
+        _NO_MECARI.start()
+        self.addCleanup(_NO_MECARI.stop)
         wav = _make_dummy_wav()
         src_text = "薔薇を見て行ってみよう"
         converted_expected = TextCleaner.convert_kanji_for_local_tts(src_text)
@@ -379,7 +426,8 @@ class TestCommonDictAndConfigWebAPI(unittest.IsolatedAsyncioTestCase):
             gb = await g.json()
             self.assertTrue(any(x["word"] == "宝珠" for x in gb["search_results"]))
 
-            p = await self.client.post("/api/common_dict/preview", json={"text": "宝珠とDirectXと薔薇"})
+            with _NO_MECARI:  # 段階別プレビューの「漢字かな補完」は SudachiPy フォールバック経路で検証
+                p = await self.client.post("/api/common_dict/preview", json={"text": "宝珠とDirectXと薔薇"})
             self.assertEqual(p.status, 200)
             pb = await p.json()
             self.assertIn("ほうじゅ", pb["after_common_dict"])

@@ -1,8 +1,19 @@
 # ==============================================================================
 # TTSBot Multi-stage Dockerfile
-# Stage 1: Builder (Cコンパイラ・ヘッダー等を備えてwheelをビルド)
+# Stage 0: Mecari Artifact (プリビルド済み成果物イメージ参照、ENABLE_MECARI=0 で無効化可)
+# Stage 1: Python Builder (Cコンパイラ・ヘッダー等を備えてwheelをビルド)
 # Stage 2: Runtime (実行に必要な共有ライブラリとPython成果物のみの最小イメージ)
 # ==============================================================================
+
+ARG ENABLE_MECARI=1
+ARG MECARI_IMAGE=madpiero/ttsbot-mecari:20261214
+
+FROM --platform=linux/amd64 ${MECARI_IMAGE} AS mecari-mode-1
+
+FROM python:3.14-slim AS mecari-mode-0
+RUN mkdir -p /mecari
+
+FROM mecari-mode-${ENABLE_MECARI} AS mecari-dist
 
 # --- Stage 1: Builder ---
 FROM python:3.14-slim AS builder
@@ -27,16 +38,20 @@ RUN pip install --no-cache-dir --prefix=/install -r requirements.txt -r requirem
 
 # --- Stage 2: Runtime ---
 FROM python:3.14-slim AS runner
+ARG TARGETARCH
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONPATH=/app \
-    TZ=Asia/Tokyo
+    TZ=Asia/Tokyo \
+    MECARI_LIB_DIR=/usr/local/lib/mecari \
+    MECARI_MODEL_PATH=/usr/local/lib/mecari/mecari_prons_pitch.bin
 
 # ランタイムに必要なパッケージのみをインストール (gcc, python3-dev, libopus-dev等のビルドツールは排除)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
     libopus0 \
+    libatomic1 \
     open-jtalk \
     open-jtalk-mecab-naist-jdic \
     ca-certificates \
@@ -45,8 +60,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && ln -snf /usr/share/zoneinfo/$TZ /etc/localtime && echo $TZ > /etc/timezone \
     && rm -rf /var/lib/apt/lists/*
 
-# BuilderステージでビルドしたPythonパッケージを /usr/local へ転送
+# BuilderステージでビルドしたPythonパッケージとMecariネイティブライブラリを転送
 COPY --from=builder /install /usr/local
+COPY --from=mecari-dist /mecari /usr/local/lib/mecari
+RUN if [ "${TARGETARCH:-amd64}" != "amd64" ]; then rm -rf /usr/local/lib/mecari/*; fi
 
 WORKDIR /app
 
@@ -63,4 +80,3 @@ COPY openjtalk_voices/ ./openjtalk_voices/
 
 # ボットの起動
 CMD ["python", "-m", "src.main"]
-

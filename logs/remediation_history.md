@@ -360,3 +360,81 @@
   - 本番コンテナ (`ttsbot-app-1`) を最小限の切り替えで更新後、DB からの VC & STT 自動復元が正常動作。
   - 実 VC 発話にて `Mode=aead_xchacha20_poly1305_rtpsize`, `Decoded=331 DecErr=0 TransErr=0 DaveErr=0` となり、早耳 Live から `latency=156.8ms` / `272.1ms` で確定字幕（「まだ迷ってる。」「画面をスマホを見たらね。ついついこと。」）を受信し、`#喫煙所-全体vc聞き専 (1225267423259787305)` へリアルタイム投稿されたことを本番実機で確認完了。
 
+
+## 2026-12-14 21:05 Mecari ハイブリッド日本語解析・アクセント句境界保護・全体イントネーション分散合成の実装
+- **背景・目的**:
+  - 長文チャンク分散合成時の途切れ境界（活用語尾や助詞の分断、および `convert_kanji_for_local_tts()` による一括ひらがな化）に起因するアクセント崩壊・誤連濁（例: `その箱` → `そのばこ`, `キャラ残して` → `キャラの腰て`, `なりふりかまって | られない` 等）を解消し、同時に分散処理の効率化（`audio_query` 往復の N 回→1 回集約および無音水増し削減）を実現するため、`google/mecari`（パターンA：漢字保持＋局所読み補助＋制約ハイブリッド）を組み込み。
+- **実施内容**:
+  1. `tools/mecari_bridge/` (`mecari_bridge.h`, `mecari_bridge.cc`, `BUILD`) & `Dockerfile`:
+     - C++20 + Clang 22 + Bazel 9 (`oss-linux-latest`, Debian 13/GLIBC 2.41 互換) を用いたマルチステージ `mecari-builder` ステージを構築。ICU データを内蔵した共有ライブラリ `libmecari_bridge.so` (13MB) と量子化モデル `mecari_prons_pitch.bin` (29MB) を `/usr/local/lib/mecari` へ同梱する構成を追加。
+  2. `src/utils/mecari_bridge.py`:
+     - `libmecari_bridge.so` の `ctypes` ラッパー（GIL 自動解放、LRU キャッシュ 256 件、未導入時は安全に Sudachi フォールバック）。
+     - SudachiPy で高信頼な一般漢字読みを制約ピン止めしつつ（1 文字漢字の誤連濁・文脈揺れ語は除外）、`mecari` の制約解析 (`ApplyMarkupConstraints`) で全体のアクセント句境界 (`^`) と読みを算出。原則漢字を保持したまま英数字混在 (`5s` → `ゴエス`) と Sudachi OOV 漢字のみを局所補助する `analyze_hybrid()` を実装。
+  3. `src/utils/text_cleaner.py`:
+     - `convert_kanji_for_local_tts()` をハイブリッド方式（`mecari` 利用可能時は漢字保持＋局所補助、未導入時は従来フォールバック）へ更新。
+     - `_split_by_mecari_phrases()` を追加し、`_split_long_sentence_morphological()`, `_hardcap_slice()`, `apply_head_chunk_limit()` でアクセント句境界 (`^`) を尊重して分割するよう改善（Sudachi フォールバック側でも `て/で` 後続の `助動詞` 分断を修正）。
+     - `TextChunk` に `precomputed_query`, `precomputed_prosody_detail`, `boundary_trim_start`, `boundary_trim_end` を追加。
+  4. `src/tts/protocols/worker_protocol.py`, `src/tts/ws_node_adapter.py`, `worker/volunteer_worker.py`, `src/web/static/agent.py`:
+     - `SynthesizeRequest` と WS ワーカー登録 (`specs["supports_precomputed_query"]`) を拡張し、事前計算済み `query_data` / `prosody_detail` と境界無音長 (`pre_phoneme_length` / `post_phoneme_length`) に対応（未更新の旧 WS ワーカーへは従来ペイロードのみ送信する完全後方互換）。
+  5. `src/tts/voicevox_tts.py`, `src/tts/sharevox_tts.py`, `src/tts/coeiroink_tts.py`, `src/tts/manager.py`, `src/cogs/vc_handler.py`:
+     - `fetch_audio_query()` / `fetch_estimate_prosody()` および事前計算済みプロソディによる `/synthesis` 直接実行を追加。
+     - `TTSManager.prepare_distributed_prosody()` で複数本文チャンクに対し全文一括解析を 1 回のみ実行し、厳密なモーラ数照合を通過した場合のみ各チャンクへスライス注入＋境界前後無音 (`0.02s`) 短縮を適用（不一致・失敗時は安全に通常のチャンク別テキスト合成へフォールバック）。
+     - `vc_handler.py` で名前プレフィックス (`c0`) の TTFS 0ms 送信を妨げずに `prepare_distributed_prosody()` を実行するよう統合。
+- **検証結果**:
+  - 変更 11 ファイルの `py_compile` 通過。
+  - 隔離テストコンテナ（`libmecari_bridge.so` + テスト用 VOICEVOX コンテナ）にて実ログ 6 サンプルすべてでプロソディスライス照合 **6/6 成功**、有効 WAV 生成、`WSWorkerNode` 新旧互換テスト合格、`mecari` 未配置時の安全フォールバック確認。
+  - サンドボックス実行 (`IMAGE=madpiero/ttsbot:latest ./scripts/run_sandbox_test.sh python3 -m unittest discover tests`) にて既存全 **324 tests OK (22.034s)**。
+  - 一時コンテナ (`ttsbot-mecari-dev`, `ttsbot-voicevox-e2e`) および一時展開ファイルはすべて破棄済み。本番反映（`./scripts/rolling_update.sh --build`）は安全タイミング確認の上で実施予定。
+
+## 2026-12-14 21:22 プロソディ署名付きキャッシュ (案A) ＆ ローカル分散系向け Mecari 細粒度分割の実装
+- **背景・目的**:
+  - 同一文字列でも文内位置（文頭高め / 文中つなぎ / 文末下がり）や境界無音短縮（`0.02s`）によってイントネーション・音声長が異なる分散チャンクが、従来の文字列基準キャッシュに誤ヒットして抑揚が浮いたり単独キャッシュを汚染したりする問題を防ぐ。
+  - あわせて、`mecari` のアクセント句境界 (`^`) ＋全体イントネーション注入を活かし、ローカル分散系（VOICEVOX / SHAREVOX / COEIROINK）で発音を壊さず今より細かく安全にチャンク分割して並列分散効率と初速を向上させる。
+- **実施内容**:
+  1. `src/tts/manager.py` (案A: プロソディ・イントネーション署名付きキャッシュ＆境界ポーズ極小化):
+     - `TTSManager._build_prosody_cache_signature()` を新設。`precomputed_query`（読み・アクセント核・疑問フラグ・ポーズ・`int(round(math.log2(pitch)*16))` 約 0.75 半音刻み量子化 F0 軌跡）、`precomputed_prosody_detail`（COEIROINK 音素・アクセント）、および `pre_phoneme_length` / `post_phoneme_length` から 12 桁の署名ハッシュを生成。
+     - `TTSManager.get_chunk_audio()` のローカル系キャッシュキー (`cache_key_text`) に `\x1f#ps:<sig>` を結合（`prosody_sig is None` の単独チャンク・定型挨拶・発言者名プレフィックス・クラウド TTS は従来キーを 100% 維持し、既存キャッシュと自然世代交代）。
+     - `TTSManager.prepare_distributed_prosody()` で連続境界 (`boundary_trim_end=True`) の `pause_after_ms` を `min(..., 15)` に丸める処理を追加。
+  2. `src/utils/text_cleaner.py` (ローカル分散系向け Mecari 細粒度分割):
+     - モジュール関数 `_count_kana_moras()` を新設（小文字拗音を直前モーラと合算し促音・撥音・長音は 1 モーラ計上）。
+     - `TextCleaner._split_by_mecari_phrases_fine()` を新設し、ローカル系エンジン指定時（`voicevox` / `sharevox` / `coeiroink`）に `head_target_moras=9`・`body_target_moras=13`・`min_moras=5`・`max_chunks=6`（隣接最小ペアマージで厳密上限保護＋10モーラ以下短文分割スキップ）で `^` 境界を細粒度グルーピング。クラウド TTS・エンジン未指定時は従来粒度を維持。
+     - `_split_by_mecari_phrases()` / `_split_by_mecari_phrases_fine()` の途中区切り種別を `"mecari_phrase"` へ変更し、`_split_plain_text()` で `pause_ms = 10` を付与。
+  3. `tests/test_mecari_prosody_cache.py` (10件新規作成):
+     - プロソディ署名（None 維持 / 無音長差 / 0.75 半音丸め一致と文頭 vs 文中 F0 分離 / COEIROINK）、`get_chunk_audio` の文脈別分離＆一致キャッシュヒット＆単独キャッシュ非汚染、`prepare_distributed_prosody` ポーズ丸め、細粒度モーラ分割（短文保護・エンジン種別ゲート・`max_chunks` 保護）を検証。
+- **検証結果**:
+  - `python3 -m py_compile src/tts/manager.py src/utils/text_cleaner.py tests/test_mecari_prosody_cache.py`: 構文エラーなし。
+  - サンドボックス実行 (`IMAGE=madpiero/ttsbot:latest ./scripts/run_sandbox_test.sh python3 -m unittest tests/test_mecari_prosody_cache.py`): **10 tests OK (0.240s)**。
+  - サンドボックス全テスト (`IMAGE=madpiero/ttsbot:latest ./scripts/run_sandbox_test.sh python3 -m unittest discover tests`): **334 tests OK (24.206s)**。
+  - `docker ps -a` で検証用一時コンテナ残骸ゼロ、稼働中本番コンテナ (`ttsbot-app-1` `Up 3 days (healthy)`) 無停止を確認済み。
+  - ※本番コンテナへの反映 (`./scripts/rolling_update.sh --build`) はユーザー確認待ちのため未実施。
+
+## 2026-12-14 21:41 Mecari ハイブリッド解析＋細粒度分割＋プロソディ署名キャッシュの本番反映とドキュメント最新化
+- **実施内容**:
+  1. **本番ローリングアップデート (`./scripts/rolling_update.sh --build`)**:
+     - `Stage 0: mecari-builder` 初回ビルドを含む新イメージ `madpiero/ttsbot:latest` の裏ビルド（`16m30s`）完了後、最小瞬断で `ttsbot-app-1` を切り替え（`ttsbot-tunnel-1` 無停止維持）。
+  2. **ドキュメント最新化**:
+     - `README.md` / `README.en.md` / `MANUAL.md` / `RELEASE_NOTES.md` / `NOTICE.md` へ `google/mecari`（Apache-2.0）帰属表示、Mecari × SudachiPy ハイブリッド解析（漢字保持＋局所読み補助）、ローカル分散系向け細粒度 `^` 境界モーラ分割、全文 1 回プロソディ解析→並列 `/synthesis` 分散、プロソディ署名付きキャッシュ（案 A）の最新仕様を反映。
+- **本番実機検証結果**:
+  - `docker ps --filter name=ttsbot-`: `ttsbot-app-1` `healthy` 復帰、`ttsbot-tunnel-1` 健全稼働。
+  - `curl -sS http://127.0.0.1:8088/health`: HTTP 200 OK（`status="ok"`, `is_ready=true`, `guilds_count=2`, `workers.count=12` 全ノード `is_healthy=true`）。
+  - `docker logs ttsbot-app-1`: `[Mecari] ネイティブハイブリッド解析エンジンをロード完了 (mecari_prons_pitch.bin)`、ホットウォーム完了 (`SudachiPy/Janome/Mecari=ON/Dict=18420+0, 3272.2ms`)、Bot #1〜#5 接続および既存 VC 自動復旧完了、エラー・トレースバック 0 件。
+  - コンテナ内 `docker exec ttsbot-app-1 python3 -c ...`: `is_mecari_available() == True`、`analyze_hybrid('その箱に詰めてる')` → `local_text='その箱に詰めてる'`, `bounds=[4]`、`TextCleaner.split_into_chunks('そうだけど一応キャラ残しててその箱に詰めてるよ', engine='voicevox')` → `[('そうだけど', 10), ('一応キャラ残してて', 10), ('その箱に詰めてるよ', 0)]` を実機確認完了。
+
+## 2026-12-14 22:20 Docker プリビルド切り出し (案1-A) ＆ `mecari` 由来カナ/音素プロソディ救済 (`PROSODY_KANA_MODE`) の実装と本番反映
+- **背景・目的**:
+  - 本体 `Dockerfile` が毎回 `google/mecari` の C++/Bazel フルビルド（約 16 分）を `HEAD` 追従で実行する構造を解消し、他環境・GitHub Actions でのビルド信頼性と速度（数十秒）を確保する。
+  - 同時に、全体 `/audio_query`（`/v1/estimate_prosody`）との拍数・境界照合が万一不一致になった場合でも、チャンク別合成へ落とさず `mecari` 由来の AquesTalk カナ (`is_kana=true`) / COEIROINK `prosodyDetail` で全体イントネーション分散を救済できるようにする。
+- **実施内容**:
+  1. **Mecari 成果物イメージ切り出し (`Dockerfile.mecari`, `.github/workflows/build-mecari.yml`, `Dockerfile`)**:
+     - 検証済み `google/mecari` コミット SHA (`8c688b865ea15adec1c7d8a7454d5dee6aa8ea95`) 固定の `Dockerfile.mecari` と手動実行ワークフロー `.github/workflows/build-mecari.yml` を新設し、42MB のプリビルド成果物 `madpiero/ttsbot-mecari:20261214` を出力。
+     - 本体 `Dockerfile` は `ENABLE_MECARI=1`（既定）で `madpiero/ttsbot-mecari:20261214` を参照し、`ENABLE_MECARI=0` または非 `amd64` 環境では自動スキップして `SudachiPy` 単独へフォールバック。
+  2. **`mecari` 由来 AquesTalk カナ / COEIROINK `prosodyDetail` 変換 (`src/utils/mecari_bridge.py`)**:
+     - `expand_long_vowels_katakana()`・`split_katakana_moras()`・`build_voicevox_kana_from_chunks()`・`build_coeiroink_prosody_from_chunks()` を新設（長音展開・平板 `accent=len(moras)`・促音直後ガード・疑問符/読点境界・COEIROINK 音素＋0/1 アクセント構築、未対応文字時は安全に `None` 返却）。
+  3. **設定フラグ・クライアント・Manager 統合 (`src/config.py`, `config.yaml`, `src/tts/voicevox_tts.py`, `src/tts/sharevox_tts.py`, `src/tts/manager.py`)**:
+     - `prosody_kana_mode`（`PROSODY_KANA_MODE`: `fallback` [既定] / `always` / `off`）および `fetch_audio_query_from_kana()` を追加。`TTSManager.prepare_distributed_prosody()` で `fallback` 時照合失敗救済 (`ok_kana_fallback`) および `always` 時優先使用 (`ok_kana`) を実装。
+  4. **テスト・ドキュメント更新 (`tests/test_mecari_prosody_cache.py`, `README*.md`, `MANUAL.md`, `RELEASE_NOTES.md`)**:
+     - 新機能ユニットテスト 9 件追加（合計 19 件・全体 346 件）。各種ドキュメント最新化完了。
+- **検証・本番反映結果**:
+  - 実機エンジン検証（VOICEVOX `50021` / SHAREVOX `50025` / COEIROINK GPU `192.168.11.200:50031`）：全 4 サンプル（長音・促音・拗音・疑問文・読点・平板型）で正常 `RIFF` WAV 生成を確認。
+  - `ENABLE_MECARI=0` ステージビルド (`2.3s`)、ホスト全 `.py` 構文チェック、および CI 再現条件 (`MECARI_LIB_DIR=/nonexistent MECARI_MODEL_PATH=/nonexistent`) サンドボックス全テスト **346 tests OK (23.731s)**。
+  - `./scripts/rolling_update.sh --build` による軽量 `Dockerfile` 本番反映：ビルド `106.6s`・合計 `2m30s` で完了し、`ttsbot-app-1` `healthy` 復帰、`is_mecari_available() == True`, `prosody_kana_mode == "fallback"`, `/health` HTTP 200 OK、エラーログ 0 件を確認。

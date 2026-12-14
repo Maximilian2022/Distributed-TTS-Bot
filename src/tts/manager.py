@@ -2,17 +2,26 @@ import os
 import time
 import io
 import json
+import math
+import hashlib
 import wave
 import asyncio
 import contextvars
 import logging
+import re
 import aiohttp
 from pathlib import Path
 from typing import Dict, Any, Optional, List, Tuple, Callable, Awaitable, Set
 
 from src.cache_manager import CacheManager
 from src.config import AppConfig, VoiceConfig
-from src.utils.text_cleaner import TextCleaner, TextChunk
+from src.utils.text_cleaner import TextCleaner, TextChunk, get_sudachi_tokenizer, register_fine_split_config
+from src.utils.mecari_bridge import (
+    analyze_hybrid,
+    count_kana_moras,
+    build_voicevox_kana_from_chunks,
+    build_coeiroink_prosody_from_chunks,
+)
 from src.utils.async_task import safe_create_task
 from src.utils.latency_profiler import latency_profiler
 from src.utils.alert_service import alert_service, CATEGORY_MASTER_ENGINE, SEVERITY_WARNING, SEVERITY_CRITICAL
@@ -28,6 +37,10 @@ from .node_pool import TTSNodePool, scan_local_coeiroink_models
 from src.resource_manager import HighLoadFallbackException, SynthesisTimeoutException
 
 logger = logging.getLogger(__name__)
+
+_PROSODY_STATS_LOG_EVERY = 50
+_PROSODY_SUCCESS_REASONS = frozenset({"ok", "ok_kana", "ok_kana_fallback"})
+_RE_SENTENCE_PUNCT_END = re.compile(r"[、。！？…,.\!\?]$")
 
 # 並列チャンク合成時のタスク間ワーカーラベル競合を防ぐタスクローカル辞書
 _CTX_WORKER_LABELS: contextvars.ContextVar[Optional[Dict[str, str]]] = contextvars.ContextVar(
@@ -60,6 +73,8 @@ class TTSManager:
 
     def __init__(self, config: AppConfig, cache_manager: CacheManager, database=None, resource_manager=None):
         self.config = config
+        # Mecari 細粒度分割フラグ (mecari_fine_split) を分割処理全体から参照できるよう登録 (/reload にも追従)
+        register_fine_split_config(config)
         self.cache_manager = cache_manager
         self.db = database
         self.resource_manager = resource_manager
@@ -691,7 +706,7 @@ class TTSManager:
 
     def _acquire_local_task(
         self,
-        key: Tuple[str, str, str, str, float],
+        key: Tuple[Any, ...],
         factory: Callable[[], Awaitable[Optional[bytes]]],
     ) -> Tuple[asyncio.Task, "_InflightLocal", Any]:
         """
@@ -863,6 +878,10 @@ class TTSManager:
         prefer_earliest_finish: bool = False,
         avoid_nodes: Optional[Set[str]] = None,
         guild_id: Optional[Any] = None,
+        precomputed_query: Optional[Dict[str, Any]] = None,
+        precomputed_prosody_detail: Optional[List[Any]] = None,
+        pre_phoneme_length: Optional[float] = None,
+        post_phoneme_length: Optional[float] = None,
     ) -> Optional[bytes]:
         """
         ローカルTTSエンジン（VOICEVOX, SHAREVOX, COEIROINK）の共通合成処理 (A-5, E-4)。
@@ -877,6 +896,14 @@ class TTSManager:
             route_kwargs["avoid_nodes"] = avoid_nodes
         if guild_id is not None:
             route_kwargs["guild_id"] = guild_id
+        if precomputed_query is not None and engine_name in ("voicevox", "sharevox"):
+            route_kwargs["precomputed_query"] = precomputed_query
+        if precomputed_prosody_detail is not None and engine_name == "coeiroink":
+            route_kwargs["precomputed_prosody_detail"] = precomputed_prosody_detail
+        if pre_phoneme_length is not None:
+            route_kwargs["pre_phoneme_length"] = pre_phoneme_length
+        if post_phoneme_length is not None:
+            route_kwargs["post_phoneme_length"] = post_phoneme_length
 
         # 外部GPUノードが稼働している場合は、Master自機コンテナ起動とホスト排他ロックをバイパスして即時並行実行
         if pool.has_active_external_gpu_node():
@@ -934,6 +961,10 @@ class TTSManager:
         depletion_deadline_fn: Optional[Callable[[], float]] = None,
         pre_resolved_local_text: Optional[str] = None,
         guild_id: Optional[Any] = None,
+        precomputed_query: Optional[Dict[str, Any]] = None,
+        precomputed_prosody_detail: Optional[List[Any]] = None,
+        pre_phoneme_length: Optional[float] = None,
+        post_phoneme_length: Optional[float] = None,
     ) -> Tuple[bytes, str, str]:
         """
         単一のテキストパーツを合成。
@@ -954,6 +985,10 @@ class TTSManager:
         # ローカルTTS専用: 事前解決済みテキストがあれば再利用して二重Sudachi解析を排除
         _local_text_cache: Optional[str] = pre_resolved_local_text
         _extra_local_kw: Dict[str, Any] = {"guild_id": guild_id} if guild_id is not None else {}
+        if pre_phoneme_length is not None:
+            _extra_local_kw["pre_phoneme_length"] = pre_phoneme_length
+        if post_phoneme_length is not None:
+            _extra_local_kw["post_phoneme_length"] = post_phoneme_length
 
         def _get_local_text() -> str:
             nonlocal _local_text_cache
@@ -966,13 +1001,22 @@ class TTSManager:
             return _local_text_cache
 
         async def _try_voicevox(style_val: str) -> Optional[bytes]:
-            return await self._try_local_engine("voicevox", self.voicevox_client, self.voicevox_pool, _get_local_text(), style_val, pitch, speed, is_longest_chunk, prefer_earliest_finish, avoid_nodes, **_extra_local_kw)
+            vv_kw = dict(_extra_local_kw)
+            if precomputed_query is not None and primary_provider == "voicevox":
+                vv_kw["precomputed_query"] = precomputed_query
+            return await self._try_local_engine("voicevox", self.voicevox_client, self.voicevox_pool, _get_local_text(), style_val, pitch, speed, is_longest_chunk, prefer_earliest_finish, avoid_nodes, **vv_kw)
 
         async def _try_sharevox(style_val: str) -> Optional[bytes]:
-            return await self._try_local_engine("sharevox", self.sharevox_client, self.sharevox_pool, _get_local_text(), style_val, pitch, speed, is_longest_chunk, prefer_earliest_finish, avoid_nodes, **_extra_local_kw)
+            sv_kw = dict(_extra_local_kw)
+            if precomputed_query is not None and primary_provider == "sharevox":
+                sv_kw["precomputed_query"] = precomputed_query
+            return await self._try_local_engine("sharevox", self.sharevox_client, self.sharevox_pool, _get_local_text(), style_val, pitch, speed, is_longest_chunk, prefer_earliest_finish, avoid_nodes, **sv_kw)
 
         async def _try_coeiroink(voice_val: str) -> Optional[bytes]:
-            return await self._try_local_engine("coeiroink", self.coeiroink_client, self.coeiroink_pool, _get_local_text(), voice_val, pitch, speed, is_longest_chunk, prefer_earliest_finish, avoid_nodes, **_extra_local_kw)
+            ci_kw = dict(_extra_local_kw)
+            if precomputed_prosody_detail is not None and primary_provider == "coeiroink":
+                ci_kw["precomputed_prosody_detail"] = precomputed_prosody_detail
+            return await self._try_local_engine("coeiroink", self.coeiroink_client, self.coeiroink_pool, _get_local_text(), voice_val, pitch, speed, is_longest_chunk, prefer_earliest_finish, avoid_nodes, **ci_kw)
 
         preview_text = text[:30] + ("..." if len(text) > 30 else "")
 
@@ -1222,8 +1266,16 @@ class TTSManager:
 
             # 同一パーツのローカル合成を共有 (先行合成と再生側の二重発注防止)
             local_task_text = _get_local_text()
+            # キャッシュキーと同じプロソディ署名 (読み・アクセント・F0・境界無音長) で合流可否を判定し、
+            # 同一テキストでも抑揚や無音長が異なるチャンク同士が誤って同じ音声を共有しないようにする
+            prosody_sig = self._build_prosody_cache_signature(
+                precomputed_query=precomputed_query,
+                precomputed_prosody_detail=precomputed_prosody_detail,
+                pre_phoneme_length=pre_phoneme_length,
+                post_phoneme_length=post_phoneme_length,
+            )
             prim_task, inflight_entry, joined = self._acquire_local_task(
-                (prim_prov, prim_param, local_task_text, str(pitch), float(speed)),
+                (prim_prov, prim_param, local_task_text, str(pitch), float(speed), prosody_sig or ""),
                 lambda: _call_provider(prim_prov, prim_param),
             )
             self._inflight_join_info[(str(speaker_id), text)] = joined
@@ -1427,6 +1479,384 @@ class TTSManager:
         except Exception:
             pass
         raise TTSError(err_summary)
+    @staticmethod
+    def _count_kana_moras(kana_text: str) -> int:
+        return count_kana_moras(kana_text)
+
+    @classmethod
+    def _estimate_chunk_moras(cls, text: str) -> Optional[int]:
+        """Mecari (優先) または SudachiPy からチャンクの期待モーラ数を算出する。"""
+        if not text or not text.strip():
+            return 0
+        h_res = analyze_hybrid(text, get_sudachi_tokenizer, apply_reading_assist=False)
+        if h_res is not None and h_res.phrases:
+            total = sum(cls._count_kana_moras(p.get("pron_hira", "")) for p in h_res.phrases)
+            if total > 0:
+                return total
+        tok_fn, mode = get_sudachi_tokenizer()
+        if tok_fn is not None and mode is not None:
+            try:
+                total = 0
+                for tok in tok_fn.tokenize(text, mode):
+                    pos = tok.part_of_speech()
+                    if pos and pos[0] in ("記号", "補助記号", "空白"):
+                        continue
+                    r = tok.reading_form()
+                    m = cls._count_kana_moras(r) if r else cls._count_kana_moras(tok.surface())
+                    total += m
+                return total if total > 0 else None
+            except Exception:
+                return None
+        return None
+
+    async def prepare_distributed_prosody(
+        self,
+        chunks: List[TextChunk],
+        speaker_id: str,
+        guild_id: Optional[Any] = None,
+        local_tts_kanji_reading: bool = True,
+    ) -> int:
+        """
+        複数チャンクの本文に対して全文一括の韻律解析 (VOICEVOX/SHAREVOX: /audio_query,
+        COEIROINK: /v1/estimate_prosody) を 1 回だけ実行し、厳密なモーラ照合で各チャンクへスライス注入する。
+        照合不一致や未対応時は 0 を返し、安全に通常のチャンク別テキスト合成へフォールバックする。
+        照合結果は INFO ログで集計する (不一致は都度、成功率は _PROSODY_STATS_LOG_EVERY 回ごと)。
+        """
+        provider, applied, reason, info = await self._prepare_distributed_prosody_impl(
+            chunks, speaker_id, guild_id=guild_id, local_tts_kanji_reading=local_tts_kanji_reading
+        )
+        if reason not in ("not_local", "single_chunk"):
+            self._record_prosody_slice_outcome(provider, reason, info)
+        return applied
+
+    def _record_prosody_slice_outcome(self, provider: str, reason: str, info: Dict[str, Any]) -> None:
+        stats: Dict[str, Dict[str, int]] = self.__dict__.setdefault("_prosody_slice_stats", {})
+        prov_stats = stats.setdefault(provider, {})
+        prov_stats[reason] = prov_stats.get(reason, 0) + 1
+        total = sum(prov_stats.values())
+
+        if reason not in _PROSODY_SUCCESS_REASONS:
+            logger.info(
+                f"🧩 [ProsodySlice] {provider.upper()} 全体プロソディ照合失敗 → チャンク別合成へフォールバック "
+                f"(reason={reason}, expected={info.get('expected')}, engine={info.get('engine')}, "
+                f"chunks={info.get('chunks')})"
+            )
+        elif reason == "ok_kana_fallback":
+            logger.debug(
+                f"🧩 [ProsodySlice] {provider.upper()} Mecari カナ/音素プロソディで救済成功 "
+                f"(expected={info.get('expected')}, engine={info.get('engine')})"
+            )
+        if total % _PROSODY_STATS_LOG_EVERY == 0:
+            ok = sum(prov_stats.get(r, 0) for r in _PROSODY_SUCCESS_REASONS)
+            logger.info(
+                f"📊 [ProsodySlice] {provider.upper()} 累計照合成功率 {ok}/{total} ({ok * 100.0 / total:.1f}%) "
+                f"内訳={dict(sorted(prov_stats.items()))}"
+            )
+
+    @staticmethod
+    def _inject_vv_prosody_slices(
+        chunks: List[TextChunk],
+        body_indices: List[int],
+        full_query: Dict[str, Any],
+        aps: List[Dict[str, Any]],
+        slices_idx: List[Tuple[int, int]],
+    ) -> int:
+        applied = 0
+        for k, (sb, se) in enumerate(slices_idx):
+            ch = chunks[body_indices[k]]
+            sub_aps = [dict(ap) for ap in aps[sb:se]]
+            sub_q = dict(full_query)
+            sub_q["accent_phrases"] = sub_aps
+            has_pause = bool(sub_aps and sub_aps[-1].get("pause_mora")) or bool(_RE_SENTENCE_PUNCT_END.search(ch.text.strip()))
+            if k < len(slices_idx) - 1 and not has_pause:
+                ch.boundary_trim_end = True
+                ch.pause_after_ms = min(int(getattr(ch, "pause_after_ms", 0) or 0), 15)
+                chunks[body_indices[k + 1]].boundary_trim_start = True
+            ch.precomputed_query = sub_q
+            applied += 1
+        return applied
+
+    @staticmethod
+    def _inject_coeiroink_prosody_chunks(
+        chunks: List[TextChunk],
+        body_indices: List[int],
+        details_per_chunk: List[List[Any]],
+    ) -> int:
+        applied = 0
+        for k, chunk_detail in enumerate(details_per_chunk):
+            ch = chunks[body_indices[k]]
+            has_pause = bool(_RE_SENTENCE_PUNCT_END.search(ch.text.strip()))
+            if k < len(details_per_chunk) - 1 and not has_pause:
+                ch.boundary_trim_end = True
+                ch.pause_after_ms = min(int(getattr(ch, "pause_after_ms", 0) or 0), 15)
+                chunks[body_indices[k + 1]].boundary_trim_start = True
+            ch.precomputed_prosody_detail = [list(p) for p in chunk_detail]
+            applied += 1
+        return applied
+
+    async def _apply_vv_kana_prosody(
+        self,
+        client: Any,
+        chunks: List[TextChunk],
+        body_indices: List[int],
+        body_local_texts: List[str],
+        voice_param: str,
+        guild_id: Optional[Any],
+    ) -> Optional[int]:
+        if not hasattr(client, "fetch_audio_query_from_kana"):
+            return None
+        kana_res = build_voicevox_kana_from_chunks(body_local_texts, get_sudachi_tokenizer)
+        if kana_res is None:
+            return None
+        kana_str, chunk_phrase_counts = kana_res
+        full_query = await client.fetch_audio_query_from_kana(kana_str, voice_param, guild_id=guild_id)
+        if not isinstance(full_query, dict):
+            return None
+        aps = full_query.get("accent_phrases")
+        if not isinstance(aps, list) or len(aps) != sum(chunk_phrase_counts):
+            return None
+        slices_idx: List[Tuple[int, int]] = []
+        cursor = 0
+        for cnt in chunk_phrase_counts:
+            slices_idx.append((cursor, cursor + cnt))
+            cursor += cnt
+        return self._inject_vv_prosody_slices(chunks, body_indices, full_query, aps, slices_idx)
+
+    async def _apply_coeiroink_mecari_prosody(
+        self,
+        chunks: List[TextChunk],
+        body_indices: List[int],
+        body_local_texts: List[str],
+    ) -> Optional[int]:
+        chunk_details = build_coeiroink_prosody_from_chunks(body_local_texts, get_sudachi_tokenizer)
+        if not chunk_details or len(chunk_details) != len(body_indices):
+            return None
+        return self._inject_coeiroink_prosody_chunks(chunks, body_indices, chunk_details)
+
+    async def _prepare_distributed_prosody_impl(
+        self,
+        chunks: List[TextChunk],
+        speaker_id: str,
+        guild_id: Optional[Any] = None,
+        local_tts_kanji_reading: bool = True,
+    ) -> Tuple[str, int, str, Dict[str, Any]]:
+        """戻り値: (provider, 適用チャンク数, 理由コード, ログ用詳細)。"""
+        voice_cfg = self._get_voice_config(speaker_id)
+        provider = (voice_cfg.provider or "").lower()
+        info: Dict[str, Any] = {}
+        if provider not in ("voicevox", "sharevox", "coeiroink"):
+            return provider, 0, "not_local", info
+
+        body_indices = [
+            i for i, ch in enumerate(chunks)
+            if not getattr(ch, "is_beep", False)
+            and not getattr(ch, "is_name_prefix", False)
+            and (ch.text or "").strip()
+        ]
+        if len(body_indices) < 2:
+            return provider, 0, "single_chunk", info
+
+        info["chunks"] = [chunks[i].text[:20] for i in body_indices]
+        body_local_texts: List[str] = []
+        expected_moras: List[int] = []
+        for idx in body_indices:
+            ch = chunks[idx]
+            loc_t = (
+                getattr(ch, "local_text", None)
+                or self.resolve_cache_text(ch.text, provider, local_tts_kanji_reading=local_tts_kanji_reading)
+            )
+            body_local_texts.append(loc_t)
+            m_cnt = self._estimate_chunk_moras(loc_t)
+            if m_cnt is None or m_cnt <= 0:
+                expected_moras = []
+                break
+            expected_moras.append(m_cnt)
+        if expected_moras:
+            info["expected"] = expected_moras
+
+        # 前半チャンク末尾に句読点が無い場合は半角スペースを入れず直接連結し、自然なアクセント結合を優先
+        full_parts: List[str] = []
+        for i, lt in enumerate(body_local_texts):
+            s = lt.strip()
+            if i > 0 and full_parts and _RE_SENTENCE_PUNCT_END.search(full_parts[-1]):
+                full_parts.append(" " + s)
+            else:
+                full_parts.append(s)
+        full_body_text = "".join(full_parts)
+        if not full_body_text.strip():
+            return provider, 0, "empty_text", info
+
+        voice_param = voice_cfg.get_primary_voice()
+        kana_mode = str(getattr(self.config, "prosody_kana_mode", "fallback") or "fallback").strip().lower()
+        if kana_mode not in ("off", "fallback", "always"):
+            kana_mode = "fallback"
+
+        if provider in ("voicevox", "sharevox"):
+            client = self.voicevox_client if provider == "voicevox" else self.sharevox_client
+
+            async def _try_standard_vv() -> Tuple[int, str]:
+                if not expected_moras:
+                    return 0, "mora_estimate_failed"
+                if not hasattr(client, "fetch_audio_query"):
+                    return 0, "unsupported_client"
+                full_query = await client.fetch_audio_query(full_body_text, voice_param, guild_id=guild_id)
+                if not isinstance(full_query, dict):
+                    return 0, "query_failed"
+                aps = full_query.get("accent_phrases")
+                if not isinstance(aps, list) or not aps:
+                    return 0, "query_empty"
+                ap_moras = [len(ap.get("moras") or []) for ap in aps]
+                info["engine"] = [
+                    "".join(str(m.get("text", "")) for m in (ap.get("moras") or [])) for ap in aps
+                ]
+                slices_idx = self._match_mora_slices(ap_moras, expected_moras)
+                if isinstance(slices_idx, str):
+                    return 0, slices_idx
+                applied = self._inject_vv_prosody_slices(chunks, body_indices, full_query, aps, slices_idx)
+                return applied, "ok"
+
+            async def _try_kana_vv() -> Optional[int]:
+                return await self._apply_vv_kana_prosody(
+                    client, chunks, body_indices, body_local_texts, voice_param, guild_id
+                )
+
+            if kana_mode == "always":
+                k_app = await _try_kana_vv()
+                if k_app:
+                    return provider, k_app, "ok_kana", info
+                s_app, s_reason = await _try_standard_vv()
+                return provider, s_app, ("ok" if s_app else s_reason), info
+
+            s_app, s_reason = await _try_standard_vv()
+            if s_app:
+                return provider, s_app, "ok", info
+            if kana_mode == "fallback":
+                k_app = await _try_kana_vv()
+                if k_app:
+                    return provider, k_app, "ok_kana_fallback", info
+            return provider, 0, s_reason, info
+
+        elif provider == "coeiroink":
+
+            async def _try_standard_ci() -> Tuple[int, str]:
+                if not expected_moras:
+                    return 0, "mora_estimate_failed"
+                if not hasattr(self.coeiroink_client, "fetch_estimate_prosody"):
+                    return 0, "unsupported_client"
+                detail = await self.coeiroink_client.fetch_estimate_prosody(full_body_text, voice_param, guild_id=guild_id)
+                if not isinstance(detail, list) or not detail:
+                    return 0, "query_failed"
+                phrase_moras = [len(p) for p in detail if isinstance(p, list)]
+                if len(phrase_moras) != len(detail):
+                    return 0, "query_malformed"
+                info["engine"] = phrase_moras
+                slices_idx = self._match_mora_slices(phrase_moras, expected_moras)
+                if isinstance(slices_idx, str):
+                    return 0, slices_idx
+                details_per_chunk = [detail[sb:se] for sb, se in slices_idx]
+                applied = self._inject_coeiroink_prosody_chunks(chunks, body_indices, details_per_chunk)
+                return applied, "ok"
+
+            async def _try_mecari_ci() -> Optional[int]:
+                return await self._apply_coeiroink_mecari_prosody(chunks, body_indices, body_local_texts)
+
+            if kana_mode == "always":
+                k_app = await _try_mecari_ci()
+                if k_app:
+                    return provider, k_app, "ok_kana", info
+                s_app, s_reason = await _try_standard_ci()
+                return provider, s_app, ("ok" if s_app else s_reason), info
+
+            s_app, s_reason = await _try_standard_ci()
+            if s_app:
+                return provider, s_app, "ok", info
+            if kana_mode == "fallback":
+                k_app = await _try_mecari_ci()
+                if k_app:
+                    return provider, k_app, "ok_kana_fallback", info
+            return provider, 0, s_reason, info
+
+        return provider, 0, "not_local", info
+
+    @staticmethod
+    def _match_mora_slices(phrase_moras: List[int], expected_moras: List[int]):
+        """
+        エンジン側アクセント句のモーラ数列を、チャンクごとの期待モーラ数で過不足なく区切る。
+        成功時は [(開始句, 終了句), ...]、失敗時は理由コード文字列を返す。
+        """
+        if sum(phrase_moras) != sum(expected_moras):
+            return "total_mismatch"
+        slices_idx: List[Tuple[int, int]] = []
+        cursor = 0
+        for target_m in expected_moras:
+            start = cursor
+            acc = 0
+            while cursor < len(phrase_moras) and acc < target_m:
+                acc += phrase_moras[cursor]
+                cursor += 1
+            if acc != target_m:
+                return "boundary_mismatch"
+            slices_idx.append((start, cursor))
+        if cursor != len(phrase_moras):
+            return "tail_mismatch"
+        return slices_idx
+
+    @staticmethod
+    def _build_prosody_cache_signature(
+        precomputed_query: Optional[Dict[str, Any]] = None,
+        precomputed_prosody_detail: Optional[List[Any]] = None,
+        pre_phoneme_length: Optional[float] = None,
+        post_phoneme_length: Optional[float] = None,
+    ) -> Optional[str]:
+        """事前計算プロソディ（読み・アクセント・F0軌跡）および境界無音長から短いキャッシュ署名を生成する。"""
+        has_vv = isinstance(precomputed_query, dict) and bool(precomputed_query.get("accent_phrases"))
+        has_ci = isinstance(precomputed_prosody_detail, list) and bool(precomputed_prosody_detail)
+        has_trim = (pre_phoneme_length is not None) or (post_phoneme_length is not None)
+        if not (has_vv or has_ci or has_trim):
+            return None
+
+        parts: List[str] = []
+        if has_vv:
+            ap_sigs: List[str] = []
+            for ap in precomputed_query["accent_phrases"]:
+                moras = ap.get("moras") or []
+                kana = "".join(str(m.get("text", "")) for m in moras)
+                pitches: List[str] = []
+                for m in moras:
+                    try:
+                        p = float(m.get("pitch", 0.0) or 0.0)
+                    except (TypeError, ValueError):
+                        p = 0.0
+                    if p > 0.0:
+                        pitches.append(str(int(round(math.log2(p) * 16))))
+                    else:
+                        pitches.append("0")
+                accent = ap.get("accent", 0)
+                interrog = int(bool(ap.get("is_interrogative")))
+                pause_m = int(bool(ap.get("pause_mora")))
+                ap_sigs.append(f"{kana}/{accent}/{interrog}/{pause_m}/{','.join(pitches)}")
+            parts.append("vv:" + "|".join(ap_sigs))
+
+        if has_ci:
+            ci_sigs: List[str] = []
+            for phrase in precomputed_prosody_detail:
+                if isinstance(phrase, list):
+                    ci_sigs.append(
+                        ",".join(
+                            f"{m.get('hira') or m.get('phoneme') or ''}:{m.get('accent', '')}"
+                            for m in phrase
+                            if isinstance(m, dict)
+                        )
+                    )
+            parts.append("ci:" + "|".join(ci_sigs))
+
+        pre_s = f"{pre_phoneme_length:.3f}" if pre_phoneme_length is not None else "d"
+        post_s = f"{post_phoneme_length:.3f}" if post_phoneme_length is not None else "d"
+        parts.append(f"pre={pre_s};post={post_s}")
+
+        raw = ";".join(parts)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+
     async def get_chunk_audio(
         self,
         text: str,
@@ -1444,6 +1874,10 @@ class TTSManager:
         depletion_deadline_fn: Optional[Callable[[], float]] = None,
         guild_id: Optional[Any] = None,
         pre_resolved_local_text: Optional[str] = None,
+        precomputed_query: Optional[Dict[str, Any]] = None,
+        precomputed_prosody_detail: Optional[List[Any]] = None,
+        pre_phoneme_length: Optional[float] = None,
+        post_phoneme_length: Optional[float] = None,
     ) -> Tuple[bytes, str, str, bool]:
         """
         単一チャンク（文パーツや発言者名プレフィックス等）の音声バイト列を取得。
@@ -1460,7 +1894,18 @@ class TTSManager:
             cache_text = pre_resolved_local_text
         else:
             cache_text = self.resolve_cache_text(text, provider, local_tts_kanji_reading=local_tts_kanji_reading)
-        cache_key = CacheManager.generate_cache_key(speaker_id, pitch, speed, cache_text, user_id=user_id)
+        prosody_sig = (
+            self._build_prosody_cache_signature(
+                precomputed_query=precomputed_query,
+                precomputed_prosody_detail=precomputed_prosody_detail,
+                pre_phoneme_length=pre_phoneme_length,
+                post_phoneme_length=post_phoneme_length,
+            )
+            if is_local
+            else None
+        )
+        cache_key_text = f"{cache_text}\x1f#ps:{prosody_sig}" if prosody_sig else cache_text
+        cache_key = CacheManager.generate_cache_key(speaker_id, pitch, speed, cache_key_text, user_id=user_id)
 
         # 1. キャッシュ確認
         cached_bytes = await self.cache_manager.get_bytes(cache_key, provider=provider)
@@ -1490,6 +1935,10 @@ class TTSManager:
             depletion_deadline_fn=depletion_deadline_fn,
             pre_resolved_local_text=cache_text if is_local else None,
             guild_id=guild_id,
+            precomputed_query=precomputed_query if is_local else None,
+            precomputed_prosody_detail=precomputed_prosody_detail if is_local else None,
+            pre_phoneme_length=pre_phoneme_length if is_local else None,
+            post_phoneme_length=post_phoneme_length if is_local else None,
         )
         worker_lbl = self._get_worker_label_for_provider(used_provider)
         is_fb = (used_provider != provider)

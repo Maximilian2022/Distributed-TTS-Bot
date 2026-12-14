@@ -55,7 +55,9 @@ graph TD
 ## ✨ Key Features
 
 ### 1. ⚡ Ultra-Low-Latency & Speculative Streaming
-- **Smart Chunking with 30-Character Hard Cap**: Intelligently identifies conversational pauses, slang (`w`, `草`), punctuation, and sentence particles. Even long continuous text is sliced into manageable micro-chunks for early speculative synthesis.
+- **Mecari × SudachiPy Hybrid Analysis & Fine-Grained Splitting**: Combines `google/mecari` with constrained `SudachiPy` analysis to preserve kanji orthography alongside accurate local reading hints, performing fine-grained mora chunking strictly along accent phrase boundaries (`^`) for distributed local engines (with a 30-character hard cap fallback).
+- **Whole-Utterance Single Prosody Analysis & Parallel Synthesis**: Runs prosody estimation (`/audio_query` / `/v1/estimate_prosody`) once for the entire sentence, then slices and dispatches precomputed prosody with trimmed boundary silences across workers in parallel. If mora alignment diverges, it automatically rescues via `mecari`-derived AquesTalk kana (`is_kana=true`) or COEIROINK `prosodyDetail` (`prosody_kana_mode`: `fallback` / `always` / `off`), improving boundary pronunciation and reducing timeout-triggered cloud fallbacks.
+- **Prosody-Signed Cache Isolation**: Encodes readings, accent nuclei, quantized F0 pitch contours, and boundary silence lengths into chunk cache keys so differing context intonations never collide with or pollute standalone caches while retaining 0ms cache hits for matching contexts.
 - **20ms Frame Streaming**: Starts playing audio in the Discord voice channel the millisecond the first 20ms Opus frame arrives, completely eliminating initial playback buffering lag.
 
 ### 2. 🖥️ Distributed Compute & Volunteer Workers
@@ -164,10 +166,11 @@ curl -sSL "https://<YOUR_DOMAIN>/update.sh" | sudo bash
 
 #### Command-Line Options:
 ```bash
-./update.sh --build       # Build locally from Dockerfile instead of Docker Hub
+./update.sh --build       # Build locally from Dockerfile instead of Docker Hub (uses prebuilt madpiero/ttsbot-mecari by default)
 ./update.sh --clean       # Prune obsolete dangling images after update
 ./update.sh --no-cache    # Completely discard build cache (use with --build)
 ```
+> ℹ️ **Decoupled Mecari Artifact & Safe Fallback**: The main `Dockerfile` copies a compact ~42MB prebuilt image (`madpiero/ttsbot-mecari:20261214`) so builds complete in seconds. Passing `--build-arg ENABLE_MECARI=0` or building on non-`amd64` architectures automatically omits it and falls back cleanly to `SudachiPy`. Native rebuilds are isolated in `Dockerfile.mecari` (`.github/workflows/build-mecari.yml`).
 
 ---
 

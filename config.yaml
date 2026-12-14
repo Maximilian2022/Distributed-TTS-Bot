@@ -39,6 +39,8 @@ tts:
     head_route_earliest: "shadow"     # 先頭本文パーツを完了予測最短ノードへ
     head_dynamic_length: "shadow"     # 先頭本文パーツ長の動的決定 (on は stream_tl_speculative=on 時のみ有効)
     chunk_singleflight: "on"          # 同一パーツのローカル合成の二重発注防止 (先行プリフェッチと再生側で共有)
+    mecari_fine_split: "shadow"       # ローカルTTS向け Mecari アクセント句境界の細粒度分割 (shadow は分割案をログ出力するだけ)
+    prosody_kana_mode: "fallback"     # Mecari由来カナ/音素プロソディ適用 (fallback=照合失敗時救済 / always=優先使用 / off=従来のみ)
     max_silence_default_seconds: 1.5
     az_margin_seconds: 0.68           # Azure 実測マージン (src/config.py 既定値と統一)
     head_plan_pessimism: 1.5

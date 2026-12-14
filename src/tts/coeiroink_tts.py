@@ -165,6 +165,52 @@ class CoeiroinkTTSClient(BaseTTSClient):
             dyn *= 1.5
         return round(min(25.0, max(6.0, dyn, float(base_timeout or 6.0) * 0.6)), 2)
 
+    async def fetch_estimate_prosody(
+        self,
+        text: str,
+        voice_name: str = "",
+        guild_id: Optional[Any] = None,
+        timeout_seconds: float = 1.5,
+    ) -> Optional[List[Any]]:
+        """
+        全文一括の /v1/estimate_prosody を HTTP ノードへ 1 回だけ発行し detail 配列を取得する。
+        """
+        if not text:
+            return None
+        target_url: Optional[str] = None
+        if self.node_pool:
+            candidates = [
+                n for n in getattr(self.node_pool, "nodes", [])
+                if getattr(n, "is_available", False) and not getattr(n, "is_ws", False) and getattr(n, "url", "")
+            ]
+            if not candidates:
+                return None
+            gid_str = str(guild_id) if guild_id is not None else None
+            candidates.sort(
+                key=lambda n: (
+                    0 if (gid_str and getattr(n, "exclusive_guild_id", None) == gid_str) else 1,
+                    0 if getattr(n, "has_gpu", False) else 1,
+                    getattr(n, "priority", 50),
+                )
+            )
+            target_url = candidates[0].url
+        elif self.is_available() and self.base_url:
+            target_url = self.base_url
+        if not target_url:
+            return None
+
+        session = await self._get_session()
+        ep_url = f"{target_url}/v1/estimate_prosody"
+        try:
+            async with session.post(ep_url, json={"text": text}, timeout=aiohttp.ClientTimeout(total=timeout_seconds)) as ep_resp:
+                if ep_resp.status != 200:
+                    return None
+                data = await ep_resp.json()
+                detail = data.get("detail")
+                return detail if isinstance(detail, list) and detail else None
+        except Exception:
+            return None
+
     async def synthesize(
         self,
         text: str,
@@ -175,6 +221,9 @@ class CoeiroinkTTSClient(BaseTTSClient):
         prefer_earliest_finish: bool = False,
         avoid_nodes: Optional[Set[str]] = None,
         guild_id: Optional[Any] = None,
+        precomputed_prosody_detail: Optional[List[Any]] = None,
+        pre_phoneme_length: Optional[float] = None,
+        post_phoneme_length: Optional[float] = None,
     ) -> bytes:
         """
         指定されたテキストと話者・スタイルIDでCOEIROINK音声合成を実行
@@ -207,11 +256,23 @@ class CoeiroinkTTSClient(BaseTTSClient):
                             voice_name=voice_name,
                             pitch=pitch,
                             speed=speed,
-                            timeout_seconds=worker_timeout
+                            timeout_seconds=worker_timeout,
+                            prosody_detail=precomputed_prosody_detail,
+                            pre_phoneme_length=pre_phoneme_length,
+                            post_phoneme_length=post_phoneme_length,
                         )
                     else:
                         res = await self._synthesize_on_node(
-                            node.url, text, voice_name, pitch, speed, timeout_seconds=worker_timeout, has_gpu=node_has_gpu
+                            node.url,
+                            text,
+                            voice_name,
+                            pitch,
+                            speed,
+                            timeout_seconds=worker_timeout,
+                            has_gpu=node_has_gpu,
+                            precomputed_prosody_detail=precomputed_prosody_detail,
+                            pre_phoneme_length=pre_phoneme_length,
+                            post_phoneme_length=post_phoneme_length,
                         )
                     latency_ms = (time.time() - t0) * 1000.0
                     self.last_worker_label = node.summary_label
@@ -231,7 +292,16 @@ class CoeiroinkTTSClient(BaseTTSClient):
             # 単一ノード時
             dyn_timeout = self.calculate_synthesis_timeout(len(text), has_gpu=False, base_timeout=self.timeout_seconds)
             res = await self._synthesize_on_node(
-                self.base_url, text, voice_name, pitch, speed, timeout_seconds=dyn_timeout, has_gpu=False
+                self.base_url,
+                text,
+                voice_name,
+                pitch,
+                speed,
+                timeout_seconds=dyn_timeout,
+                has_gpu=False,
+                precomputed_prosody_detail=precomputed_prosody_detail,
+                pre_phoneme_length=pre_phoneme_length,
+                post_phoneme_length=post_phoneme_length,
             )
             latency_ms = (time.time() - t0) * 1000.0
             self.last_worker_label = "local_master (CPU)"
@@ -248,7 +318,10 @@ class CoeiroinkTTSClient(BaseTTSClient):
         pitch: str = "0%",
         speed: float = 1.0,
         timeout_seconds: Optional[float] = None,
-        has_gpu: bool = True
+        has_gpu: bool = True,
+        precomputed_prosody_detail: Optional[List[Any]] = None,
+        pre_phoneme_length: Optional[float] = None,
+        post_phoneme_length: Optional[float] = None,
     ) -> bytes:
         session = await self._get_session()
         speaker_uuid, style_id = self._parse_voice_identifier(voice_name)
@@ -264,10 +337,12 @@ class CoeiroinkTTSClient(BaseTTSClient):
             "pitchScale": pitch_scale,
             "volumeScale": 1.0,
             "intonationScale": 1.0,
-            "prePhonemeLength": 0.1,
-            "postPhonemeLength": 0.1,
+            "prePhonemeLength": float(pre_phoneme_length) if pre_phoneme_length is not None else 0.1,
+            "postPhonemeLength": float(post_phoneme_length) if post_phoneme_length is not None else 0.1,
             "outputSamplingRate": 24000
         }
+        if isinstance(precomputed_prosody_detail, list) and precomputed_prosody_detail:
+            payload["prosodyDetail"] = precomputed_prosody_detail
 
         synthesis_url = f"{target_url}/v1/synthesis"
         headers = {

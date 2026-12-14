@@ -96,6 +96,10 @@ class WSWorkerNode(TTSNode):
         return True
 
     @property
+    def supports_precomputed_query(self) -> bool:
+        return bool((self.specs or {}).get("supports_precomputed_query", False))
+
+    @property
     def is_available(self) -> bool:
         """WebSocket 接続中かつ生存しているか"""
         if self.ws.closed:
@@ -203,6 +207,10 @@ class WSWorkerNode(TTSNode):
         timeout_seconds: float = 8.0,
         chunk_index: int = 0,
         record_metrics: bool = False,
+        query_data: Optional[Dict[str, Any]] = None,
+        prosody_detail: Optional[List[Any]] = None,
+        pre_phoneme_length: Optional[float] = None,
+        post_phoneme_length: Optional[float] = None,
     ) -> bytes:
         """
         WebSocket を通じて Worker へ音声合成リクエストを送信し、
@@ -225,6 +233,7 @@ class WSWorkerNode(TTSNode):
         except Exception:
             pitch_val = 0.0
 
+        use_precomputed = self.supports_precomputed_query
         req = SynthesizeRequest(
             req_id=req_id,
             chunk_index=chunk_index,
@@ -233,7 +242,11 @@ class WSWorkerNode(TTSNode):
             text=text,
             speed=speed,
             pitch=pitch_val,
-            timeout_ms=int(timeout_seconds * 1000)
+            timeout_ms=int(timeout_seconds * 1000),
+            query_data=query_data if use_precomputed else None,
+            prosody_detail=prosody_detail if use_precomputed else None,
+            pre_phoneme_length=pre_phoneme_length if use_precomputed else None,
+            post_phoneme_length=post_phoneme_length if use_precomputed else None,
         )
 
         t0 = time.time()
@@ -248,7 +261,8 @@ class WSWorkerNode(TTSNode):
                 pass
 
         try:
-            await self.ws.send_json(asdict(req))
+            payload = {k: v for k, v in asdict(req).items() if v is not None}
+            await self.ws.send_json(payload)
             audio_data = await asyncio.wait_for(fut, timeout=timeout_seconds)
             latency_ms = (time.time() - t0) * 1000.0
             if record_metrics:
