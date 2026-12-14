@@ -1,0 +1,44 @@
+# ==============================================================================
+# Mecari Native Bridge Prebuilt Artifact Dockerfile (linux/amd64)
+# 手動更新・CI (.github/workflows/build-mecari.yml) 用。
+# コミット SHA 固定でビルドし、成果物 42MB のみを scratch イメージとして出力する。
+# ==============================================================================
+
+ARG MECARI_COMMIT=8c688b865ea15adec1c7d8a7454d5dee6aa8ea95
+ARG MECARI_MODEL_URL=https://github.com/google/mecari/releases/download/models-20261212/mecari_prons_pitch.bin.xz
+
+FROM gcr.io/google.com/absl-177019/oss-linux-latest@sha256:fd9e2ce179533e027466d47157a7581aec99de5a72b46ac43165a5d58855d3ba AS mecari-builder
+
+ARG MECARI_COMMIT
+ARG MECARI_MODEL_URL
+ENV USE_BAZEL_VERSION=9.x
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git \
+    curl \
+    xz-utils \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /opt/mecari
+RUN git init \
+    && git remote add origin https://github.com/google/mecari.git \
+    && git fetch --depth 1 origin "${MECARI_COMMIT}" \
+    && git checkout FETCH_HEAD
+
+RUN mkdir -p /opt/mecari_dist \
+    && curl -fsSL -o /opt/mecari_dist/mecari_prons_pitch.bin.xz "${MECARI_MODEL_URL}" \
+    && xz -d /opt/mecari_dist/mecari_prons_pitch.bin.xz \
+    && bazel build --config=opt //mecari:japanese_analyzer_linear //mecari/web_demo:wasm_icu_init
+
+COPY tools/mecari_bridge /opt/mecari/mecari/ttsbot_bridge
+
+RUN bazel build --config=opt //mecari/ttsbot_bridge:libmecari_bridge.so \
+    && cp /opt/mecari/bazel-bin/mecari/ttsbot_bridge/libmecari_bridge.so /opt/mecari_dist/ \
+    && cp -L /opt/llvm/lib/x86_64-unknown-linux-gnu/libc++.so.1 \
+             /opt/llvm/lib/x86_64-unknown-linux-gnu/libc++abi.so.1 \
+             /opt/llvm/lib/x86_64-unknown-linux-gnu/libunwind.so.1 \
+             /opt/mecari_dist/
+
+FROM scratch
+COPY --from=mecari-builder /opt/mecari_dist /mecari
