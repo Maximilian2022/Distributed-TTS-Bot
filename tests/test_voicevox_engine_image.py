@@ -172,9 +172,10 @@ class TestStagedRollout(unittest.TestCase):
         src = (REPO / "src/web/server.py").read_text(encoding="utf-8")
         server.FULL_RECONFIG_MIN_AGENT_VERSION = re.search(
             r'self\.FULL_RECONFIG_MIN_AGENT_VERSION = "([^"]+)"', src).group(1)
-        # 3.15.10 (旧イメージ片付けを持つ最初の Agent) 未満には、構成再適用より先に Agent だけを更新させる
-        self.assertFalse(server_mod._version_is_newer("3.15.10", server.FULL_RECONFIG_MIN_AGENT_VERSION))
+        # 3.15.11 (旧イメージ片付け + トークン付きマニフェスト取得を持つ Agent) 未満には、構成再適用より先に Agent だけを更新させる
+        self.assertFalse(server_mod._version_is_newer("3.15.11", server.FULL_RECONFIG_MIN_AGENT_VERSION))
         self.assertTrue(server._is_agent_only_update_stage("3.15.9", True, True))
+        self.assertTrue(server._is_agent_only_update_stage("3.15.10", True, True))
         self.assertFalse(server._is_agent_only_update_stage(version_mod.AGENT_VERSION, False, True))
 
 
@@ -202,6 +203,24 @@ class TestPiggybackHostIdentity(unittest.TestCase):
         # 前方一致の誤認をしない (worker_A と worker_AB)
         pool = self._pool(("worker_AB_voicevox", "192.168.0.20"))
         self.assertEqual(resolve("worker_A", "172.22.0.3", pool), "172.22.0.3")
+
+
+
+class TestAgentManifestAuth(unittest.TestCase):
+    """トンネル / WAN 経由の Master は Worker トークンの無い /api/worker/* 要求を 403 で拒否する"""
+
+    def test_manifest_requests_send_worker_token(self):
+        src = (STATIC / "agent.py").read_text(encoding="utf-8")
+        calls = re.findall(r"session\.get\(manifest_url[^\n]*", src)
+        self.assertGreaterEqual(len(calls), 2)
+        for call in calls:
+            self.assertIn("headers=worker_token_headers()", call)
+
+    def test_worker_token_headers(self):
+        with patch.object(agent_mod, "WORKER_TOKEN", "tok"):
+            self.assertEqual(agent_mod.worker_token_headers(), {"X-Worker-Token": "tok"})
+        with patch.object(agent_mod, "WORKER_TOKEN", ""):
+            self.assertEqual(agent_mod.worker_token_headers(), {})
 
 
 if __name__ == "__main__":

@@ -147,6 +147,11 @@ def get_master_url() -> str:
     return MASTER_CANDIDATE_URLS[_current_master_idx % len(MASTER_CANDIDATE_URLS)]
 
 
+def worker_token_headers() -> Dict[str, str]:
+    """Master の Worker 向け API に付ける認証ヘッダー (共有 Worker トークン未設定なら空)"""
+    return {"X-Worker-Token": WORKER_TOKEN} if WORKER_TOKEN else {}
+
+
 async def probe_and_promote_local_master(candidate_urls: Optional[List[str]] = None) -> bool:
     """
     ローカル (127.0.0.1 / localhost / 同一LAN) の Master に接続可能かをプローブし、
@@ -263,7 +268,7 @@ AUTO_UPDATE_CHECK_INTERVAL = int(os.getenv("AUTO_UPDATE_CHECK_INTERVAL", "60"))
 try:
     from src.version import AGENT_VERSION
 except ImportError:
-    AGENT_VERSION = "3.15.10"
+    AGENT_VERSION = "3.15.11"
 # Agent コンテナの目標 Python ランタイム。これより古い Python で動いている場合は
 # docker-compose.agent.yml のイメージを書き換えてコンテナを再作成する。
 # 注意: 本ファイルは自己更新時に「旧ランタイム」で実行されるため、目標バージョン専用の構文・API は使わないこと。
@@ -3533,7 +3538,8 @@ hosts allow = *
         session = await self.get_session()
         manifest_url = f"{get_master_url()}/api/worker/manifest"
         try:
-            async with session.get(manifest_url, timeout=aiohttp.ClientTimeout(total=15.0)) as resp:
+            # トンネル / WAN 経由の Master は Worker トークンの無い要求を 403 で拒否する (LAN 直結時は不要だが常に付与)
+            async with session.get(manifest_url, headers=worker_token_headers(), timeout=aiohttp.ClientTimeout(total=15.0)) as resp:
                 if resp.status != 200:
                     err = f"Failed to get manifest: HTTP {resp.status}"
                     logger.error(f"❌ {err}")
@@ -4114,7 +4120,7 @@ hosts allow = *
             try:
                 session = await self.get_session()
                 manifest_url = f"{get_master_url()}/api/worker/manifest"
-                async with session.get(manifest_url, timeout=aiohttp.ClientTimeout(total=10.0)) as resp:
+                async with session.get(manifest_url, headers=worker_token_headers(), timeout=aiohttp.ClientTimeout(total=10.0)) as resp:
                     if resp.status == 200:
                         manifest = await resp.json()
                         remote_manifest_ver = manifest.get("manifest_version")

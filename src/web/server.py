@@ -160,7 +160,8 @@ class WebServer:
         # これより古い Agent は構成再適用 (エンジン削除→再ビルド) 中も Watchdog が止まらず、旧イメージから
         # エンジンを復元してしまう。古い Agent にはまず Agent のみを更新させ、新 Agent で構成を再適用させる
         # (3.15.10: VOICEVOX ENGINE の版上げ後に旧イメージを片付ける処理を、構成再適用より先に配る)
-        self.FULL_RECONFIG_MIN_AGENT_VERSION = "3.15.10"
+        # (3.15.11: トンネル / WAN 経由でもマニフェストを取得できるよう Worker トークンを付ける)
+        self.FULL_RECONFIG_MIN_AGENT_VERSION = "3.15.11"
         self._piggyback_stage = None
         self._piggyback_cooldown_until: Dict[str, float] = {}  # ホストIP -> 再許可可能になる時刻
         self._piggyback_updating_host: Optional[str] = None
