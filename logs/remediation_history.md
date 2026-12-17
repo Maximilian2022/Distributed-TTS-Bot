@@ -527,3 +527,12 @@
   - ノードプールに登録されたホスト (ループバック以外) を優先して識別し、未登録時のみ接続元 IP を使うよう修正 (`_resolve_piggyback_host`)。テストを追加 (全 415 tests OK)。
   - 識別修正の反映後、最初の Worker に構成再適用の許可が出たが、Agent のマニフェスト取得が `HTTP 403` で失敗。Agent はマニフェスト取得 (構成再適用時・定期チェック時の 2 か所) で `X-Worker-Token` を付けておらず、LAN 直結 (認証免除) では通るが、トンネル経由 (WAN 扱い) では拒否されていた。LAN に Master が無い構成では従来から構成更新できなかったことになる。両方にトークンを付与し、Agent を v3.15.11、`FULL_RECONFIG_MIN_AGENT_VERSION` を 3.15.11 に上げて段階更新をやり直し (全 417 tests OK)。
   - 補足: 再起動直後の Agent が LAN 上の Master を検出できずトンネル経由になったのは一時的な失敗 (現在は LAN の Master に到達可能)。WAN 経由のハートビートに返す `master_lan_url` はコンテナ内のブリッジ IP になり、Worker から到達できないため LAN 直結へ戻れない。別途改善候補。
+- **展開結果 (20:28 完了)**:
+  - 全 4 Worker が Agent v3.15.11 / Manifest 2026.12.17.1 となり、VOICEVOX ENGINE 0.26.2 で稼働 (GPU Worker は `nvidia-0.26.2` で CUDA 使用を起動ログで確認、CPU Worker は `cpu-0.26.2`)。各 Worker で `/audio_query` → `/synthesis` の合成が成功。
+  - 旧イメージ (`*-ubuntu20.04-latest`、GPU 版 11.4GB / CPU 版 2.7GB) は全 Worker で Agent が自動削除 (新エンジンのヘルスチェック成功後)。
+  - 合成時間 (21 文字、2 回目以降): GPU Worker 約 85〜190ms、CPU Worker 約 1.0〜1.3 秒。GPU は話者ごとの初回合成のみモデル読み込みで 0.4〜4 秒かかる (既存の話者プリウォーム `/initialize_speaker` で吸収)。
+- **今後の改善候補 (今回は未対応)**:
+  - Agent は構成再適用の開始時に manifest_version を先行保存するため、Master はモデル照合・再ビルドの途中で「更新完了」と判定し、次のノードの更新を始めてしまう (今回 2 ノードが同時に再構成中になった)。
+  - 構成再適用のたびに全 COEIROINK モデル (約 30GB) を SHA-256 で照合するため、ディスクの遅いノードでは 1 台 25〜40 分かかる。
+  - Agent 側の自動更新クールダウン (15 分) 内に Master が出した単発の更新許可は無視され、Master 側のタイムアウト + クールダウンまで待つ (Agent の版を短時間に連続で上げた場合に発生)。
+  - WAN 経由のハートビートに返す `master_lan_url` はコンテナのブリッジ IP になり、Worker が LAN 直結へ戻れない。
