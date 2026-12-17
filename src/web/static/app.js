@@ -8907,6 +8907,7 @@ async function loadManagerNodes() {
           <div>OS: <strong style="color:var(--text-normal);">${escapeHtml(master.os_name || "Linux")}</strong></div>
           <div>Docker: <strong style="color:var(--text-normal);">${master.docker_version && master.docker_version !== 'N/A' ? 'v' + escapeHtml(master.docker_version) : 'N/A'}</strong></div>
           <div>Version: <strong style="color:var(--text-normal);">v${escapeHtml(master.version || "-")}</strong></div>
+          <div>Python: <strong style="color:var(--text-normal);">${escapeHtml(master.python_version || "-")}</strong></div>
           <div>稼働Bot数: <strong style="color:#50e6ff;">${master.active_bots || 1}台</strong></div>
           <div>稼働時間: <strong style="color:var(--text-normal);">${masterUptime}</strong></div>
         </div>
@@ -9028,6 +9029,7 @@ async function loadManagerNodes() {
               <div>IP: ${slaveIpDisplay}</div>
               <div>OS / Docker: <strong style="color:var(--text-normal);">${osText}</strong></div>
               <div>スペック: <strong style="color:var(--text-normal);">${escapeHtml(slave.spec_display || "-")}</strong></div>
+              <div>Python: <strong style="color:${slave.runtime_outdated ? '#f1c40f' : 'var(--text-normal)'};">${escapeHtml(slave.python_version || "不明")}</strong>${slave.runtime_outdated ? ` <span title="Master とイメージ (Python 本体・ライブラリ) が異なります。待機中に自動で最新イメージへ更新されます。${slave.image_update_status ? ' 状態: ' + escapeHtml(slave.image_update_status) : ''}" style="font-size:10px;color:#f1c40f;">⏳ イメージ更新待ち${slave.image_update_status ? ' (' + escapeHtml(slave.image_update_status) + ')' : ''}</span>` : ''}</div>
               <div>最終ハートビート: <strong style="color:var(--text-normal);">${lastSeenText}</strong></div>
               <div>最終DB同期: <strong style="color:#50e6ff;">${lastSyncText}</strong></div>
             </div>

@@ -1,0 +1,80 @@
+"""
+Docker イメージ (Python ランタイム・依存ライブラリ) の識別と、HA Standby Slave のイメージ自動追従用ヘルパー。
+
+ソースコード (/app/src) は Master から自動同期されるが、Python 本体やライブラリはイメージに焼き込まれているため、
+Slave は Master と同じイメージを取得し直さない限り古いランタイムのまま残る。
+イメージ構築時に Dockerfile と requirements.txt から「ランタイム指紋」を計算して /app/.runtime_fingerprint に保存し、
+Master と Slave で指紋を比べてイメージの更新要否を判定する。
+"""
+import functools
+import os
+import shlex
+import sys
+from typing import Optional
+
+RUNTIME_FINGERPRINT_PATH = os.getenv("TTSBOT_RUNTIME_FINGERPRINT_PATH", "/app/.runtime_fingerprint")
+
+# Slave イメージ更新ヘルパーが結果を書き込むファイル (Slave の data ディレクトリ直下)
+IMAGE_UPDATE_RESULT_NAME = "ha_image_update_result.json"
+
+
+def read_runtime_fingerprint(path: Optional[str] = None) -> str:
+    """このコンテナのイメージに焼き込まれたランタイム指紋 (無ければ空文字 = 指紋導入前の旧イメージ)"""
+    try:
+        with open(path or RUNTIME_FINGERPRINT_PATH, encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+@functools.cache
+def current_runtime_fingerprint() -> str:
+    """このプロセスが動いているイメージの指紋 (イメージは稼働中に変わらないためキャッシュする)"""
+    return read_runtime_fingerprint()
+
+
+def python_version_str() -> str:
+    return sys.version.split()[0]
+
+
+def is_posix_host_path(path: str) -> bool:
+    """ヘルパーコンテナへ同じパスでマウントできる Linux ホストの絶対パスか (Windows の C:\\... は対象外)"""
+    return bool(path) and path.startswith("/") and "\\" not in path and path not in ("/", "/work") and not path.startswith("/work/")
+
+
+def build_slave_image_update_script(
+    image: str,
+    expected_fingerprint: str,
+    project: str,
+    work_dir: str,
+    config_files: str,
+    app_service: str = "app",
+    watchdog_service: str = "standby-watchdog",
+) -> str:
+    """docker:cli ヘルパーコンテナで実行する Slave イメージ更新スクリプト (POSIX sh)。
+
+    1. イメージを pull し、中の指紋が Master と一致するか確認 (Docker Hub 側の更新待ちなら何も変えずに終了)
+    2. 待機中 (停止中) の app コンテナを、起動せずに新しいイメージで作り直す (稼働中なら中止)
+    3. 最後に watchdog 自身を新しいイメージで作り直す
+    結果は <work_dir>/data/ha_image_update_result.json に書き込み、作り直された watchdog が読んでログに出す。
+    """
+    q = shlex.quote
+    file_args = " ".join(f"-f {q(f)}" for f in config_files.split(",") if f.strip())
+    compose = f"docker compose -p {q(project)} --project-directory {q(work_dir)} {file_args}"
+    result_path = f"{work_dir.rstrip('/')}/data/{IMAGE_UPDATE_RESULT_NAME}"
+    return "\n".join([
+        "set -u",
+        f"IMAGE={q(image)}",
+        f"EXPECTED={q(expected_fingerprint)}",
+        f"RESULT={q(result_path)}",
+        'result() { printf \'{"status":"%s","fingerprint":"%s","detail":"%s","ts":%s}\\n\' "$1" "$EXPECTED" "$2" "$(date +%s)" > "$RESULT.tmp" && mv "$RESULT.tmp" "$RESULT"; }',
+        *[f'[ -f {q(f.strip())} ] || {{ result compose_file_missing "compose file not found"; exit 7; }}' for f in config_files.split(",") if f.strip()],
+        'docker pull "$IMAGE" >/dev/null 2>&1 || { result pull_failed "docker pull failed"; exit 1; }',
+        'GOT=$(docker run --rm --entrypoint cat "$IMAGE" /app/.runtime_fingerprint 2>/dev/null | tr -d \'\\r\\n \')',
+        '[ "$GOT" = "$EXPECTED" ] || { result image_mismatch "pulled image fingerprint: ${GOT:-none}"; exit 3; }',
+        f'RUNNING=$(docker ps -q --filter label=com.docker.compose.project={q(project)} --filter label=com.docker.compose.service={q(app_service)})',
+        '[ -z "$RUNNING" ] || { result skipped_active "app container is running"; exit 4; }',
+        f'{compose} --profile active up --no-start --no-deps --force-recreate {q(app_service)} >/dev/null 2>&1 || {{ result app_recreate_failed "compose up --no-start app failed"; exit 5; }}',
+        'result ok "image updated"',
+        f'{compose} up -d --no-deps --force-recreate {q(watchdog_service)} >/dev/null 2>&1 || {{ result watchdog_recreate_failed "compose up watchdog failed"; exit 6; }}',
+    ])

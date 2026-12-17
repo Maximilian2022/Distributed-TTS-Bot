@@ -30,6 +30,7 @@ import tempfile
 import py_compile
 import aiohttp
 from src.utils.worker_auth import agent_auth_headers, configure_agent_auth
+from src.utils import runtime_image
 from aiohttp import web
 import discord
 
@@ -1646,6 +1647,16 @@ class WebServer:
                 direct_url=direct_url, container_hostname=container_hostname, owner_name=owner_name,
                 owner_user_id=owner_user_id
             )
+            # Slave のイメージ (Python ランタイム) 情報。旧 watchdog は送らないため、受け取った項目だけ更新する
+            slave_rec = self.ha_slaves.get(node_id)
+            if isinstance(slave_rec, dict):
+                for header, key in (
+                    ("X-HA-Python-Version", "python_version"),
+                    ("X-HA-Runtime-Fingerprint", "runtime_fingerprint"),
+                    ("X-HA-Image-Update-Status", "image_update_status"),
+                ):
+                    if header in request.headers:
+                        slave_rec[key] = request.headers.get(header, "").strip()[:64]
 
         db_path = self.config.db_path
         db_size = os.path.getsize(db_path) if os.path.exists(db_path) else 0
@@ -1739,6 +1750,8 @@ class WebServer:
             "timestamp": time.time(),
             "version": AGENT_VERSION,
             "code_hash": code_hash,
+            "runtime_fingerprint": runtime_image.current_runtime_fingerprint(),
+            "python_version": runtime_image.python_version_str(),
             "state_files_hash": self._get_state_files_hash(),
             "force_update": force_target or broadcast_force,
             "force_cache_sync": force_cache_target or broadcast_cache_force
@@ -2312,6 +2325,7 @@ class WebServer:
         master_owner = master_st.get("owner_name") or ""
         master_owner_uid = master_st.get("owner_user_id") or 0
 
+        master_fp = runtime_image.current_runtime_fingerprint()
         master_info = {
             "node_id": "master_primary",
             "instance_id": getattr(self, "master_instance_id", "master_primary"),
@@ -2329,6 +2343,8 @@ class WebServer:
             "status_display": "稼働中 (Active Master)",
             "active_bots": active_bots,
             "version": AGENT_VERSION,
+            "python_version": runtime_image.python_version_str(),
+            "runtime_fingerprint": master_fp,
             "is_current": True,
             "uptime_seconds": int(now - getattr(self, "_start_time", now)),
             "owner_name": master_owner,
@@ -2381,7 +2397,12 @@ class WebServer:
                 "status_display": status_display,
                 "user_agent": slave.get("user_agent", ""),
                 "owner_name": slave_owner,
-                "owner_user_id": slave_owner_uid
+                "owner_user_id": slave_owner_uid,
+                "python_version": slave.get("python_version", ""),
+                "runtime_fingerprint": slave.get("runtime_fingerprint", ""),
+                # 指紋が Master と違う (または指紋導入前の旧イメージ) = イメージ更新待ち
+                "runtime_outdated": bool(master_fp) and slave.get("runtime_fingerprint", "") != master_fp,
+                "image_update_status": slave.get("image_update_status", ""),
             })
 
         # オンライン優先、その中で Priority 昇順 (1, 2, 3...)

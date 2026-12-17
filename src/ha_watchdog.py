@@ -19,8 +19,10 @@ import hashlib
 import tempfile
 import io
 import tarfile
+import urllib.parse
 import urllib.request
 import urllib.error
+import threading
 import http.client
 import py_compile
 import shutil
@@ -39,6 +41,7 @@ try:
     from src.utils.system_info import get_host_system_info
 except ImportError:
     get_host_system_info = lambda: {}
+from src.utils import runtime_image
 
 logging.basicConfig(
     level=logging.INFO,
@@ -86,10 +89,10 @@ class DockerSocketClient:
             offset += chunk_size + 2
         return bytes(result) if result else data
 
-    def _send_request(self, method: str, path: str, body: Optional[bytes] = None) -> Tuple[int, bytes]:
+    def _send_request(self, method: str, path: str, body: Optional[bytes] = None, timeout: float = 10.0) -> Tuple[int, bytes]:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
-            sock.settimeout(10.0)
+            sock.settimeout(timeout)
             sock.connect(self.socket_path)
             # HTTP/1.0 を指定して chunked encoding を抑止
             req = f"{method} {path} HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n"
@@ -214,6 +217,41 @@ class DockerSocketClient:
         """フェイルオーバー対象の app または ttsbot 専用 tunnel コンテナが1つでも稼働中か"""
         running_apps, running_tunnels = self.get_running_active_containers()
         return bool(running_apps or running_tunnels)
+
+    def inspect_container(self, container_ref: str) -> Optional[Dict[str, Any]]:
+        status, body = self._send_request("GET", f"/containers/{urllib.parse.quote(container_ref, safe='')}/json")
+        if status != 200:
+            return None
+        try:
+            return json.loads(body.decode("utf-8"))
+        except Exception:
+            return None
+
+    def ensure_image(self, image: str, timeout: float = 300.0) -> bool:
+        """イメージがローカルに無ければ pull する"""
+        status, _ = self._send_request("GET", f"/images/{urllib.parse.quote(image, safe='/:@')}/json")
+        if status == 200:
+            return True
+        name, _, tag = image.rpartition(":") if ":" in image.split("/")[-1] else (image, "", "latest")
+        query = urllib.parse.urlencode({"fromImage": name, "tag": tag})
+        status, _ = self._send_request("POST", f"/images/create?{query}", timeout=timeout)
+        return status == 200
+
+    def create_and_start_container(self, name: str, payload: Dict[str, Any]) -> Optional[str]:
+        status, body = self._send_request(
+            "POST", f"/containers/create?name={urllib.parse.quote(name, safe='')}", body=json.dumps(payload).encode("utf-8")
+        )
+        if status != 201:
+            logger.warning(f"⚠️ [Docker Socket] Failed to create container {name} (HTTP {status}): {body.decode('utf-8', errors='ignore').strip()}")
+            return None
+        try:
+            cid = json.loads(body.decode("utf-8")).get("Id", "")
+        except Exception:
+            return None
+        if cid and self.start_container(cid):
+            return cid
+        self._send_request("DELETE", f"/containers/{cid}?force=1")
+        return None
 
     def start_container(self, container_id: str) -> bool:
         status, body = self._send_request("POST", f"/containers/{container_id}/start")
@@ -403,6 +441,21 @@ class HAWatchdog:
         self.code_sync_settle_seconds = max(0.0, float(os.getenv("TTSBOT_CODE_SYNC_SETTLE_SECONDS", "120")))
         self._pending_code_hash: Optional[str] = None
         self._pending_code_hash_since = 0.0
+        # Docker イメージ (Python 本体・ライブラリ) の自動追従: Master とランタイム指紋が違えば、待機中に最新イメージへ作り直す
+        self.runtime_fingerprint = runtime_image.read_runtime_fingerprint()
+        self.python_version = runtime_image.python_version_str()
+        self.auto_image_update = os.getenv("TTSBOT_AUTO_IMAGE_UPDATE", "1").strip().lower() not in ("0", "false", "no", "off")
+        self.image_update_settle_seconds = max(0.0, float(os.getenv("TTSBOT_IMAGE_UPDATE_SETTLE_SECONDS", "300")))
+        self.image_update_stagger_seconds = max(0.0, float(os.getenv("TTSBOT_IMAGE_UPDATE_STAGGER_SECONDS", "600")))
+        self.image_update_retry_seconds = max(60.0, float(os.getenv("TTSBOT_IMAGE_UPDATE_RETRY_SECONDS", "1800")))
+        self.image_update_helper_image = os.getenv("TTSBOT_IMAGE_UPDATE_HELPER", "docker:cli")
+        self.image_update_attempt_file = self.db_path.parent / "ha_image_update_attempt.json"
+        self.image_update_result_file = self.db_path.parent / runtime_image.IMAGE_UPDATE_RESULT_NAME
+        self._pending_runtime_fp: Optional[str] = None
+        self._pending_runtime_fp_since = 0.0
+        self._image_update_thread: Optional[threading.Thread] = None
+        self.image_update_status = ""
+        self._report_last_image_update_result()
         self.last_cache_sync_time = 0.0
         self.last_cache_sync_date = ""
         self.last_cache_enforce_time = 0.0
@@ -533,6 +586,140 @@ class HAWatchdog:
                 )
         return (now - self._pending_code_hash_since) >= self.code_sync_settle_seconds
 
+    # ------------------------------------------------------------------
+    # Docker イメージ (Python ランタイム) の自動追従
+    # ------------------------------------------------------------------
+    def _report_last_image_update_result(self) -> None:
+        """前回のイメージ更新ヘルパーの結果をログへ出す (作り直された直後の watchdog が読む)"""
+        try:
+            result = json.loads(self.image_update_result_file.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        status = str(result.get("status", ""))
+        if not status or result.get("reported"):
+            return
+        if status == "ok" and result.get("fingerprint") != self.runtime_fingerprint:
+            return  # 作り直される直前の旧 watchdog。結果は新しい watchdog が報告する
+        self.image_update_status = status
+        if status == "ok":
+            logger.info(f"✨ [Image Update] 最新イメージへの更新が完了しました (Python {self.python_version}, 指紋 {self.runtime_fingerprint or '-'})。")
+        elif status == "image_mismatch":
+            logger.info(f"⏳ [Image Update] Docker Hub のイメージがまだ Master と同じ版になっていません ({result.get('detail', '')})。時間をおいて再試行します。")
+        else:
+            logger.warning(f"⚠️ [Image Update] イメージ更新に失敗しました: {status} ({result.get('detail', '')})")
+        try:
+            result["reported"] = True
+            self.image_update_result_file.write_text(json.dumps(result), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _load_image_update_attempt(self) -> Dict[str, Any]:
+        try:
+            data = json.loads(self.image_update_attempt_file.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _image_update_wait_seconds(self) -> float:
+        """Master と指紋が食い違ってから更新を始めるまでの待ち時間 (Priority 順にずらし、全 Slave が同時に作り直されないようにする)"""
+        return self.image_update_settle_seconds + max(0, int(self.priority) - 1) * self.image_update_stagger_seconds
+
+    def _image_update_blocked_reason(self, data: Dict[str, Any], master_fp: str, now: float) -> Optional[str]:
+        """イメージ更新を今は行わない理由 (None なら実行してよい)"""
+        if not self.auto_image_update:
+            return "disabled"
+        if not master_fp or master_fp == self.runtime_fingerprint:
+            return "up_to_date"
+        if self.current_state != "standby" or data.get("is_updating") or data.get("updating"):
+            return "not_standby"
+        if self._image_update_thread and self._image_update_thread.is_alive():
+            return "in_progress"
+        if master_fp != self._pending_runtime_fp:
+            self._pending_runtime_fp = master_fp
+            self._pending_runtime_fp_since = now
+            logger.info(
+                f"🐳 [Image Update] Master のランタイム (Python {data.get('python_version') or '?'}) とこのノード (Python {self.python_version}) のイメージが異なります。"
+                f"{self._image_update_wait_seconds():.0f}秒後に最新イメージへの更新を試みます。"
+            )
+        if (now - self._pending_runtime_fp_since) < self._image_update_wait_seconds():
+            return "settling"
+        last = self._load_image_update_attempt()
+        if last.get("fingerprint") == master_fp and (now - float(last.get("ts", 0) or 0)) < self.image_update_retry_seconds:
+            return "backoff"
+        if self.is_slave_containers_running():
+            return "app_running"
+        return None
+
+    def _maybe_update_runtime_image(self, data: Dict[str, Any], now: float) -> None:
+        if self.image_update_status == "updating":
+            self._report_last_image_update_result()  # ヘルパーが更新を見送った場合 (Docker Hub 側が未更新など) の結果を拾う
+        master_fp = str(data.get("runtime_fingerprint") or "")
+        if not master_fp:
+            return  # 指紋を報告しない旧 Master
+        if master_fp == self.runtime_fingerprint:
+            self._pending_runtime_fp = None
+            return
+        if self._image_update_blocked_reason(data, master_fp, now) is not None:
+            return
+        try:
+            self.image_update_attempt_file.write_text(json.dumps({"fingerprint": master_fp, "ts": now}), encoding="utf-8")
+        except Exception as e:
+            logger.warning(f"⚠️ [Image Update] 試行記録を保存できないため、イメージ更新を見送ります: {e}")
+            return
+        self._image_update_thread = threading.Thread(
+            target=self._launch_image_update_helper, args=(master_fp,), name="ha-image-update", daemon=True
+        )
+        self._image_update_thread.start()
+
+    def _launch_image_update_helper(self, master_fp: str) -> bool:
+        """docker:cli ヘルパーコンテナを起動して、イメージの pull と app / watchdog コンテナの作り直しを任せる"""
+        if not self.docker.is_available():
+            self.image_update_status = "no_docker_socket"
+            logger.warning("⚠️ [Image Update] Docker ソケットが無いため自動更新できません。手動で `docker compose pull` と作り直しを行ってください。")
+            return False
+        me = self.docker.inspect_container(socket.gethostname()) or {}
+        labels = (me.get("Config") or {}).get("Labels") or {}
+        project = labels.get("com.docker.compose.project", "")
+        work_dir = labels.get("com.docker.compose.project.working_dir", "")
+        config_files = labels.get("com.docker.compose.project.config_files", "")
+        image = os.getenv("TTSBOT_IMAGE") or (me.get("Config") or {}).get("Image", "")
+        if not (project and config_files and image):
+            self.image_update_status = "no_compose_labels"
+            logger.warning("⚠️ [Image Update] このコンテナの Compose 情報を取得できないため自動更新できません。手動で更新してください。")
+            return False
+        if not runtime_image.is_posix_host_path(work_dir) or not all(
+            runtime_image.is_posix_host_path(f.strip()) for f in config_files.split(",") if f.strip()
+        ):
+            self.image_update_status = "unsupported_host_path"
+            logger.warning(f"⚠️ [Image Update] このホストのパス形式 ({work_dir}) には自動更新が未対応です。手動で `docker compose pull` と作り直しを行ってください。")
+            return False
+        if not self.docker.ensure_image(self.image_update_helper_image):
+            self.image_update_status = "helper_pull_failed"
+            logger.warning(f"⚠️ [Image Update] ヘルパーイメージ {self.image_update_helper_image} を取得できませんでした。時間をおいて再試行します。")
+            return False
+        script = runtime_image.build_slave_image_update_script(image, master_fp, project, work_dir, config_files)
+        payload = {
+            "Image": self.image_update_helper_image,
+            "Cmd": ["sh", "-c", script],
+            "WorkingDir": work_dir,
+            "Labels": {"ttsbot.role": "slave-image-updater"},
+            "HostConfig": {
+                "AutoRemove": True,
+                # Binds と違い Mounts はホストに存在しないパスを自動作成せずエラーにする (Compose 情報がホスト外のパスを指す環境で空ディレクトリを作らない)
+                "Mounts": [
+                    {"Type": "bind", "Source": "/var/run/docker.sock", "Target": "/var/run/docker.sock"},
+                    {"Type": "bind", "Source": work_dir, "Target": work_dir},
+                ],
+            },
+        }
+        cid = self.docker.create_and_start_container(f"ttsbot-slave-image-updater-{int(time.time())}", payload)
+        if not cid:
+            self.image_update_status = "helper_start_failed"
+            return False
+        self.image_update_status = "updating"
+        logger.info(f"🐳 [Image Update] 最新イメージ ({image}) の取得と待機コンテナの作り直しを開始しました (helper {cid[:12]})。完了するとこの watchdog も再作成されます。")
+        return True
+
     def _load_last_code_update_time(self) -> float:
         """直前にコード更新が行われた時刻を復元 (短時間での多重再起動ループ防止)"""
         try:
@@ -639,6 +826,9 @@ class HAWatchdog:
             "X-HA-Direct-Verified": "true" if self.is_direct_verified else "false",
             "X-HA-Direct-Url": self.direct_master_url if self.is_direct_verified else "",
             "X-HA-Owner": self.owner_name,
+            "X-HA-Python-Version": self.python_version,
+            "X-HA-Runtime-Fingerprint": self.runtime_fingerprint,
+            "X-HA-Image-Update-Status": self.image_update_status,
         }
         if self.ha_secret:
             headers["Authorization"] = f"Bearer {self.ha_secret}"
@@ -846,6 +1036,8 @@ class HAWatchdog:
                         elif master_code_hash and master_code_hash == self.current_code_hash:
                             # 編集が元に戻った場合などは待ち状態を解除する (次の変更で待ち時間を最初から数え直す)
                             self._pending_code_hash = None
+
+                        self._maybe_update_runtime_image(data, now_ts)
 
                         # Master からの強制キャッシュ同期シグナル検知 (WebUI手動トリガー)
                         force_cache_sync = data.get("force_cache_sync", False)

@@ -484,3 +484,15 @@
   - 3.15 本番イメージで全 **381 tests OK** (連続 3 回実行でも安定)。
   - `./update.sh --build --skip-git` で反映: 手順 7 で初めて通知が成功 (`/api/worker/broadcast_update` / `/api/ha/broadcast_update` とも 200)。トークンなし・不一致・コンテナ外からの正しいトークンはいずれも 401。トークンファイルは 0600。
   - HA Slave 2 台とも新しい `ha_watchdog.py` へ同期済み。Master 側でソースの更新時刻を変えると、検知時に待機ログを出し、ちょうど 120 秒後に同期することを確認。
+
+## 2026-12-17 15:40 HA Standby Slave の Docker イメージ自動追従
+- **背景・目的**:
+  - Python 3.15 移行後の確認で、Master は 3.15.3 だが HA Standby Slave 2 台は 3.14.10 (セットアップ時に取得した 2026-11-27 のイメージ) のままだった。Slave はソースコード (`/app/src`) だけを Master から同期し、イメージを更新する仕組みが無かった。最新コードは 3.14 でも import できたが、旧イメージには mecari ネイティブライブラリが無く、昇格時は読み・抑揚解析の品質が下がる状態だった。今後のランタイム更新 (3.16 など) でも同じことが起きるため、仕組みとして対処する。
+- **実施内容**:
+  1. **ランタイム指紋 (`Dockerfile`, `src/utils/runtime_image.py`)**: イメージ構築時に Dockerfile + requirements.txt の SHA-256 (先頭 16 桁) を `/app/.runtime_fingerprint` に保存。Master は `/api/ha/status` で指紋と Python バージョンを返す。
+  2. **Slave の自動追従 (`ha_watchdog.py`)**: 指紋が Master と異なれば、待機中・Master 正常・計画更新中でない・アプリ非稼働の条件で、`300 秒 + (Priority-1)×600 秒` 待ってから `docker:cli` ヘルパーを起動。ヘルパーは compose ファイルの存在確認 → イメージ pull → 取得イメージの指紋照合 (不一致なら変更せず終了) → 待機用 app を `up --no-start` で作り直し → 最後に watchdog を作り直す。結果は `data/ha_image_update_result.json` に残し、新しい watchdog がログへ出す。試行は 30 分に 1 回まで。プロジェクトディレクトリは同じパスでマウント (相対パス解決を壊さない) し、Mounts 指定で存在しないホストパスを作らない。Windows 形式のパスは対象外。
+  3. **Master 側・ダッシュボード (`server.py`, `app.js`)**: Slave がヘッダーで Python バージョン・指紋・更新状況を報告し、ノード一覧 API とダッシュボードに表示。
+  4. **compose (`docker-compose.slave.yml`)**: `TTSBOT_AUTO_IMAGE_UPDATE` と `TTSBOT_CODE_SYNC_SETTLE_SECONDS` を渡すように追加。
+- **検証**:
+  - 全テスト OK (3.15)、HA 関連テストは 3.14 でも OK (Slave は更新完了まで 3.14 イメージで新しい watchdog を動かすため)。
+  - 使い捨ての compose プロジェクトで、実際の `docker:cli` ヘルパー + Docker Socket API による起動 → app (起動せず) と watchdog の作り直し → マウント先が正しいホスト絶対パスであること、ヘルパーの自動削除を確認。存在しないホストパスはコンテナ作成が拒否されディレクトリが作られないことを確認。

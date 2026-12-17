@@ -81,5 +81,11 @@ COPY openjtalk_voices/ ./openjtalk_voices/
 # 起動高速化: アプリケーションコードを事前にバイトコードへコンパイル (import 時のコンパイルを省略)
 RUN python -m compileall -q -j 0 /app/src /app/scripts /app/worker /app/tools
 
+# ランタイム指紋: Python 本体・ライブラリの構成 (Dockerfile + requirements.txt) から計算。
+# HA Standby Slave は Master と指紋が違うと最新イメージを取得して自分を作り直す (src/utils/runtime_image.py)
+COPY Dockerfile requirements.txt /tmp/runtime-fingerprint/
+RUN cat /tmp/runtime-fingerprint/Dockerfile /tmp/runtime-fingerprint/requirements.txt | sha256sum | cut -c1-16 > /app/.runtime_fingerprint \
+    && rm -rf /tmp/runtime-fingerprint
+
 # ボットの起動
 CMD ["python", "-m", "src.main"]
