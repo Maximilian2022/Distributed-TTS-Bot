@@ -1,14 +1,12 @@
-## 🚀 アップデート内容 (Master / HA Standby Slave)
+## 🚀 アップデート内容 (Master / Worker Agent v3.15.10)
 
-### 🐳 HA Standby Slave が Docker イメージ (Python 本体・ライブラリ) にも自動で追従
-これまで Slave はソースコードだけを Master から同期しており、Python 本体やライブラリを含む Docker イメージはセットアップ時のまま更新されませんでした。そのため Master を Python 3.15 に更新しても、Slave は古い Python のまま残っていました。
+### 🔊 Worker の VOICEVOX ENGINE を 0.23.0 → 0.26.2 に更新
+Worker が使う VOICEVOX ENGINE の Docker タグ (`cpu/nvidia-ubuntu20.04-latest`) は、公式側で 2025 年 5 月 (0.23.0) を最後に更新が止まっており、それ以降の新キャラクターや修正が入っていませんでした。
 
-- **イメージの自動更新:** Master と Slave のイメージ構成 (Dockerfile と requirements.txt から計算した「ランタイム指紋」) を比べ、異なる場合は Slave が待機中に最新イメージを取得し、待機用のアプリコンテナと自分自身を新しいイメージで作り直します。
-- **安全策:**
-  - 更新は Slave が待機中で、Master が正常に稼働しており、計画アップデート中でないときだけ行います。フェイルオーバーで稼働中のアプリには触れません。
-  - 取得したイメージの指紋が Master と一致しない場合 (Docker Hub への反映待ちなど) は何も変更せず、30 分後に再試行します。
-  - 全 Slave が同時に作り直されないよう、Priority 順に 10 分ずつずらして実施します (Priority 1 は約 5 分後、Priority 2 は約 15 分後)。
-  - Windows 版 Docker Desktop など、Compose のパスを特定できない環境では自動更新を行わず、ログで手動更新を案内します。
-  - 更新後は、更新前に使っていたイメージだけを削除します (同じホストの他のイメージには触れません)。
-- **ダッシュボード:** Master と各 Slave の Python バージョンを表示し、イメージ更新待ちの Slave には「⏳ イメージ更新待ち」を表示します。
-- **設定:** Slave の環境変数 `TTSBOT_AUTO_IMAGE_UPDATE=0` で自動更新を無効にできます。新しい `docker-compose.slave.yml` にはこの設定とコード同期の待ち時間 (`TTSBOT_CODE_SYNC_SETTLE_SECONDS`) を追加しました。
+- **版の固定:** イメージを `voicevox/voicevox_engine:cpu-0.26.2` / `nvidia-0.26.2` に固定しました。今後は `src/web/server.py` の `VOICEVOX_ENGINE_VERSION` を変更し、マニフェストの版を上げるだけで、全 Worker が 1 台ずつ自動で再構成されます。
+- **新キャラクター:** 11 キャラクター・29 スタイルが追加されます。既存の 99 スタイルは ID・名前とも変わりません。
+- **GPU Worker の高速化:** これまでの Compose 設定は起動コマンドを上書きしており、GPU を割り当てた Worker でも VOICEVOX が CPU で合成していました。新しい設定ではイメージ既定の GPU 利用が有効になり、GPU Worker での合成時間が 5〜10 倍短くなります (計測例: 約 1.5 秒 → 約 0.17 秒)。VRAM の追加使用量は約 0.7GB です。CPU Worker の速度は従来と同等です。
+- **旧イメージの片付け:** 再構成後に新しい VOICEVOX の起動を確認できたら、更新前の VOICEVOX イメージだけを削除します (GPU 版は 10GB 超)。強制削除や prune は行わず、利用者が差し替えたイメージには触れません。
+- **段階更新:** 片付け処理を持つ Agent v3.15.10 を先に配り、その Agent で構成を再適用します。各 Worker は「Agent 更新 → 構成再適用」の順に自動で進みます。
+- **手動セットアップ:** `setup-worker.sh` / `setup-worker.ps1` も同じイメージと起動設定に揃えました。
+- **SHAREVOX / COEIROINK:** SHAREVOX は 2023 年の 0.2.1 が最新のため据え置き、COEIROINK も現行版のままです。

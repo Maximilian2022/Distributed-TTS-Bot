@@ -31,6 +31,13 @@ import py_compile
 import aiohttp
 from src.utils.worker_auth import agent_auth_headers, configure_agent_auth
 from src.utils import runtime_image
+
+# Worker の VOICEVOX ENGINE イメージ (版を固定して、配布タグの更新停止に気付けない事態を防ぐ)。
+# 版を上げるときはここを変更し TARGET_MANIFEST_VERSION も上げると、全 Worker が順に再構成される。
+# setup-worker.sh / setup-worker.ps1 / agent.py の既定値も揃えること (tests/test_voicevox_engine_image.py で検査)
+VOICEVOX_ENGINE_VERSION = "0.26.2"
+VOICEVOX_ENGINE_IMAGE_GPU = f"voicevox/voicevox_engine:nvidia-{VOICEVOX_ENGINE_VERSION}"
+VOICEVOX_ENGINE_IMAGE_CPU = f"voicevox/voicevox_engine:cpu-{VOICEVOX_ENGINE_VERSION}"
 from aiohttp import web
 import discord
 
@@ -147,12 +154,13 @@ class WebServer:
         self.workers_metrics_history: Dict[str, deque] = {}
         self.workers_latest_resources: Dict[str, Dict[str, Any]] = {}
         # Phase 4: ピギーバック自動更新 調停状態管理 (1台ずつドレイン・更新)
-        self.TARGET_MANIFEST_VERSION = "2026.12.11.2"
+        self.TARGET_MANIFEST_VERSION = "2026.12.17.1"
         self.PIGGYBACK_UPDATE_TIMEOUT = 900.0  # 15分タイムアウト
         self.PIGGYBACK_MIN_AGENT_VERSION = "3.12.0"  # update_available に対応した最初の Agent バージョン
         # これより古い Agent は構成再適用 (エンジン削除→再ビルド) 中も Watchdog が止まらず、旧イメージから
         # エンジンを復元してしまう。古い Agent にはまず Agent のみを更新させ、新 Agent で構成を再適用させる
-        self.FULL_RECONFIG_MIN_AGENT_VERSION = "3.15.5"
+        # (3.15.10: VOICEVOX ENGINE の版上げ後に旧イメージを片付ける処理を、構成再適用より先に配る)
+        self.FULL_RECONFIG_MIN_AGENT_VERSION = "3.15.10"
         self._piggyback_stage = None
         self._piggyback_cooldown_until: Dict[str, float] = {}  # ホストIP -> 再許可可能になる時刻
         self._piggyback_updating_host: Optional[str] = None
@@ -6271,7 +6279,7 @@ class WebServer:
 
         update_available = False
         target_agent_ver = AGENT_VERSION
-        target_manifest_ver = getattr(self, "TARGET_MANIFEST_VERSION", "2026.12.11.2")
+        target_manifest_ver = getattr(self, "TARGET_MANIFEST_VERSION", "2026.12.17.1")
         client_manifest = str(data.get("manifest_version") or "").strip()
         runtime_pending = bool(data.get("python_upgrade_pending"))
         need_agent = self._agent_needs_update(agent_version, data)
@@ -6935,8 +6943,8 @@ class WebServer:
             "agent_version": AGENT_VERSION,
             "engines": {
                 "voicevox": {
-                    "image_gpu": "voicevox/voicevox_engine:nvidia-ubuntu20.04-latest",
-                    "image_cpu": "voicevox/voicevox_engine:cpu-ubuntu20.04-latest",
+                    "image_gpu": VOICEVOX_ENGINE_IMAGE_GPU,
+                    "image_cpu": VOICEVOX_ENGINE_IMAGE_CPU,
                     "port": 50021,
                     "health_path": "/version"
                 },
@@ -7028,11 +7036,13 @@ class WebServer:
                 "    image: {VOICEVOX_IMAGE}\n"
                 "    container_name: ttsworker-voicevox\n"
                 "    restart: unless-stopped\n"
-                "    command: [\"gosu\", \"user\", \"/opt/python/bin/python3\", \"./run.py\", \"--voicelib_dir\", \"/opt/voicevox_core/\", \"--runtime_dir\", \"/opt/onnxruntime/lib\", \"--host\", \"0.0.0.0\", \"--cpu_num_threads\", \"{THREAD_NUM}\"]\n"
+                # 0.24 以降の公式イメージはエントリポイントが同梱バイナリを直接起動し、設定は環境変数で受け取る
+                # (VV_HOST=0.0.0.0 は既定値、nvidia イメージは VV_USE_GPU=1 が既定)。command は上書きしない
                 "    ports:\n"
                 "      - \"50021:50021\"\n"
                 "    environment:\n"
                 "      - TZ=Asia/Tokyo\n"
+                "      - VV_CPU_NUM_THREADS={THREAD_NUM}\n"
                 "      - OMP_NUM_THREADS={THREAD_NUM}\n"
                 "      - MKL_NUM_THREADS={THREAD_NUM}\n"
                 "{VV_DEPLOY}\n"

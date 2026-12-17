@@ -174,7 +174,7 @@ if command -v nvidia-smi > /dev/null 2>&1 && nvidia-smi --query-gpu=name --forma
     GPU_NAME=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1 | tr -d '\r')
     GPU_VRAM_MB=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d '\r' | awk '{print $1}')
     echo -e "${C_GREEN}  ✅ GPU 検出: ${GPU_NAME} (${GPU_VRAM_MB}MB VRAM)${C_RESET}"
-    VOICEVOX_IMAGE="voicevox/voicevox_engine:nvidia-ubuntu20.04-latest"
+    VOICEVOX_IMAGE="voicevox/voicevox_engine:nvidia-0.26.2"
     COEIROINK_DIR="COEIROINK_LINUX_GPU_v.2025.4.1"
     COEIROINK_ZIP_URL="https://www.dropbox.com/scl/fi/pisvh3pwlinz6hdep2fcr/COEIROINK_LINUX_GPU_v.2025.4.1.zip?rlkey=4dg1368zzdbplahcjdbqoj2tg&st=3k7yonjs&dl=1"
     COEIROINK_BASE_IMAGE="nvidia/cuda:11.8.0-base-ubuntu22.04"
@@ -215,7 +215,7 @@ EOF
 EOF
 )
 else
-    VOICEVOX_IMAGE="voicevox/voicevox_engine:cpu-ubuntu20.04-latest"
+    VOICEVOX_IMAGE="voicevox/voicevox_engine:cpu-0.26.2"
     echo -e "${C_BLUE}  ℹ️  CPU モードで実行します${C_RESET}"
     COEIROINK_DIR="COEIROINK_LINUX_CPU_v.2025.4.1"
     COEIROINK_ZIP_URL="https://www.dropbox.com/scl/fi/o7xnjfo0jw81otgn2jxar/COEIROINK_LINUX_CPU_v.2025.4.1.zip?rlkey=dt1z2bxrbo3ikm2iiioxh9wx7&st=tso7516f&dl=1"
@@ -277,10 +277,10 @@ services:
     image: ${VOICEVOX_IMAGE}
     container_name: ttsworker-voicevox
     restart: unless-stopped
-    command: ["gosu", "user", "/opt/python/bin/python3", "./run.py", "--voicelib_dir", "/opt/voicevox_core/", "--runtime_dir", "/opt/onnxruntime/lib", "--host", "0.0.0.0", "--cpu_num_threads", "${THREAD_NUM}"]
     ports:
       - "50021:50021"
     environment:
+      - VV_CPU_NUM_THREADS=${THREAD_NUM}
       - OMP_NUM_THREADS=${THREAD_NUM}
       - MKL_NUM_THREADS=${THREAD_NUM}
 ${VV_DEPLOY}

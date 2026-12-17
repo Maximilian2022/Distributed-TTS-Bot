@@ -263,7 +263,7 @@ AUTO_UPDATE_CHECK_INTERVAL = int(os.getenv("AUTO_UPDATE_CHECK_INTERVAL", "60"))
 try:
     from src.version import AGENT_VERSION
 except ImportError:
-    AGENT_VERSION = "3.15.9"
+    AGENT_VERSION = "3.15.10"
 # Agent コンテナの目標 Python ランタイム。これより古い Python で動いている場合は
 # docker-compose.agent.yml のイメージを書き換えてコンテナを再作成する。
 # 注意: 本ファイルは自己更新時に「旧ランタイム」で実行されるため、目標バージョン専用の構文・API は使わないこと。
@@ -354,6 +354,58 @@ def read_local_manifest_version() -> str:
             return f.read().strip()
     except Exception:
         return ""
+
+
+def read_compose_service_image(compose_path: str, service: str) -> str:
+    """生成済み compose ファイルから指定サービスの image を読む (PyYAML 非依存の簡易パース、無ければ空文字)"""
+    try:
+        with open(compose_path, "r", encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return ""
+    in_service = False
+    for line in lines:
+        if re.match(rf"^  {re.escape(service)}:\s*$", line):
+            in_service = True
+            continue
+        if in_service:
+            if re.match(r"^ {0,2}\S", line):
+                break  # 次のサービス / トップレベルキー
+            m = re.match(r"^\s+image:\s*[\"']?([^\"'\s#]+)", line)
+            if m:
+                return m.group(1)
+    return ""
+
+
+# 自動で片付けてよいのは Agent が配布した VOICEVOX ENGINE の公式イメージだけ (利用者が差し替えたイメージには触れない)
+SUPERSEDED_IMAGE_PREFIXES = ("voicevox/voicevox_engine:",)
+
+
+def remove_superseded_engine_image(image_ref: str) -> Tuple[bool, str]:
+    """版の上がった旧エンジンイメージを削除する。強制削除はせず、使用中なら Docker が拒否する (prune もしない)"""
+    if not image_ref.startswith(SUPERSEDED_IMAGE_PREFIXES):
+        return False, "not an agent-managed engine image"
+    if docker_api.is_available():
+        status, body = docker_api.request("DELETE", f"/images/{urllib.parse.quote(image_ref, safe='/:@')}", timeout=120)
+        if status == 200:
+            logger.info(f"🧹 旧エンジンイメージ {image_ref} を削除しました。")
+            return True, "removed"
+        if status == 404:
+            return True, "already absent"
+        detail = body.get("message") if isinstance(body, dict) else str(body)
+    elif shutil.which("docker"):
+        try:
+            proc = subprocess.run(["docker", "image", "rm", image_ref], capture_output=True, text=True, timeout=120)
+        except Exception as e:
+            return False, str(e)
+        if proc.returncode == 0:
+            logger.info(f"🧹 旧エンジンイメージ {image_ref} を削除しました。")
+            return True, "removed"
+        detail = (proc.stderr or proc.stdout).strip()
+    else:
+        return False, "docker unavailable"
+    logger.info(f"ℹ️ 旧エンジンイメージ {image_ref} は削除しませんでした: {str(detail)[:200]}")
+    return False, str(detail)[:200]
 
 
 def normalize_coeiroink_compose_volumes(compose_text: str, hybrid_src: str, ssd_src: str, ram_src: str) -> str:
@@ -3556,7 +3608,7 @@ hosts allow = *
 
         # 3. docker-compose.worker.yml 生成
         if has_gpu:
-            vv_image = manifest.get("engines", {}).get("voicevox", {}).get("image_gpu", "voicevox/voicevox_engine:nvidia-ubuntu20.04-latest")
+            vv_image = manifest.get("engines", {}).get("voicevox", {}).get("image_gpu", "voicevox/voicevox_engine:nvidia-0.26.2")
             vv_deploy = (
                 "    deploy:\n"
                 "      resources:\n"
@@ -3592,7 +3644,7 @@ hosts allow = *
             )
             ci_folder = ci_meta.get("dir_gpu", "COEIROINK_LINUX_GPU_v.2025.4.1")
         else:
-            vv_image = manifest.get("engines", {}).get("voicevox", {}).get("image_cpu", "voicevox/voicevox_engine:cpu-ubuntu20.04-latest")
+            vv_image = manifest.get("engines", {}).get("voicevox", {}).get("image_cpu", "voicevox/voicevox_engine:cpu-0.26.2")
             vv_deploy = (
                 "    deploy:\n"
                 "      resources:\n"
@@ -3642,6 +3694,8 @@ hosts allow = *
         compose_content = normalize_coeiroink_compose_volumes(compose_content, hybrid_mount_src, ssd_mount_src, ram_mount_src)
 
         compose_path = os.path.join(work_dir, "docker-compose.worker.yml")
+        # 再構成前の VOICEVOX イメージ (版を上げた場合、成功後にこのイメージだけを片付ける)
+        prev_vv_image = read_compose_service_image(compose_path, "worker-voicevox")
         with open(compose_path, "w", encoding="utf-8", newline="\n") as f:
             f.write(compose_content)
         result["steps"].append({"step": "compose_generate", "success": True, "path": compose_path, "hybrid_mount_src": hybrid_mount_src, "ssd_mount_src": ssd_mount_src, "ram_mount_src": ram_mount_src})
@@ -3716,6 +3770,7 @@ hosts allow = *
 
         # 6. ヘルスチェック待機 (最大90秒)
         logger.info("⏳ 各エンジンの起動完了を待機中...")
+        healthy_engines = set()
         for eng_name, meta in ENGINES.items():
             port = meta["port"]
             health_path = meta.get("health_path", "/")
@@ -3726,10 +3781,20 @@ hosts allow = *
                     )
                     if status in (200, 404):
                         logger.info(f"  ✅ {eng_name} ({port}) 正常稼働確認")
+                        healthy_engines.add(eng_name)
                         break
                 except Exception:
                     pass
                 await asyncio.sleep(1.0)
+
+        # 6.5 VOICEVOX の版を上げた場合、新エンジンの起動を確認できたら旧イメージだけを削除 (GPU 版は 10GB 超)
+        if prev_vv_image and prev_vv_image != vv_image:
+            if "voicevox" in healthy_engines:
+                removed, detail = await asyncio.to_thread(remove_superseded_engine_image, prev_vv_image)
+                result["steps"].append({"step": "old_voicevox_image_cleanup", "image": prev_vv_image, "success": removed, "detail": detail})
+            else:
+                logger.warning(f"⚠️ 新しい VOICEVOX ({vv_image}) の起動を確認できないため、旧イメージ {prev_vv_image} は残します。")
+                result["steps"].append({"step": "old_voicevox_image_cleanup", "image": prev_vv_image, "skipped": True, "reason": "new engine not healthy"})
 
         # 7. Master へ再登録
         await self.register_to_master()

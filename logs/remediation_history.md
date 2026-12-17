@@ -502,3 +502,22 @@
   - 修正版の配布後、Priority 1 の Slave で自動更新が完了: watchdog と待機用 app が `Python 3.15.3` (指紋一致) で再作成され、mecari 利用可能、マウント・DB 同期とも正常。
   - Priority 2 の Slave も手作業なしで予定時刻 (検知から 900 秒後) に自動更新が完了 (`Python 3.15.3`、指紋一致、mecari 利用可能)。
   - 更新前のイメージが未使用のまま残る (約 1.4 GB/台) ため、ヘルパーが更新完了後に「更新前のイメージ ID」だけを `docker image rm` するよう追加 (prune は使わず他プロジェクトのイメージに触れない。使用中なら Docker が拒否)。今回分の旧イメージは同じ方法で 2 台から削除。
+
+## 2026-12-17 19:00 Worker の VOICEVOX ENGINE を 0.26.2 へ更新・GPU Worker の GPU 合成を有効化
+- **背景・目的**:
+  - ローカル TTS の高速化を検討する中で、全 Worker の VOICEVOX ENGINE が 0.23.0 (2025-05-10 のイメージ) のままと判明。配布していたタグ `cpu/nvidia-ubuntu20.04-latest` は公式で更新が止まっており、最新安定版 0.26.2 (2026-11-14) は ubuntu22.04 / 24.04 系のタグで配布されている。
+  - 調査の過程で、GPU を割り当てた Worker の VOICEVOX が CPU で合成していたことも判明。配布 Compose テンプレートが旧イメージ向けの起動コマンド (`python3 ./run.py ... --cpu_num_threads N`) で上書きしており、GPU 版イメージ既定の `--use_gpu` が消えていた。
+  - OSS として配布しているため、この環境だけを手で上げるのではなく、マニフェスト・Agent・セットアップスクリプトで全利用者に行き渡る形で対処する。
+- **実施内容**:
+  1. **イメージの固定 (`server.py`)**: `VOICEVOX_ENGINE_VERSION = "0.26.2"` から `nvidia-0.26.2` / `cpu-0.26.2` を組み立ててマニフェストに載せる。`TARGET_MANIFEST_VERSION` を `2026.12.17.1` に上げ、全 Worker を順次再構成。
+  2. **起動設定 (`server.py` の compose テンプレート, `setup-worker.sh`, `setup-worker.ps1`)**: 0.24 以降のイメージはエントリポイントが同梱バイナリを起動し、設定を環境変数で受け取る (`VV_HOST=0.0.0.0` 既定、nvidia 版は `VV_USE_GPU=1` 既定)。command の上書きをやめ、スレッド数は `VV_CPU_NUM_THREADS` で渡す。テンプレートの置換キーは変えていないため旧 Agent でも展開できる。
+  3. **旧イメージの片付け (`agent.py` v3.15.10)**: 再構成前の compose から VOICEVOX のイメージを読み、新エンジンのヘルスチェック成功後に旧イメージだけを `DELETE /images/{ref}` (強制なし) で削除。対象は `voicevox/voicevox_engine:` の公式イメージに限定し、使用中なら Docker が拒否する。新エンジンが起動しない場合は残す。
+  4. **段階更新 (`server.py`)**: `FULL_RECONFIG_MIN_AGENT_VERSION` を `3.15.10` に上げ、各 Worker はまず Agent のみ更新 → 新 Agent で構成再適用 (片付け込み) の順に進む。
+  5. **テスト (`tests/test_voicevox_engine_image.py`)**: 版の固定、配布ファイル間のイメージ一致、テンプレートが既存の置換キーで展開でき command を上書きしないこと、旧イメージ読み取り、片付けの対象限定・強制なし・使用中の扱い、段階更新の条件。
+- **検証**:
+  - 全 **413 tests OK** (3.15 本番イメージ)。
+  - API 互換: 0.23.0 と 0.26.2 で `/speakers` `/audio_query` `/accent_phrases?is_kana=true` `/synthesis` `/initialize_speaker` `/version` を比較。既存 99 スタイルの ID・名前は不変、11 キャラクター・29 スタイル追加、audio_query のキー構成も同一。スタイル種別は `talk` → `streaming_talk` に変わったが、Bot は種別で絞り込んでいない。
+  - 配布テンプレートを実際に展開した compose で 0.26.2 (CPU) が起動し、スレッド数が環境変数で反映されることを確認。
+  - CPU (4 スレッド): 0.23.0 と 0.26.2 で合成時間はほぼ同等 (RTF 0.34〜0.60)。
+  - GPU Worker 2 台で 0.26.2 の GPU 版を試験起動: どちらも CUDA で動作 (旧世代 GPU を含む)。CPU 合成比で合成時間 5〜10 倍短縮 (32 文字: 約 1.5〜1.9 秒 → 約 0.17〜0.23 秒)。VRAM 追加使用は約 0.7GB、コンテナのメモリ使用は 0.6〜0.9GB。
+  - 試験用コンテナ・イメージは削除済み (本番で使う 0.26.2 イメージは残置)。

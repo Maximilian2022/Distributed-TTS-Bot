@@ -101,7 +101,7 @@ if ($HasGpu -and $GpuVramMb -ge 8000) {
 }
 
 # VOICEVOX イメージ選択
-$VoicevoxImage = if ($HasGpu) { "voicevox/voicevox_engine:nvidia-ubuntu20.04-latest" } else { "voicevox/voicevox_engine:cpu-ubuntu20.04-latest" }
+$VoicevoxImage = if ($HasGpu) { "voicevox/voicevox_engine:nvidia-0.26.2" } else { "voicevox/voicevox_engine:cpu-0.26.2" }
 
 # COEIROINK 設定 (GPU / CPU 動的切り替え)
 if ($HasGpu) {
@@ -328,6 +328,7 @@ services:
     ports:
       - "50021:50021"
     environment:
+      - VV_CPU_NUM_THREADS=$ThreadNum
       - OMP_NUM_THREADS=$ThreadNum
       - MKL_NUM_THREADS=$ThreadNum
 $VvDeploy
