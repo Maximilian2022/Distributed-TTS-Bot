@@ -195,14 +195,19 @@ class TestHAWatchdogTunnelFailover(unittest.IsolatedAsyncioTestCase):
 
 class TestHAWatchdogAutoUpdate(unittest.TestCase):
     def setUp(self):
+        import tempfile
+        # コード更新時刻・ハッシュの永続化ファイルをテストごとに分離 (前回実行の更新時刻で 60 秒クールダウンに掛からないように)
+        self._tmp = tempfile.TemporaryDirectory()
         self.env_patch = patch.dict(os.environ, {
             "TTSBOT_MASTER_URL": "http://192.168.1.245:8088",
             "TTSBOT_HA_SECRET": "test_secret",
+            "TTSBOT_LOCAL_DB_PATH": os.path.join(self._tmp.name, "bot.db"),
         })
         self.env_patch.start()
 
     def tearDown(self):
         self.env_patch.stop()
+        self._tmp.cleanup()
 
     def test_code_update_detection(self):
         with patch("src.ha_watchdog.DockerSocketClient.is_available", return_value=False):
@@ -221,10 +226,34 @@ class TestHAWatchdogAutoUpdate(unittest.TestCase):
             mock_resp.read.return_value = json.dumps(mock_response_data).encode("utf-8")
             mock_resp.__enter__.return_value = mock_resp
 
+            import time as _time
+            t0 = _time.time()
+            with patch("urllib.request.urlopen", return_value=mock_resp), \
+                 patch.object(watchdog, "sync_code_snapshot") as mock_sync, \
+                 patch("src.ha_watchdog.time.time", return_value=t0):
+                # 初回検知では取得せず、Master のコードが落ち着くのを待つ (編集途中のコードを配らない)
+                self.assertTrue(watchdog.is_master_healthy())
+                mock_sync.assert_not_called()
+            with patch("urllib.request.urlopen", return_value=mock_resp), \
+                 patch.object(watchdog, "sync_code_snapshot") as mock_sync, \
+                 patch("src.ha_watchdog.time.time", return_value=t0 + watchdog.code_sync_settle_seconds):
+                self.assertTrue(watchdog.is_master_healthy())
+                mock_sync.assert_called_once_with("new_hash_67890")
+
+    def test_force_update_skips_settle_wait(self):
+        with patch("src.ha_watchdog.DockerSocketClient.is_available", return_value=False):
+            watchdog = HAWatchdog()
+            watchdog.current_code_hash = "old_hash_12345"
+            watchdog.last_code_update_time = 0.0
+            mock_resp = MagicMock()
+            mock_resp.status = 200
+            mock_resp.read.return_value = json.dumps({
+                "status": "ok", "is_active": True, "code_hash": "new_hash_67890", "force_update": True,
+            }).encode("utf-8")
+            mock_resp.__enter__.return_value = mock_resp
             with patch("urllib.request.urlopen", return_value=mock_resp), \
                  patch.object(watchdog, "sync_code_snapshot") as mock_sync:
-                is_healthy = watchdog.is_master_healthy()
-                self.assertTrue(is_healthy)
+                self.assertTrue(watchdog.is_master_healthy())
                 mock_sync.assert_called_once_with("new_hash_67890")
 
     def test_sync_code_snapshot(self):

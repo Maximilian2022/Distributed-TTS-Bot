@@ -398,6 +398,11 @@ class HAWatchdog:
         self.code_update_time_file = self.db_path.parent / "ha_code_update_time.txt"
         self.current_code_hash: Optional[str] = self._load_code_hash()
         self.last_code_update_time = self._load_last_code_update_time()
+        # Master のコードが変化し続けている間 (本番ホストでの編集中など) は取得せず、同じハッシュが一定時間続いてから取得する。
+        # 編集途中のコードが配られて Slave が繰り返し再起動するのを防ぐ。明示的な強制更新 (force_update) は待たない
+        self.code_sync_settle_seconds = max(0.0, float(os.getenv("TTSBOT_CODE_SYNC_SETTLE_SECONDS", "120")))
+        self._pending_code_hash: Optional[str] = None
+        self._pending_code_hash_since = 0.0
         self.last_cache_sync_time = 0.0
         self.last_cache_sync_date = ""
         self.last_cache_enforce_time = 0.0
@@ -515,6 +520,18 @@ class HAWatchdog:
                 self.code_hash_file.write_text(code_hash.strip(), encoding="utf-8")
         except Exception as e:
             logger.debug(f"Failed to save code hash: {e}")
+
+    def _code_hash_settled(self, master_hash: str, now: float) -> bool:
+        """Master のコードハッシュが code_sync_settle_seconds の間変化していなければ True (変化したら待ち時間をやり直す)"""
+        if master_hash != self._pending_code_hash:
+            self._pending_code_hash = master_hash
+            self._pending_code_hash_since = now
+            if self.code_sync_settle_seconds > 0:
+                logger.info(
+                    f"⏳ [HA Watchdog] Master のコード変更を検知しました ({master_hash[:10]})。"
+                    f"{self.code_sync_settle_seconds:.0f}秒間変化が無いことを確認してから取得します。"
+                )
+        return (now - self._pending_code_hash_since) >= self.code_sync_settle_seconds
 
     def _load_last_code_update_time(self) -> float:
         """直前にコード更新が行われた時刻を復元 (短時間での多重再起動ループ防止)"""
@@ -820,11 +837,15 @@ class HAWatchdog:
                             pass
                         elif master_code_hash and (self.current_code_hash is None or master_code_hash != self.current_code_hash or force_update):
                             if self.current_code_hash is not None or force_update:
-                                logger.info(f"🔄 [HA Watchdog] Master code update detected ({self.current_code_hash[:10] if self.current_code_hash else 'initial'} -> {master_code_hash[:10]}). Triggering auto-update...")
-                                self.sync_code_snapshot(master_code_hash)
+                                if force_update or self._code_hash_settled(master_code_hash, now_ts):
+                                    logger.info(f"🔄 [HA Watchdog] Master code update detected ({self.current_code_hash[:10] if self.current_code_hash else 'initial'} -> {master_code_hash[:10]}). Triggering auto-update...")
+                                    self.sync_code_snapshot(master_code_hash)
                             else:
                                 self.current_code_hash = master_code_hash
                                 self._save_code_hash(master_code_hash)
+                        elif master_code_hash and master_code_hash == self.current_code_hash:
+                            # 編集が元に戻った場合などは待ち状態を解除する (次の変更で待ち時間を最初から数え直す)
+                            self._pending_code_hash = None
 
                         # Master からの強制キャッシュ同期シグナル検知 (WebUI手動トリガー)
                         force_cache_sync = data.get("force_cache_sync", False)

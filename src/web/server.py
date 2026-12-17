@@ -73,6 +73,12 @@ from .auth import DiscordAuth
 logger = logging.getLogger(__name__)
 
 
+# コンテナ内部 (update.sh の docker compose exec) から運用 API を呼ぶための内部トークン。
+# バインドマウントされないコンテナ内の /tmp に 0600 で保存するため、読めるのはコンテナに入れる者 (= 既に全権限を持つ者) だけ
+INTERNAL_TOKEN_FILE = os.getenv("TTSBOT_INTERNAL_TOKEN_FILE", "/tmp/ttsbot-internal-token")
+INTERNAL_TOKEN_HEADER = "X-TTSBot-Internal-Token"
+
+
 def _version_is_newer(remote: str, local: str) -> bool:
     """"3.12.0" 形式のバージョン比較 (remote > local)"""
     try:
@@ -1995,7 +2001,7 @@ class WebServer:
     async def api_ha_broadcast_update(self, request: web.Request) -> web.Response:
         """Standby Slave ノードへ即時自己アップデートを指示する (HA Secret / Standby Setup Token または システム最高管理者のみ)"""
         authed_ha, _ = await self._is_ha_authorized(request)
-        if not authed_ha:
+        if not authed_ha and not self._is_internal_request(request):
             await self._require_admin(request)
 
         target_node_id = None
@@ -6458,8 +6464,9 @@ class WebServer:
         })
 
     async def api_worker_broadcast_update(self, request: web.Request) -> web.Response:
-        """接続中の全 Volunteer Worker ノードへ自己アップデート命令を一斉ブロードキャスト (管理者専用・SHA256署名付き)"""
-        await self._require_admin(request)
+        """接続中の全 Volunteer Worker ノードへ自己アップデート命令を一斉ブロードキャスト (管理者 / update.sh 内部呼び出し専用・SHA256署名付き)"""
+        if not self._is_internal_request(request):
+            await self._require_admin(request)
         expected_sha = ""
         for cand in [
             Path(__file__).resolve().parent / "static" / "volunteer" / "volunteer_worker.py",
@@ -9012,8 +9019,40 @@ class WebServer:
 
     # --- ライフサイクル ---
 
+    def _init_internal_token(self) -> None:
+        """update.sh など、コンテナ内部からの運用 API 呼び出し用トークンを起動ごとに発行してファイルへ保存"""
+        token = secrets.token_urlsafe(32)
+        tmp_path = INTERNAL_TOKEN_FILE + ".tmp"
+        try:
+            fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(token)
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, INTERNAL_TOKEN_FILE)
+            self._internal_token = token
+        except Exception as e:
+            self._internal_token = ""
+            logger.warning(f"⚠️ 内部運用トークンを保存できませんでした (update.sh からの更新通知は無効): {e}")
+
+    def _is_internal_request(self, request: web.Request) -> bool:
+        """コンテナ内部 (ループバック直結) から内部トークン付きで呼ばれた運用 API リクエストか。
+        プロキシ / Cloudflare 経由のリクエストは、トークンが一致しても受け付けない"""
+        token = getattr(self, "_internal_token", "")
+        provided = request.headers.get(INTERNAL_TOKEN_HEADER, "")
+        if not token or not provided or not hmac.compare_digest(provided.encode(), token.encode()):
+            return False
+        if self._is_wan_request(request) or "X-Forwarded-For" in request.headers:
+            return False
+        peer = request.transport.get_extra_info("peername") if request.transport else None
+        host = peer[0] if isinstance(peer, (tuple, list)) and peer else ""
+        try:
+            return ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            return False
+
     async def start(self):
         """Webサーバーを非同期起動"""
+        self._init_internal_token()
         self.runner = web.AppRunner(self.app)
         await self.runner.setup()
         self.site = web.TCPSite(self.runner, self.config.web_host, self.config.web_port)

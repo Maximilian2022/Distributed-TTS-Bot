@@ -179,24 +179,33 @@ else
 fi
 
 # 7. ボランティアワーカー & HA Standby Slave への最新化ブロードキャスト
+#    Master が起動時にコンテナ内 /tmp へ発行する内部トークンを付けて呼び出す (管理者ログイン不要・コンテナ外からは使えない)
 log_step "7. 接続中ボランティアワーカー & HA Standby Slave への自動更新通知"
 docker compose exec -T app python -c "
-import urllib.request, os
+import json, os, urllib.request
 p = os.getenv('WEB_PORT', '8080')
+token_file = os.getenv('TTSBOT_INTERNAL_TOKEN_FILE', '/tmp/ttsbot-internal-token')
 try:
-    req = urllib.request.Request(f'http://127.0.0.1:{p}/api/worker/broadcast_update', data=b'{}', headers={'Content-Type': 'application/json', 'User-Agent': 'InternalUpdate'})
-    urllib.request.urlopen(req, timeout=3)
-    print('  [Worker Update] 接続中の全ボランティアワーカーへ更新通知を送信しました。')
-except Exception:
-    pass
-
-try:
-    req_ha = urllib.request.Request(f'http://127.0.0.1:{p}/api/ha/broadcast_update', data=b'{}', headers={'Content-Type': 'application/json', 'User-Agent': 'InternalUpdate'})
-    urllib.request.urlopen(req_ha, timeout=3)
-    print('  [HA Update] 全 HA Standby Slave ノードへ即時自己アップデート通知を送信しました。')
-except Exception:
-    pass
-" 2>/dev/null || true
+    with open(token_file, encoding='utf-8') as f:
+        token = f.read().strip()
+except Exception as e:
+    print(f'  [WARN] 内部トークンを読めないため更新通知をスキップします ({e})')
+    raise SystemExit(0)
+targets = (
+    ('/api/worker/broadcast_update', 'Worker Update', lambda d: f\"接続中のボランティアワーカー {d.get('broadcast_count', 0)} 台へ更新通知を送信しました。\"),
+    ('/api/ha/broadcast_update', 'HA Update', lambda d: '全 HA Standby Slave ノードへ即時自己アップデート通知を送信しました。'),
+)
+for path, label, describe in targets:
+    req = urllib.request.Request(
+        f'http://127.0.0.1:{p}{path}', data=b'{}',
+        headers={'Content-Type': 'application/json', 'User-Agent': 'InternalUpdate', 'X-TTSBot-Internal-Token': token},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            print(f'  [{label}] ' + describe(json.loads(resp.read() or b'{}')))
+    except Exception as e:
+        print(f'  [WARN] [{label}] 更新通知に失敗しました: {e}')
+" || log_warn "更新通知の送信処理を実行できませんでした (デプロイ自体は完了しています)"
 
 # 8. クリーンアップ (オプション)
 if [ "$DO_CLEAN" -eq 1 ]; then

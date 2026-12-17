@@ -471,3 +471,16 @@
   - 3.15 本番イメージで全 **371 tests OK**、`agent.py` / `volunteer_worker.py` の Python 3.14 構文チェック通過。
   - 初回の反映で、v3.15.7 / v3.15.8 Agent の再作成処理によりローカルと Windows Worker 1 台の Agent が起動不能になったため、ホスト側から compose で再作成して復旧 (両台とも `python:3.15-slim` で正常稼働)。修正版 `agent.py` を配信後、`./update.sh --build --skip-git` で v3.15.9 を反映: `/health` 200 OK、Piggyback 更新で Windows Worker が v3.15.9 (Python 3.15) へ移行完了。
   - 起動 import 時間: 約 2.6 秒 (初回) → 約 1.5 秒 (2 回目以降)、イメージ約 30 MB 削減。
+
+## 2026-12-17 15:00 update.sh の更新通知の認証修正・HA Slave コード同期の安定待ち
+- **背景・目的**:
+  - `update.sh` 手順 7 (ボランティアワーカー / HA Standby Slave への更新通知) は、管理者認証が必要な API を認証なしで呼んでいたため常に 401 となり、例外も握りつぶされていた。HA Slave は Master の `code_hash` 変化で自動同期していたため実害は小さかったが、通知が届いたように見えて実際は届いていなかった。
+  - HA Slave は `code_hash` (`/app/src/**/*.py` の名前・mtime・サイズ) の変化を 5 秒間隔で検知して即時同期するため、Master ホストで `src` を編集している途中の状態が Slave に配られ、編集のたびに Slave が再起動しうる。
+- **実施内容**:
+  1. **内部運用トークン (`server.py`, `update.sh`)**: Master が起動ごとに `secrets.token_urlsafe(32)` をコンテナ内 `/tmp/ttsbot-internal-token` (0600) へ発行。`X-TTSBot-Internal-Token` が一致し、かつ接続元がループバック直結 (X-Forwarded-For / Cloudflare ヘッダーなし) の場合のみ `/api/worker/broadcast_update` と `/api/ha/broadcast_update` の管理者認証を省略。`update.sh` 手順 7 はトークンを読んで通知し、結果・失敗理由を表示する。
+  2. **HA Slave のコード同期待ち (`ha_watchdog.py`)**: 新しい `code_hash` を検知してから同じハッシュが `TTSBOT_CODE_SYNC_SETTLE_SECONDS` (既定 120 秒) 続いた場合だけ同期。途中でハッシュが変われば待ち直し、元に戻れば待ち状態を解除。`force_update` (明示的な更新通知) は待たない。
+  3. **テスト**: 内部トークン判定 (正常 / 不一致 / 非ループバック / プロキシ経由 / 保存失敗時無効) と同期待ちのテストを追加。HA Watchdog の自動更新テストが永続化ファイル (`/app/data`) を共有し、60 秒以内の再実行で失敗していたためテストごとに一時ディレクトリへ分離。
+- **検証・本番反映結果**:
+  - 3.15 本番イメージで全 **381 tests OK** (連続 3 回実行でも安定)。
+  - `./update.sh --build --skip-git` で反映: 手順 7 で初めて通知が成功 (`/api/worker/broadcast_update` / `/api/ha/broadcast_update` とも 200)。トークンなし・不一致・コンテナ外からの正しいトークンはいずれも 401。トークンファイルは 0600。
+  - HA Slave 2 台とも新しい `ha_watchdog.py` へ同期済み。Master 側でソースの更新時刻を変えると、検知時に待機ログを出し、ちょうど 120 秒後に同期することを確認。
