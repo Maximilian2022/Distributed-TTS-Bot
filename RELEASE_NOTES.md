@@ -1,13 +1,10 @@
-## 🚀 アップデート内容 (Master / Worker Agent v3.15.6)
+## 🚀 アップデート内容 (Master / Worker Agent v3.15.7)
 
-### 🎙️ Mecari × SudachiPy ハイブリッド解析・全体イントネーション分散合成
-長文を複数ワーカーへ分散合成した際のチャンク境界の発音違和感とプロソディ解析の重複を解消し、より細かく高速に並列合成できるようになりました。
+### 🐍 ベースランタイムを Python 3.15 へ刷新（セキュリティ・脆弱性対策）
+Master コンテナおよび分散 Worker Agent の実行環境を、最新の **`python:3.15-slim`**（Python 3.15.3 / Debian 13 trixie）へ一括アップデートしました。
 
-- **漢字保持＋制約付きハイブリッド解析 (`google/mecari`):** Master コンテナへ C++ 共有ライブラリ (`libmecari_bridge.so`) を組み込み、`SudachiPy` の辞書知識で高信頼語をピン止めしつつ、全体のアクセント句境界 (`^`) と読み・ピッチを解析します。従来の機械的な一括ひらがな化による誤連濁を抑止し、原則漢字を保持したまま英数字混在 (`5s` → `ゴエス`) や未知漢字のみ局所補助します。
-- **細粒度モーラ分割 (ローカル分散系向け):** VOICEVOX / SHAREVOX / COEIROINK 利用時は、`mecari` の `^` 境界に沿って先頭約 9 モーラ・後続約 13 モーラ（最小 5 モーラ・1 セグメント最大 6 チャンク、連続境界ポーズ 10ms、10 モーラ以下短文保護）で細かく分割し、初速（TTFS）と並列分散効率を向上します（クラウド TTS は従来粒度を維持）。段階導入フラグ `MECARI_FINE_SPLIT`（`off` / `shadow` / `on`、既定 `off`）で有効化します。`shadow` では分割案をログに出すだけで、実際の分割は従来どおりです。
-- **全体 1 回プロソディ解析 → 並列 `/synthesis` & カナ/音素プロソディ救済 (`PROSODY_KANA_MODE`):** 分散送信時は文全体で 1 回のみ `/audio_query`（COEIROINK は `/v1/estimate_prosody`）を実行し、厳密モーラ照合を通過したスライスと短縮境界無音 (`0.02s`) を各ワーカーへ並列投入します。万一エンジン側と拍数・境界が噛み合わない場合でも、`prosody_kana_mode`（`fallback` [既定] / `always` / `off`）により `mecari` 由来の AquesTalk カナ (`/accent_phrases?is_kana=true`) / COEIROINK `prosodyDetail` へ自動フォールバック救済し、途切れポイントのプロナウンス悪化や重複クエリ待ちによるクラウド Fallback を低減します。
-- **プロソディ署名付きキャッシュ (案 A):** 分散チャンクは読み・アクセント核・量子化 F0 ピッチ軌跡（約 0.75 半音刻み）・境界無音長を署名化してキャッシュキーに含めるため、文内位置による抑揚違いの誤ヒットや単独キャッシュ汚染を防ぎます（単独短文やクラウドキャッシュは従来キーのまま継続利用）。
+- **Master 本体コンテナ (`Dockerfile`):** ベースイメージおよび全依存ライブラリ（`discord.py`, `davey`, `aiohttp`, `cryptography`, `sudachipy`, `zstandard`, `google/mecari` ブリッジ `libmecari_bridge.so` 等）を Python 3.15 系へ移行し、最新セキュリティパッチを取り込みました。
+- **Worker Agent 自動追従 (`v3.15.7`):** ハートビート相乗り自動更新により、既存の各クラスタ Worker Agent コンテナも待機中（VC 無人時）に順次 `python:3.15-slim` へ自動再作成されます。新規セットアップスクリプト (`setup-worker.sh` / `setup-worker.ps1`) も Python 3.15 イメージを既定参照します。
 
 ### 🔄 互換性と適用方法
-- **後方互換対応:** Master のみの更新でも従来プロトコルでフォールバック継続します。Master を更新すると、各 Worker はハートビート相乗り自動更新で Agent v3.15.6 に更新され (VC に誰もいないときに 1 台ずつ)、`supports_precomputed_query` が有効になって事前計算済みプロソディによる `/synthesis` 直接分散が動作します。ボランティア Worker は最新版へ更新すると同様に有効になります。
-- **軽量ビルド＆環境互換性:** Mecari の C++ ビルドは `Dockerfile.mecari`（プリビルド成果物イメージ `madpiero/ttsbot-mecari:20261214`, 約 42MB）へ切り出したため、本体 `Dockerfile` のビルドは数十秒で完了します。`ENABLE_MECARI=0` 指定時および非 `amd64` 環境では自動的にスキップされ、`SudachiPy` 単独経路へ安全フォールバックします。
+- **後方互換・無停止更新:** Master を更新すると、旧 Python 3.14 環境の Worker Agent も自己更新時に自動で `docker-compose.agent.yml` を `python:3.15-slim` へ書き換えてコンテナを再作成します（音声合成エンジンコンテナ自体の再ビルドは不要）。

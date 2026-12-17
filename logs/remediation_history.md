@@ -438,3 +438,20 @@
   - 実機エンジン検証（VOICEVOX `50021` / SHAREVOX `50025` / COEIROINK GPU `192.168.11.200:50031`）：全 4 サンプル（長音・促音・拗音・疑問文・読点・平板型）で正常 `RIFF` WAV 生成を確認。
   - `ENABLE_MECARI=0` ステージビルド (`2.3s`)、ホスト全 `.py` 構文チェック、および CI 再現条件 (`MECARI_LIB_DIR=/nonexistent MECARI_MODEL_PATH=/nonexistent`) サンドボックス全テスト **346 tests OK (23.731s)**。
   - `./scripts/rolling_update.sh --build` による軽量 `Dockerfile` 本番反映：ビルド `106.6s`・合計 `2m30s` で完了し、`ttsbot-app-1` `healthy` 復帰、`is_mecari_available() == True`, `prosody_kana_mode == "fallback"`, `/health` HTTP 200 OK、エラーログ 0 件を確認。
+
+## 2026-12-17 00:18 Master 本体・CI・Worker Agent の Python 3.15 (`python:3.15-slim`) 一括移行と本番反映
+- **背景・目的**:
+  - 脆弱性対策および最新ランタイム追従のため、Master コンテナ・GitHub Actions CI・Worker Agent 配布構成一式を `python:3.14-slim` から最新の `python:3.15-slim` (`Python 3.15.3`, `glibc 2.41`) へ一括アップデートする。
+- **事前隔離検証結果 (本番無影響)**:
+  - 一時ビルドイメージ `ttsbot:py315-test`（`88.4s` ビルド完了）にて、`discord.py`, `davey`, `PyNaCl`, `azure-cognitiveservices-speech`, `google-cloud-texttospeech`, `sudachipy`, `aiohttp`, `zstandard`, `cryptography`, `janome`, `edge_tts`, `alkana`, `e2k` 全インポートおよび `libmecari_bridge.so` ロード・解析 (`その箱に詰めてる`, `bounds=[4]`) がエラーなく動作することを確認。
+  - サンドボックス隔離テスト (`IMAGE=ttsbot:py315-test`): 全 **346 tests OK (17.140s)**。検証用一時ファイル・イメージは完全破棄。
+- **実施内容 (パターン B: 一括更新)**:
+  1. **Master 本体 & CI (`Dockerfile`, `.github/workflows/docker-publish.yml`, `src/main.py`)**:
+     - `Dockerfile` の全ステージ（`mecari-mode-0`, `builder`, `runner`）を `python:3.15-slim` へ変更。CI の `python-version` を `'3.15'` へ更新。`src/main.py` の起動ログを実ランタイムバージョン動的表示化。
+  2. **Worker Agent 追従 (`src/version.py`, `src/web/static/agent.py`, `src/web/static/setup-worker.sh`, `src/web/static/setup-worker.ps1`, `scripts/check_workers.sh`)**:
+     - `AGENT_VERSION` を `"3.15.6"` → `"3.15.7"` へ更新し、`agent.py` の自己更新 Python バージョン下限および `docker-compose.agent.yml` 自動書換先を `python:3.15-slim` (`(3, 15)`) へ引き上げ。セットアップスクリプトおよび監視スクリプトのチェックも `3.15` へ統一。
+  3. **`RELEASE_NOTES.md`**: Python 3.15 移行および Worker Agent `v3.15.7` 自動追従の内容へ更新。
+- **検証・本番反映結果**:
+  - `bash -n` および `py_compile` 構文チェック全件通過。
+  - `./scripts/rolling_update.sh --build` による本番反映（`36s`、イメージビルド `1.9s`）完了：`ttsbot-app-1` `healthy` 復帰、`ttsbot-tunnel-1` 無停止、`/health` HTTP 200 OK、`Python 3.15.3` + `is_mecari_available() == True`、起動エラーログ 0 件。
+  - 本番イメージでの最終サンドボックス全単体テスト: **346 tests OK (24.047s)**、検証用一時コンテナ・イメージ残骸ゼロを確認済み（`git push` / GitHub リリースはユーザー確認待ち）。

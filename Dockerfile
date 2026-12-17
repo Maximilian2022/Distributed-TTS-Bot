@@ -10,13 +10,13 @@ ARG MECARI_IMAGE=madpiero/ttsbot-mecari:20261214
 
 FROM --platform=linux/amd64 ${MECARI_IMAGE} AS mecari-mode-1
 
-FROM python:3.14-slim AS mecari-mode-0
+FROM python:3.15-slim AS mecari-mode-0
 RUN mkdir -p /mecari
 
 FROM mecari-mode-${ENABLE_MECARI} AS mecari-dist
 
 # --- Stage 1: Builder ---
-FROM python:3.14-slim AS builder
+FROM python:3.15-slim AS builder
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
@@ -37,7 +37,7 @@ RUN pip install --no-cache-dir --prefix=/install -r requirements.txt -r requirem
 
 
 # --- Stage 2: Runtime ---
-FROM python:3.14-slim AS runner
+FROM python:3.15-slim AS runner
 ARG TARGETARCH
 
 ENV PYTHONUNBUFFERED=1 \

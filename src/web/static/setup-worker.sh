@@ -28,7 +28,7 @@ MASTER_WS_URL="${TTSBOT_MASTER_WS_URL:-}"
 WORKER_SECRET="${TTSBOT_WORKER_SECRET:-}"
 WORKER_OWNER="${TTSBOT_WORKER_OWNER:-}"
 WORK_DIR="${TTSBOT_WORK_DIR:-${HOME}/ttsbot-worker}"
-AGENT_IMAGE="${TTSBOT_AGENT_IMAGE:-python:3.14-slim}"
+AGENT_IMAGE="${TTSBOT_AGENT_IMAGE:-python:3.15-slim}"
 
 # コマンドライン引数のパース (ワンライナー対応)
 while [ $# -gt 0 ]; do

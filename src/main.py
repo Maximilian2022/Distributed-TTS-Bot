@@ -351,7 +351,7 @@ async def main():
     config = load_config()
     setup_logger(config.log_file, config.web_log_file)
 
-    logging.info("Starting Discord TTS Bot Pool (Python 3.14)...")
+    logging.info(f"Starting Discord TTS Bot Pool (Python {sys.version_info.major}.{sys.version_info.minor})...")
 
     # 1. 共有リソースの生成 & データベース先行初期化
     db = Database(config.db_path)

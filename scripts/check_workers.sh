@@ -49,7 +49,7 @@ for item in "${NODES[@]}"; do
     PY_VER=$(echo "$LOGS_JSON" | grep -o '"python_version": "[^"]*"' | cut -d'"' -f4 || echo "unknown")
     NODE_ID=$(echo "$LOGS_JSON" | grep -o '"node_id": "[^"]*"' | cut -d'"' -f4 || echo "unknown")
     
-    if echo "$PY_VER" | grep -q "3.14"; then
+    if echo "$PY_VER" | grep -q "3.15"; then
       PY_COLOR="${GREEN}"
     else
       PY_COLOR="${YELLOW}"

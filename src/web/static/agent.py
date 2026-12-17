@@ -263,7 +263,7 @@ AUTO_UPDATE_CHECK_INTERVAL = int(os.getenv("AUTO_UPDATE_CHECK_INTERVAL", "60"))
 try:
     from src.version import AGENT_VERSION
 except ImportError:
-    AGENT_VERSION = "3.15.6"
+    AGENT_VERSION = "3.15.7"
 # ハートビート経由の自動更新: 同一ノードでの再試行間隔 (秒) と、Master ドレイン後の推論排出待ち (秒)
 AUTO_UPDATE_COOLDOWN_SECONDS = 900
 AUTO_UPDATE_DRAIN_GRACE_SECONDS = 15
@@ -1656,7 +1656,7 @@ def ensure_compose_project_isolation(work_dir: str) -> bool:
                 logger.warning(f"⚠️ {a_path} が空に見えるため、自動設定をスキップします (マウント未準備の可能性)")
                 return updated
             changed = False
-            a_new = re.sub(r'image:\s*["\']?python:[0-9.]+(-slim)?["\']?', 'image: python:3.14-slim', a_content)
+            a_new = re.sub(r'image:\s*["\']?python:[0-9.]+(-slim)?["\']?', 'image: python:3.15-slim', a_content)
             if a_new != a_content:
                 changed = True
             if "name: ttsbot-worker-agent" not in a_new:
@@ -3645,10 +3645,10 @@ hosts allow = *
                                           "reason": f"already latest ({AGENT_VERSION})"}
                                 result["steps"].append(step_r)
                                 logger.info(f"✅ agent.py は最新版です (v{AGENT_VERSION})。")
-                                if sys.version_info >= (3, 14):
+                                if sys.version_info >= (3, 15):
                                     update_agent = False
                                 else:
-                                    logger.info(f"ℹ️ 現在の Python は {sys.version.split()[0]} です。Python 3.14 へのコンテナ再作成を継続します。")
+                                    logger.info(f"ℹ️ 現在の Python は {sys.version.split()[0]} です。Python 3.15 へのコンテナ再作成を継続します。")
                             else:
                                 tmp_path = AGENT_SCRIPT_PATH + ".new"
                                 with open(tmp_path, "w", encoding="utf-8") as f:
@@ -3780,7 +3780,7 @@ hosts allow = *
                                 minimal_agent_compose = (
                                     "services:\n"
                                     "  worker-agent:\n"
-                                    "    image: python:3.14-slim\n"
+                                    "    image: python:3.15-slim\n"
                                     "    container_name: ttsworker-agent\n"
                                     "    restart: unless-stopped\n"
                                     "    network_mode: host\n"
@@ -3808,7 +3808,7 @@ hosts allow = *
                             except Exception as e:
                                 logger.warning(f"⚠️ agent compose 自動生成失敗: {e}")
 
-                    # 1) docker-compose.agent.yml のイメージ指定を python:3.14-slim に自動更新
+                    # 1) docker-compose.agent.yml のイメージ指定を python:3.15-slim に自動更新
                     if os.path.exists(agent_compose):
                         ensure_agent_compose_python314(agent_compose)
 
@@ -3816,12 +3816,12 @@ hosts allow = *
                     agent_container = os.getenv("AGENT_CONTAINER_NAME", "ttsworker-agent")
                     compose_fname = os.path.basename(agent_compose)
 
-                    # すでに Python 3.14 環境で動作している場合:
+                    # すでに Python 3.15 環境で動作している場合:
                     # コンテナイメージの切り替えは不要であり、更新された agent.py はすでにマウント先に保存済み。
                     # ヘルパーコンテナや Compose 起動を行わず、コンテナ自身を Graceful Restart して
                     # 100% 確実に最新コードで再起動する (Docker の restart: unless-stopped により自動再開)
-                    if sys.version_info >= (3, 14):
-                        logger.info("🎉 [Agent Self-Update] Python 3.14 稼働中: コンテナを Graceful Restart して最新 agent.py を反映します")
+                    if sys.version_info >= (3, 15):
+                        logger.info("🎉 [Agent Self-Update] Python 3.15 稼働中: コンテナを Graceful Restart して最新 agent.py を反映します")
                         async def _restart_self():
                             await asyncio.sleep(1.0)
                             if docker_api.is_available():
@@ -3934,7 +3934,7 @@ hosts allow = *
                                 return False
 
                         need_reconfigure = bool(remote_manifest_ver and remote_manifest_ver != local_manifest_ver)
-                        need_agent_update = bool(remote_agent_ver and _is_newer(remote_agent_ver, AGENT_VERSION)) or (sys.version_info < (3, 14))
+                        need_agent_update = bool(remote_agent_ver and _is_newer(remote_agent_ver, AGENT_VERSION)) or (sys.version_info < (3, 15))
 
                         if need_agent_update or need_reconfigure:
                             logger.info(

@@ -412,7 +412,7 @@ name: ttsbot-worker-agent
 
 services:
   worker-agent:
-    image: python:3.14-slim
+    image: python:3.15-slim
     container_name: ttsworker-agent
     restart: unless-stopped
     ports:
