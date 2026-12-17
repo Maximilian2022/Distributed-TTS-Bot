@@ -496,3 +496,7 @@
 - **検証**:
   - 全テスト OK (3.15)、HA 関連テストは 3.14 でも OK (Slave は更新完了まで 3.14 イメージで新しい watchdog を動かすため)。
   - 使い捨ての compose プロジェクトで、実際の `docker:cli` ヘルパー + Docker Socket API による起動 → app (起動せず) と watchdog の作り直し → マウント先が正しいホスト絶対パスであること、ヘルパーの自動削除を確認。存在しないホストパスはコンテナ作成が拒否されディレクトリが作られないことを確認。
+- **本番展開時の不具合と修正**:
+  - 初回の CI ビルドが失敗: `.dockerignore` が `Dockerfile` をビルドコンテキストから除外していたため、指紋計算の `COPY Dockerfile` が失敗。除外を外し、除外されていないことを確認するテストを追加 (イメージに残るのは指紋のみ)。
+  - Priority 1 の Slave で、起動したイメージ更新ヘルパーが 5 秒後に停止された: 既存の app コンテナ判定 (名前に `ttsbot` を含むもの) がヘルパー `ttsbot-slave-image-updater-*` を app と誤認し、「Master 正常なのに Slave の app が稼働中」としてフェイルバック処理が停止していた。ヘルパーのラベル (`ttsbot.role=slave-image-updater`) と名前 (`updater`) を app 判定から除外し、テストを追加。同時に停止扱いとなった他 2 コンテナは元から停止中の待機用 app / tunnel で影響なし。
+  - 修正版の配布後、Priority 1 の Slave で自動更新が完了: watchdog と待機用 app が `Python 3.15.3` (指紋一致) で再作成され、mecari 利用可能、マウント・DB 同期とも正常。

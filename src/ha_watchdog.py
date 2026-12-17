@@ -52,6 +52,9 @@ logging.basicConfig(
 logger = logging.getLogger("HAWatchdog")
 
 
+SLAVE_IMAGE_UPDATER_ROLE = "slave-image-updater"
+
+
 class DockerSocketClient:
     """Unix Socket (/var/run/docker.sock) 経由で Docker Engine API を直接制御する軽量クライアント"""
 
@@ -160,10 +163,13 @@ class DockerSocketClient:
             containers = json.loads(body.decode("utf-8"))
             results = []
             for c in containers:
+                # イメージ更新ヘルパーは app ではない (誤って app と判定すると、フェイルバック処理が更新中のヘルパーを停止してしまう)
+                if (c.get("Labels") or {}).get("ttsbot.role") == SLAVE_IMAGE_UPDATER_ROLE:
+                    continue
                 names = [n.lstrip("/") for n in c.get("Names", [])]
                 for n in names:
                     # ttsbot-app, app, ttsbot-slave-app 等にマッチし、自身(watchdog)やtunnel等は除外
-                    if ("app" in n.lower() or "ttsbot" in n.lower()) and not any(ex in n.lower() for ex in ("watchdog", "tunnel", "nginx", "proxy", "agent", "worker")):
+                    if ("app" in n.lower() or "ttsbot" in n.lower()) and not any(ex in n.lower() for ex in ("watchdog", "tunnel", "nginx", "proxy", "agent", "worker", "updater")):
                         results.append(c)
                         break
             return results
@@ -702,7 +708,7 @@ class HAWatchdog:
             "Image": self.image_update_helper_image,
             "Cmd": ["sh", "-c", script],
             "WorkingDir": work_dir,
-            "Labels": {"ttsbot.role": "slave-image-updater"},
+            "Labels": {"ttsbot.role": SLAVE_IMAGE_UPDATER_ROLE},
             "HostConfig": {
                 "AutoRemove": True,
                 # Binds と違い Mounts はホストに存在しないパスを自動作成せずエラーにする (Compose 情報がホスト外のパスを指す環境で空ディレクトリを作らない)

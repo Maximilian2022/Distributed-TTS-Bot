@@ -86,6 +86,19 @@ class TestSlaveImageUpdateScript(unittest.TestCase):
         self.assertEqual((rc, result["status"]), (1, "pull_failed"))
 
 
+class TestUpdaterIsNotMistakenForApp(unittest.TestCase):
+    def test_find_app_containers_skips_image_updater_helper(self):
+        from src.ha_watchdog import DockerSocketClient
+        containers = [
+            {"Id": "app1", "Names": ["/ttsbot-app"], "Labels": {}},
+            {"Id": "helper1", "Names": ["/ttsbot-slave-image-updater-1"], "Labels": {"ttsbot.role": "slave-image-updater"}},
+            {"Id": "helper2", "Names": ["/ttsbot-slave-image-updater-2"]},
+        ]
+        client = DockerSocketClient("/tmp/none.sock")
+        with patch.object(client, "_send_request", return_value=(200, json.dumps(containers).encode())):
+            self.assertEqual([c["Id"] for c in client.find_app_containers()], ["app1"])
+
+
 class TestRuntimeImageHelpers(unittest.TestCase):
     def test_fingerprint_file(self):
         with tempfile.TemporaryDirectory() as d:
