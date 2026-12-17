@@ -9,5 +9,6 @@
   - 取得したイメージの指紋が Master と一致しない場合 (Docker Hub への反映待ちなど) は何も変更せず、30 分後に再試行します。
   - 全 Slave が同時に作り直されないよう、Priority 順に 10 分ずつずらして実施します (Priority 1 は約 5 分後、Priority 2 は約 15 分後)。
   - Windows 版 Docker Desktop など、Compose のパスを特定できない環境では自動更新を行わず、ログで手動更新を案内します。
+  - 更新後は、更新前に使っていたイメージだけを削除します (同じホストの他のイメージには触れません)。
 - **ダッシュボード:** Master と各 Slave の Python バージョンを表示し、イメージ更新待ちの Slave には「⏳ イメージ更新待ち」を表示します。
 - **設定:** Slave の環境変数 `TTSBOT_AUTO_IMAGE_UPDATE=0` で自動更新を無効にできます。新しい `docker-compose.slave.yml` にはこの設定とコード同期の待ち時間 (`TTSBOT_CODE_SYNC_SETTLE_SECONDS`) を追加しました。

@@ -500,3 +500,5 @@
   - 初回の CI ビルドが失敗: `.dockerignore` が `Dockerfile` をビルドコンテキストから除外していたため、指紋計算の `COPY Dockerfile` が失敗。除外を外し、除外されていないことを確認するテストを追加 (イメージに残るのは指紋のみ)。
   - Priority 1 の Slave で、起動したイメージ更新ヘルパーが 5 秒後に停止された: 既存の app コンテナ判定 (名前に `ttsbot` を含むもの) がヘルパー `ttsbot-slave-image-updater-*` を app と誤認し、「Master 正常なのに Slave の app が稼働中」としてフェイルバック処理が停止していた。ヘルパーのラベル (`ttsbot.role=slave-image-updater`) と名前 (`updater`) を app 判定から除外し、テストを追加。同時に停止扱いとなった他 2 コンテナは元から停止中の待機用 app / tunnel で影響なし。
   - 修正版の配布後、Priority 1 の Slave で自動更新が完了: watchdog と待機用 app が `Python 3.15.3` (指紋一致) で再作成され、mecari 利用可能、マウント・DB 同期とも正常。
+  - Priority 2 の Slave も手作業なしで予定時刻 (検知から 900 秒後) に自動更新が完了 (`Python 3.15.3`、指紋一致、mecari 利用可能)。
+  - 更新前のイメージが未使用のまま残る (約 1.4 GB/台) ため、ヘルパーが更新完了後に「更新前のイメージ ID」だけを `docker image rm` するよう追加 (prune は使わず他プロジェクトのイメージに触れない。使用中なら Docker が拒否)。今回分の旧イメージは同じ方法で 2 台から削除。

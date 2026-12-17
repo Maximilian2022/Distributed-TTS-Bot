@@ -17,7 +17,8 @@ FAKE_DOCKER = textwrap.dedent("""\
     #!/bin/sh
     echo "$*" >> "$FAKE_LOG"
     case "$1" in
-      pull) exit "${FAKE_PULL_RC:-0}" ;;
+      pull) [ "${FAKE_PULL_RC:-0}" = 0 ] && echo "${FAKE_NEW_ID:-sha256:old}" > "$FAKE_LOG.id"; exit "${FAKE_PULL_RC:-0}" ;;
+      image) [ "$2" = inspect ] && { cat "$FAKE_LOG.id" 2>/dev/null || echo "sha256:old"; } ;;
       run) printf '%s\\n' "$FAKE_FP" ;;
       ps) [ -n "${FAKE_RUNNING:-}" ] && echo "$FAKE_RUNNING" ;;
       compose) exit 0 ;;
@@ -59,6 +60,18 @@ class TestSlaveImageUpdateScript(unittest.TestCase):
         self.assertIn("--profile active up --no-start --no-deps --force-recreate app", compose_calls[0])
         self.assertIn("up -d --no-deps --force-recreate standby-watchdog", compose_calls[1])  # watchdog は最後
         self.assertIn(f"--project-directory {self.work}", compose_calls[0])
+        self.assertFalse([c for c in calls if c.startswith("image rm")])  # イメージが変わっていなければ消さない
+
+    def test_removes_only_the_previous_image_after_update(self):
+        rc, result, calls = self._run(FAKE_FP="abc123", FAKE_NEW_ID="sha256:new")
+        self.assertEqual((rc, result["status"]), (0, "ok"))
+        self.assertEqual([c for c in calls if c.startswith("image rm")], ["image rm sha256:old"])
+        self.assertGreater(calls.index("image rm sha256:old"), max(i for i, c in enumerate(calls) if c.startswith("compose ")))
+        self.assertFalse([c for c in calls if "prune" in c])
+
+    def test_mismatch_keeps_previous_image(self):
+        _, _, calls = self._run(FAKE_FP="old999", FAKE_NEW_ID="sha256:new")
+        self.assertFalse([c for c in calls if c.startswith("image rm")])
 
     def test_does_nothing_when_docker_hub_image_is_not_updated_yet(self):
         rc, result, calls = self._run(FAKE_FP="old999")

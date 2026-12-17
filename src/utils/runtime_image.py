@@ -55,7 +55,7 @@ def build_slave_image_update_script(
 
     1. イメージを pull し、中の指紋が Master と一致するか確認 (Docker Hub 側の更新待ちなら何も変えずに終了)
     2. 待機中 (停止中) の app コンテナを、起動せずに新しいイメージで作り直す (稼働中なら中止)
-    3. 最後に watchdog 自身を新しいイメージで作り直す
+    3. 最後に watchdog 自身を新しいイメージで作り直し、使われなくなった更新前のイメージを削除する
     結果は <work_dir>/data/ha_image_update_result.json に書き込み、作り直された watchdog が読んでログに出す。
     """
     q = shlex.quote
@@ -69,6 +69,7 @@ def build_slave_image_update_script(
         f"RESULT={q(result_path)}",
         'result() { printf \'{"status":"%s","fingerprint":"%s","detail":"%s","ts":%s}\\n\' "$1" "$EXPECTED" "$2" "$(date +%s)" > "$RESULT.tmp" && mv "$RESULT.tmp" "$RESULT"; }',
         *[f'[ -f {q(f.strip())} ] || {{ result compose_file_missing "compose file not found"; exit 7; }}' for f in config_files.split(",") if f.strip()],
+        'OLD_ID=$(docker image inspect -f "{{.Id}}" "$IMAGE" 2>/dev/null || true)',
         'docker pull "$IMAGE" >/dev/null 2>&1 || { result pull_failed "docker pull failed"; exit 1; }',
         'GOT=$(docker run --rm --entrypoint cat "$IMAGE" /app/.runtime_fingerprint 2>/dev/null | tr -d \'\\r\\n \')',
         '[ "$GOT" = "$EXPECTED" ] || { result image_mismatch "pulled image fingerprint: ${GOT:-none}"; exit 3; }',
@@ -77,4 +78,7 @@ def build_slave_image_update_script(
         f'{compose} --profile active up --no-start --no-deps --force-recreate {q(app_service)} >/dev/null 2>&1 || {{ result app_recreate_failed "compose up --no-start app failed"; exit 5; }}',
         'result ok "image updated"',
         f'{compose} up -d --no-deps --force-recreate {q(watchdog_service)} >/dev/null 2>&1 || {{ result watchdog_recreate_failed "compose up watchdog failed"; exit 6; }}',
+        # 更新前のイメージだけを削除 (他プロジェクトの不要イメージには触れない。使用中のコンテナが残っていれば Docker が削除を拒否する)
+        'NEW_ID=$(docker image inspect -f "{{.Id}}" "$IMAGE" 2>/dev/null || true)',
+        'if [ -n "$OLD_ID" ] && [ "$OLD_ID" != "$NEW_ID" ]; then docker image rm "$OLD_ID" >/dev/null 2>&1 || true; fi',
     ])
