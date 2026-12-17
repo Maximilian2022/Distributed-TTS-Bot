@@ -103,6 +103,10 @@ class TestRuntimeImageHelpers(unittest.TestCase):
         dockerfile = (Path(__file__).resolve().parent.parent / "Dockerfile").read_text(encoding="utf-8")
         self.assertIn("/app/.runtime_fingerprint", dockerfile)
         self.assertIn(runtime_image.RUNTIME_FINGERPRINT_PATH, dockerfile)
+        # 指紋の元ファイルがビルドコンテキストから除外されていると CI のビルドが失敗する
+        ignored = {line.strip() for line in (Path(__file__).resolve().parent.parent / ".dockerignore").read_text(encoding="utf-8").splitlines()}
+        self.assertNotIn("Dockerfile", ignored)
+        self.assertNotIn("requirements.txt", ignored)
 
 
 class TestWatchdogImageUpdateDecision(unittest.TestCase):

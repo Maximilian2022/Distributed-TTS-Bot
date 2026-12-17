@@ -46,7 +46,7 @@ WorkerAccess/*
 skills-lock.json
 
 # Docker and CI files
-Dockerfile
+# (Dockerfile はランタイム指紋の計算に使うためコンテキストに含める。イメージには指紋だけが残る)
 docker-compose*.yml
 portainer-stack.yml
 .github/
