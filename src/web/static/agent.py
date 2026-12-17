@@ -263,7 +263,15 @@ AUTO_UPDATE_CHECK_INTERVAL = int(os.getenv("AUTO_UPDATE_CHECK_INTERVAL", "60"))
 try:
     from src.version import AGENT_VERSION
 except ImportError:
-    AGENT_VERSION = "3.15.7"
+    AGENT_VERSION = "3.15.9"
+# Agent コンテナの目標 Python ランタイム。これより古い Python で動いている場合は
+# docker-compose.agent.yml のイメージを書き換えてコンテナを再作成する。
+# 注意: 本ファイルは自己更新時に「旧ランタイム」で実行されるため、目標バージョン専用の構文・API は使わないこと。
+AGENT_TARGET_PYTHON = (3, 15)
+AGENT_PYTHON_IMAGE = f"python:{AGENT_TARGET_PYTHON[0]}.{AGENT_TARGET_PYTHON[1]}-slim"
+# ランタイム更新 (コンテナ再作成) が失敗した場合に、Master へ再要求するまでの待機時間 (秒)。
+# 再作成できない環境のノードが繰り返しドレインされ続けるのを防ぐ
+PYTHON_UPGRADE_RETRY_SECONDS = 6 * 3600
 # ハートビート経由の自動更新: 同一ノードでの再試行間隔 (秒) と、Master ドレイン後の推論排出待ち (秒)
 AUTO_UPDATE_COOLDOWN_SECONDS = 900
 AUTO_UPDATE_DRAIN_GRACE_SECONDS = 15
@@ -277,6 +285,66 @@ def version_is_newer(remote: str, local: str) -> bool:
         return [int(x) for x in str(remote).split(".")] > [int(x) for x in str(local).split(".")]
     except Exception:
         return False
+
+
+def python_is_outdated() -> bool:
+    """この Agent プロセスの Python が目標ランタイムより古いか"""
+    return tuple(sys.version_info[:2]) < AGENT_TARGET_PYTHON
+
+
+def _python_upgrade_marker_path() -> str:
+    return os.path.join(os.path.dirname(os.path.abspath(AGENT_SCRIPT_PATH)), ".python_upgrade_attempt")
+
+
+def mark_python_upgrade_attempt() -> None:
+    """ランタイム更新 (コンテナ再作成) を試行した時刻を記録する (失敗時の再要求抑止用)"""
+    try:
+        with open(_python_upgrade_marker_path(), "w", encoding="utf-8") as f:
+            f.write(f"{time.time():.0f}\n")
+    except Exception as e:
+        logger.debug(f"Python upgrade marker write skipped: {e}")
+
+
+def python_upgrade_pending() -> bool:
+    """
+    Master にランタイム更新 (Python イメージ更新を伴うコンテナ再作成) を要求すべきか。
+    - Python が目標より古い
+    - Docker を操作できる (コンテナ再作成が可能)
+    - 直近の試行から PYTHON_UPGRADE_RETRY_SECONDS 以上経過している (再作成が失敗して旧 Python で戻ってきた場合の連続要求を抑止)
+    """
+    if not python_is_outdated():
+        return False
+    if not (shutil.which("docker") or docker_api.is_available()):
+        return False
+    try:
+        with open(_python_upgrade_marker_path(), "r", encoding="utf-8") as f:
+            last = float(f.read().strip() or 0)
+    except Exception:
+        last = 0.0
+    return time.time() - last >= PYTHON_UPGRADE_RETRY_SECONDS
+
+
+def python_runtime_info() -> Dict[str, Any]:
+    """Master へ報告する Python ランタイム情報"""
+    return {
+        "python_version": f"{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}",
+        "python_upgrade_pending": python_upgrade_pending(),
+    }
+
+
+def rewrite_agent_python_image(content: str) -> str:
+    """compose 内の python イメージ指定のうち、目標より古いものだけを AGENT_PYTHON_IMAGE に書き換える
+    (目標より新しい・利用者が独自に指定したタグは維持する)"""
+    def _repl(m: "re.Match[str]") -> str:
+        try:
+            ver = (int(m.group(1)), int(m.group(2)))
+        except Exception:
+            return m.group(0)
+        if ver < AGENT_TARGET_PYTHON:
+            return f"image: {AGENT_PYTHON_IMAGE}"
+        return m.group(0)
+
+    return re.sub(r'image:\s*["\']?python:(\d+)\.(\d+)[0-9.]*(?:-slim)?["\']?', _repl, content)
 
 
 def read_local_manifest_version() -> str:
@@ -1392,10 +1460,16 @@ class DockerAPI:
         if not data:
             return None
 
+        def _is_host_path(p: str) -> bool:
+            # "/work" や "/work/..." はコンテナ内のパス。ヘルパーコンテナ (作業ディレクトリ /work) から compose を
+            # 実行した場合にラベルやマウント元へ残ることがあり、ホストのパスとして使うと誤ったマウントになる
+            norm = (p or "").replace("\\", "/").rstrip("/")
+            return bool(norm) and norm != "/work" and not norm.startswith("/work/")
+
         # 0) Compose v2 の標準ラベル com.docker.compose.project.working_dir を最優先 (最も確実)
         labels = data.get("Config", {}).get("Labels") or {}
         comp_wd = labels.get("com.docker.compose.project.working_dir")
-        if comp_wd:
+        if comp_wd and _is_host_path(comp_wd):
             is_posix = comp_wd.startswith("/")
             is_win = len(comp_wd) >= 2 and comp_wd[0].isalpha() and comp_wd[1] == ":"
             if is_posix or is_win:
@@ -1407,7 +1481,7 @@ class DockerAPI:
             if isinstance(m, dict):
                 dest = m.get("Destination", "")
                 src = m.get("Source", "")
-                if dest == "/work" and src:
+                if dest == "/work" and src and _is_host_path(src):
                     return src
         for m in mounts:
             if isinstance(m, dict):
@@ -1419,12 +1493,13 @@ class DockerAPI:
                         p_base = os.path.basename(parent).lower()
                         if p_base in ("agent", "docker"):
                             parent = os.path.dirname(parent)
-                    return parent
+                    if _is_host_path(parent):
+                        return parent
 
         # 2) HostConfig.Binds を検索 (レガシー)
         binds = data.get("HostConfig", {}).get("Binds") or []
         for b in binds:
-            if ":/work" in b:
+            if ":/work" in b and _is_host_path(b.split(":/work")[0]):
                 return b.split(":/work")[0]
         for b in binds:
             if ":/app" in b:
@@ -1434,7 +1509,8 @@ class DockerAPI:
                     p_base = os.path.basename(parent).lower()
                     if p_base in ("agent", "docker"):
                         parent = os.path.dirname(parent)
-                return parent
+                if _is_host_path(parent):
+                    return parent
         return None
 
     def get_compose_project_name(self, compose_file_name: str = "") -> str:
@@ -1655,28 +1731,74 @@ def ensure_compose_project_isolation(work_dir: str) -> bool:
             if not a_content.strip():
                 logger.warning(f"⚠️ {a_path} が空に見えるため、自動設定をスキップします (マウント未準備の可能性)")
                 return updated
-            changed = False
-            a_new = re.sub(r'image:\s*["\']?python:[0-9.]+(-slim)?["\']?', 'image: python:3.15-slim', a_content)
-            if a_new != a_content:
-                changed = True
+            a_new = rewrite_agent_python_image(a_content)
+            image_changed = a_new != a_content
+            name_changed = False
             if "name: ttsbot-worker-agent" not in a_new:
                 if re.search(r"^name:\s*.*$", a_new, re.MULTILINE):
                     a_new = re.sub(r"^name:\s*.*$", "name: ttsbot-worker-agent", a_new, flags=re.MULTILINE)
                 else:
                     a_new = "name: ttsbot-worker-agent\n\n" + a_new
-                changed = True
-            if changed:
+                name_changed = True
+            if image_changed or name_changed:
                 with open(a_path, "w", encoding="utf-8", newline="\n") as f:
                     f.write(a_new)
-                logger.info(f"🛡️ {a_path} に 'name: ttsbot-worker-agent' を自動設定しました")
+                if image_changed:
+                    logger.info(f"🐍 {a_path} の Agent イメージを {AGENT_PYTHON_IMAGE} に更新しました")
+                if name_changed:
+                    logger.info(f"🛡️ {a_path} に 'name: ttsbot-worker-agent' を自動設定しました")
                 updated = True
         except Exception as e:
             logger.warning(f"⚠️ {a_path} のプロジェクト名分離設定失敗: {e}")
 
     return updated
 
-def ensure_agent_compose_python314(compose_path: str) -> bool:
-    """互換性維持ラッパー"""
+AGENT_RECREATE_COMPOSE_NAME = "docker-compose.agent.recreate.yml"
+
+
+def build_agent_recreate_compose(compose_path: str, host_work: Optional[str]) -> Optional[str]:
+    """
+    Agent コンテナ再作成用に、compose の相対パス (./...) をホストの絶対パスへ置き換えたコピーを作成してパスを返す。
+
+    Agent コンテナ内やヘルパーコンテナ (作業ディレクトリ /work) から compose を実行すると、相対パスが
+    「ホスト上の /work/...」として解決され、存在しないディレクトリがマウントされて Agent が起動不能になる。
+    エンジン用 compose と同じく絶対パスにしてから実行する。ホストのパスが特定できない場合は None。
+    """
+    if not host_work:
+        return None
+    if len(host_work) >= 2 and host_work[0].isalpha() and host_work[1] == ":":
+        norm = host_work.replace("\\", "/").rstrip("/")
+    elif host_work.startswith("/"):
+        norm = host_work.rstrip("/")
+    else:
+        return None
+    if not norm or norm == "/work" or norm.startswith("/work/"):
+        return None
+    try:
+        with open(compose_path, "r", encoding="utf-8") as f:
+            content = f.read()
+    except Exception:
+        return None
+    if not content.strip():
+        return None
+
+    def _repl(m: "re.Match[str]") -> str:
+        rel = m.group(2).strip("/")
+        return f"{m.group(1)}{norm + '/' + rel if rel else norm}{m.group(3)}"
+
+    new_content = re.sub(r'^(\s*-\s*["\']?)\.(/[^:"\'\n]*)?(:[^\n]*)$', _repl, content, flags=re.MULTILINE)
+    out_path = os.path.join(os.path.dirname(compose_path) or ".", AGENT_RECREATE_COMPOSE_NAME)
+    try:
+        with open(out_path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(new_content)
+    except Exception as e:
+        logger.warning(f"⚠️ 再作成用 compose の作成に失敗しました: {e}")
+        return None
+    return out_path
+
+
+def ensure_agent_compose_runtime(compose_path: str) -> bool:
+    """docker-compose.agent.yml の Python イメージ (AGENT_PYTHON_IMAGE) とプロジェクト名を整える"""
     work_dir = os.path.dirname(compose_path) or resolve_work_dir()
     return ensure_compose_project_isolation(work_dir)
 
@@ -2588,6 +2710,7 @@ hosts allow = *
             "specs": self.specs,
             "installed_models": installed_models,
             "installed_models_map": installed_models_map,
+            **python_runtime_info(),
             "engines": {
                 k: {
                     "port": v["port"],
@@ -2745,6 +2868,7 @@ hosts allow = *
                 "installed_models": self.ram_manager.get_installed_model_names() if self.ram_manager else [],
                 "installed_models_map": self.ram_manager.get_installed_models_map() if self.ram_manager else {},
                 "manifest_version": read_local_manifest_version(),
+                **python_runtime_info(),
                 "updating": self._update_lock.locked(),
                 "engines": {
                     eng: {
@@ -2814,14 +2938,16 @@ hosts allow = *
             return
         target_agent = str(hb_res.get("target_agent_version") or "")
         target_manifest = str(hb_res.get("target_manifest_version") or "")
-        need_agent = bool(target_agent) and version_is_newer(target_agent, AGENT_VERSION)
+        need_runtime = python_upgrade_pending()
+        need_agent = (bool(target_agent) and version_is_newer(target_agent, AGENT_VERSION)) or need_runtime
         need_full = bool(target_manifest) and target_manifest != read_local_manifest_version()
         if not (need_agent or need_full):
             return
         self._last_auto_update_at = now
         logger.info(
             f"🆕 [AutoUpdate] Master から更新許可を受信 (Agent: {AGENT_VERSION} → {target_agent or '-'}, "
-            f"Manifest: {read_local_manifest_version() or '-'} → {target_manifest or '-'})。"
+            f"Manifest: {read_local_manifest_version() or '-'} → {target_manifest or '-'}"
+            f"{f', Python: {sys.version.split()[0]} → {AGENT_PYTHON_IMAGE}' if need_runtime else ''})。"
             f"{AUTO_UPDATE_DRAIN_GRACE_SECONDS}秒後に更新を開始します。"
         )
 
@@ -3645,10 +3771,10 @@ hosts allow = *
                                           "reason": f"already latest ({AGENT_VERSION})"}
                                 result["steps"].append(step_r)
                                 logger.info(f"✅ agent.py は最新版です (v{AGENT_VERSION})。")
-                                if sys.version_info >= (3, 15):
+                                if not python_is_outdated():
                                     update_agent = False
                                 else:
-                                    logger.info(f"ℹ️ 現在の Python は {sys.version.split()[0]} です。Python 3.15 へのコンテナ再作成を継続します。")
+                                    logger.info(f"ℹ️ 現在の Python は {sys.version.split()[0]} です。{AGENT_PYTHON_IMAGE} へのコンテナ再作成を継続します。")
                             else:
                                 tmp_path = AGENT_SCRIPT_PATH + ".new"
                                 with open(tmp_path, "w", encoding="utf-8") as f:
@@ -3780,7 +3906,7 @@ hosts allow = *
                                 minimal_agent_compose = (
                                     "services:\n"
                                     "  worker-agent:\n"
-                                    "    image: python:3.15-slim\n"
+                                    f"    image: {AGENT_PYTHON_IMAGE}\n"
                                     "    container_name: ttsworker-agent\n"
                                     "    restart: unless-stopped\n"
                                     "    network_mode: host\n"
@@ -3808,20 +3934,32 @@ hosts allow = *
                             except Exception as e:
                                 logger.warning(f"⚠️ agent compose 自動生成失敗: {e}")
 
-                    # 1) docker-compose.agent.yml のイメージ指定を python:3.15-slim に自動更新
+                    # 1) docker-compose.agent.yml のイメージ指定を AGENT_PYTHON_IMAGE に自動更新
                     if os.path.exists(agent_compose):
-                        ensure_agent_compose_python314(agent_compose)
+                        ensure_agent_compose_runtime(agent_compose)
 
                     # 2) コンテナ再作成または Graceful Restart の実行
                     agent_container = os.getenv("AGENT_CONTAINER_NAME", "ttsworker-agent")
-                    compose_fname = os.path.basename(agent_compose)
 
-                    # すでに Python 3.15 環境で動作している場合:
+                    # 目標より古い Python の場合は、相対パスを絶対パス化した再作成用 compose を用意する。
+                    # 用意できない (ホスト側パスを特定できない) 場合は誤ったマウントで壊さないよう再作成せず、再起動のみ行う
+                    recreate_compose = None
+                    if python_is_outdated() and os.path.exists(agent_compose):
+                        host_work_for_recreate = docker_api.get_host_work_dir() if docker_api.is_available() else None
+                        recreate_compose = build_agent_recreate_compose(agent_compose, host_work_for_recreate)
+                        if not recreate_compose:
+                            mark_python_upgrade_attempt()
+                            logger.warning(
+                                f"⚠️ [Agent Self-Update] ホスト側の作業ディレクトリを特定できないため、{AGENT_PYTHON_IMAGE} への再作成を見送り、"
+                                f"現在の Python ({sys.version.split()[0]}) のまま再起動します。セットアップスクリプトの再実行で更新できます。"
+                            )
+
+                    # すでに目標 Python (AGENT_TARGET_PYTHON) 以上で動作している、または再作成できない場合:
                     # コンテナイメージの切り替えは不要であり、更新された agent.py はすでにマウント先に保存済み。
                     # ヘルパーコンテナや Compose 起動を行わず、コンテナ自身を Graceful Restart して
                     # 100% 確実に最新コードで再起動する (Docker の restart: unless-stopped により自動再開)
-                    if sys.version_info >= (3, 15):
-                        logger.info("🎉 [Agent Self-Update] Python 3.15 稼働中: コンテナを Graceful Restart して最新 agent.py を反映します")
+                    if not recreate_compose:
+                        logger.info(f"🎉 [Agent Self-Update] Python {sys.version.split()[0]} 稼働中: コンテナを Graceful Restart して最新 agent.py を反映します")
                         async def _restart_self():
                             await asyncio.sleep(1.0)
                             if docker_api.is_available():
@@ -3838,7 +3976,7 @@ hosts allow = *
                         result["success"] = True
                         return result
 
-                    async def _recreate_self(compose_path=agent_compose, wd=work_dir, cfname=compose_fname, cname=agent_container):
+                    async def _recreate_self(compose_path=recreate_compose, wd=work_dir, cfname=os.path.basename(recreate_compose), cname=agent_container):
                         await asyncio.sleep(1.5)
                         has_docker_cli = bool(shutil.which("docker"))
 
@@ -3846,13 +3984,13 @@ hosts allow = *
                             logger.info(f"🔄 [Agent Self-Update] 直接 docker compose pull & up -d を実行します")
                             try:
                                 pull_proc = await asyncio.create_subprocess_exec(
-                                    "docker", "compose", "-f", compose_path, "pull",
+                                    "docker", "compose", "-p", "ttsbot-worker-agent", "-f", compose_path, "pull",
                                     cwd=wd,
                                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
                                 )
                                 await asyncio.wait_for(pull_proc.communicate(), timeout=180)
                                 await asyncio.create_subprocess_exec(
-                                    "docker", "compose", "-f", compose_path, "up", "-d",
+                                    "docker", "compose", "-p", "ttsbot-worker-agent", "-f", compose_path, "up", "-d", "--force-recreate",
                                     cwd=wd,
                                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
                                 )
@@ -3883,10 +4021,12 @@ hosts allow = *
                         elif has_docker_cli:
                             subprocess.run(["docker", "restart", cname], timeout=30)
 
+                    # 再作成が失敗して旧 Python のまま戻った場合に、Master へ繰り返し更新要求しないよう試行時刻を記録
+                    mark_python_upgrade_attempt()
                     asyncio.create_task(_recreate_self())
                     result["steps"].append({"step": "agent_recreate", "scheduled": True,
                                             "compose": agent_compose})
-                    logger.info(f"🔄 Agent コンテナを 1.5秒後に pull + 再作成します (compose={agent_compose})")
+                    logger.info(f"🔄 Agent コンテナを 1.5秒後に pull + 再作成します (compose={recreate_compose})")
                 except Exception as e:
                     result["steps"].append({"step": "agent_restart", "error": str(e)})
                     logger.error(f"❌ Agent 再起動に失敗: {e}")
@@ -3934,7 +4074,7 @@ hosts allow = *
                                 return False
 
                         need_reconfigure = bool(remote_manifest_ver and remote_manifest_ver != local_manifest_ver)
-                        need_agent_update = bool(remote_agent_ver and _is_newer(remote_agent_ver, AGENT_VERSION)) or (sys.version_info < (3, 15))
+                        need_agent_update = bool(remote_agent_ver and _is_newer(remote_agent_ver, AGENT_VERSION)) or python_upgrade_pending()
 
                         if need_agent_update or need_reconfigure:
                             logger.info(

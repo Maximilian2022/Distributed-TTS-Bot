@@ -37,7 +37,6 @@ Third-Party Software and Voice Model Attributions / サードパーティ製品�
    - emoji: BSD 3-Clause License
    - janome: Apache License 2.0
    - SudachiPy & sudachidict_core: Apache License 2.0
-   - zstandard: BSD 3-Clause License
    - Google Cloud Text-to-Speech: Apache License 2.0
    - Azure Cognitive Services Speech SDK: MIT License
 

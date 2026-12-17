@@ -55,7 +55,7 @@ echo ""
 RECONFIGURE=0
 if [ "${1:-}" = "--config" ] || [ ! -f "${CONFIG_FILE}" ]; then
     RECONFIGURE=1
-elif ! python3 -c "import json; cfg=json.load(open('${CONFIG_FILE}', 'r', encoding='utf-8')); assert cfg.get('token')" &>/dev/null; then
+elif ! python3 -c "import json; cfg=json.load(open('${CONFIG_FILE}', 'r', encoding='utf-8-sig')); assert cfg.get('token')" &>/dev/null; then
     echo -e "${C_YELLOW}⚠️ 共有トークンが設定されていないため、セットアップを行います (WAN接続には必須です)。${C_RESET}"
     RECONFIGURE=1
 fi
@@ -203,7 +203,7 @@ if [ "${USE_DOCKER}" -eq 1 ]; then
     COMPOSE_FILE="${WORK_DIR}/docker-compose.yml"
     echo -e "${C_CYAN}▶ 音声合成エンジンのコンテナ設定を生成中...${C_RESET}"
 
-    ENGINES_VAL=$(python3 -c "import json; cfg=json.load(open('${CONFIG_FILE}')); print(' '.join(cfg.get('engines', [])))" 2>/dev/null || echo "voicevox")
+    ENGINES_VAL=$(python3 -c "import json; cfg=json.load(open('${CONFIG_FILE}', encoding='utf-8-sig')); print(' '.join(cfg.get('engines', [])))" 2>/dev/null || echo "voicevox")
 
     cat <<EOF > "${COMPOSE_FILE}"
 version: '3.8'
@@ -338,7 +338,7 @@ fi
 
 # 5. Worker Agent スクリプトの自動同期 (起動時に常に最新版をチェック・更新)
 AGENT_FILE="${SCRIPT_DIR}/volunteer_worker.py"
-RAW_SERVER_URL=$(python3 -c "import json; cfg=json.load(open('${CONFIG_FILE}')); print(cfg.get('server_url', ''))" 2>/dev/null || echo "${SERVER_URL}")
+RAW_SERVER_URL=$(python3 -c "import json; cfg=json.load(open('${CONFIG_FILE}', encoding='utf-8-sig')); print(cfg.get('server_url', ''))" 2>/dev/null || echo "${SERVER_URL}")
 HTTP_BASE=$(echo "${RAW_SERVER_URL}" | sed -E 's|^wss://|https://|' | sed -E 's|^ws://|http://|' | sed -E 's|/api/worker/ws/?$||' | sed -E 's|/+$||')
 if [ -n "${HTTP_BASE}" ]; then
     echo -e "${C_CYAN}🔄 ボランティアエージェントの最新版を同期中...${C_RESET}"
@@ -373,7 +373,7 @@ python3 -c "
 import json, sys, subprocess
 
 try:
-    with open('${CONFIG_FILE}', 'r', encoding='utf-8') as f:
+    with open('${CONFIG_FILE}', 'r', encoding='utf-8-sig') as f:
         cfg = json.load(f)
 except Exception:
     cfg = {}

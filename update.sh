@@ -158,11 +158,11 @@ log_info "新イメージへのコンテナ再作成を実行します..."
 docker compose up -d --no-deps --force-recreate app
 log_ok "新コンテナ起動完了！"
 
-# 6. ヘルスチェック・復帰確認 (最大30秒待機)
+# 6. ヘルスチェック・復帰確認 (最大120秒待機: 起動時のエンジン話者取得・形態素解析エンジンのロードで約1分かかる)
 log_step "6. 稼働確認 & ヘルスチェック"
 log_info "新コンテナのヘルスチェック (/health 200 OK) を待機中..."
 HEALTHY=0
-for i in {1..30}; do
+for i in {1..120}; do
   if docker compose exec -T app python -c "import urllib.request, os, sys; p = os.getenv('WEB_PORT', '8080'); sys.exit(0 if urllib.request.urlopen(f'http://127.0.0.1:{p}/health', timeout=2).status == 200 else 1)" 2>/dev/null; then
     HEALTHY=1
     break

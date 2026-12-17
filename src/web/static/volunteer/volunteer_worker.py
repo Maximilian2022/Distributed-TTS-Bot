@@ -470,6 +470,7 @@ class VolunteerWorker:
                 self.supported_engines = await self.detect_local_engines()
                 self.supported_models = await self.collect_supported_models()
                 specs = self.collect_specs()
+                specs["supports_precomputed_query"] = True
 
                 reg_payload = {
                     "type": "register",
@@ -559,6 +560,10 @@ class VolunteerWorker:
         text = req.get("text", "")
         speed = float(req.get("speed", 1.0))
         pitch = float(req.get("pitch", 0.0))
+        query_data = req.get("query_data")
+        prosody_detail = req.get("prosody_detail")
+        pre_phoneme_length = req.get("pre_phoneme_length")
+        post_phoneme_length = req.get("post_phoneme_length")
 
         self.active_tasks += 1
         self.last_activity_time = time.time()
@@ -570,7 +575,13 @@ class VolunteerWorker:
             # Dockerモード時: スリープ中ならオンデマンドで復帰
             await self._ensure_engine_ready(engine)
 
-            audio_bytes = await self._synthesize_on_engine(engine, speaker_id, text, speed, pitch)
+            audio_bytes = await self._synthesize_on_engine(
+                engine, speaker_id, text, speed, pitch,
+                query_data=query_data,
+                prosody_detail=prosody_detail,
+                pre_phoneme_length=pre_phoneme_length,
+                post_phoneme_length=post_phoneme_length,
+            )
             elapsed_ms = (time.time() - t0) * 1000.0
 
             bin_packet = pack_binary_chunk(req_id, chunk_idx, audio_bytes, is_final=True)
@@ -591,7 +602,18 @@ class VolunteerWorker:
             self.active_tasks = max(0, self.active_tasks - 1)
             self.last_activity_time = time.time()
 
-    async def _synthesize_on_engine(self, engine: str, speaker_id: Any, text: str, speed: float, pitch: float) -> bytes:
+    async def _synthesize_on_engine(
+        self,
+        engine: str,
+        speaker_id: Any,
+        text: str,
+        speed: float,
+        pitch: float,
+        query_data: Optional[Dict[str, Any]] = None,
+        prosody_detail: Optional[Any] = None,
+        pre_phoneme_length: Optional[float] = None,
+        post_phoneme_length: Optional[float] = None,
+    ) -> bytes:
         """ローカルエンジンへの HTTP リクエスト実行"""
         if not self.session or self.session.closed:
             raise RuntimeError("HTTP session closed")
@@ -603,20 +625,27 @@ class VolunteerWorker:
         encoded_text = urllib.parse.quote(text)
 
         if engine in ("voicevox", "sharevox"):
-            q_url = f"{target_base}/audio_query?text={encoded_text}&speaker={speaker_id}"
-            async with self.session.post(q_url, timeout=aiohttp.ClientTimeout(total=5.0)) as q_resp:
-                if q_resp.status != 200:
-                    err = await q_resp.text()
-                    raise RuntimeError(f"{engine} audio_query failed ({q_resp.status}): {err}")
-                query_data = await q_resp.json()
+            if isinstance(query_data, dict) and query_data.get("accent_phrases"):
+                q_payload = dict(query_data)
+            else:
+                q_url = f"{target_base}/audio_query?text={encoded_text}&speaker={speaker_id}"
+                async with self.session.post(q_url, timeout=aiohttp.ClientTimeout(total=5.0)) as q_resp:
+                    if q_resp.status != 200:
+                        err = await q_resp.text()
+                        raise RuntimeError(f"{engine} audio_query failed ({q_resp.status}): {err}")
+                    q_payload = await q_resp.json()
 
             if speed != 1.0:
-                query_data["speedScale"] = speed
+                q_payload["speedScale"] = speed
             if pitch != 0.0:
-                query_data["pitchScale"] = pitch
+                q_payload["pitchScale"] = pitch
+            if pre_phoneme_length is not None:
+                q_payload["prePhonemeLength"] = float(pre_phoneme_length)
+            if post_phoneme_length is not None:
+                q_payload["postPhonemeLength"] = float(post_phoneme_length)
 
             s_url = f"{target_base}/synthesis?speaker={speaker_id}"
-            async with self.session.post(s_url, json=query_data, timeout=aiohttp.ClientTimeout(total=8.0)) as s_resp:
+            async with self.session.post(s_url, json=q_payload, timeout=aiohttp.ClientTimeout(total=8.0)) as s_resp:
                 if s_resp.status != 200:
                     err = await s_resp.text()
                     raise RuntimeError(f"{engine} synthesis failed ({s_resp.status}): {err}")
@@ -626,26 +655,30 @@ class VolunteerWorker:
             style_id = int(str(speaker_id).split("_")[-1]) if "_" in str(speaker_id) else int(speaker_id)
             speaker_uuid = str(speaker_id).split("_")[0] if "_" in str(speaker_id) else "d312d0fb-d38d-434e-825d-cbcbfd105ad0"
 
-            ep_url = f"{target_base}/v1/estimate_prosody"
-            ep_payload = {"text": text}
-            async with self.session.post(ep_url, json=ep_payload, timeout=aiohttp.ClientTimeout(total=5.0)) as ep_resp:
-                if ep_resp.status != 200:
-                    err = await ep_resp.text()
-                    raise RuntimeError(f"coeiroink estimate_prosody failed ({ep_resp.status}): {err}")
-                prosody_data = await ep_resp.json()
+            if isinstance(prosody_detail, list) and prosody_detail:
+                detail_list = prosody_detail
+            else:
+                ep_url = f"{target_base}/v1/estimate_prosody"
+                ep_payload = {"text": text}
+                async with self.session.post(ep_url, json=ep_payload, timeout=aiohttp.ClientTimeout(total=5.0)) as ep_resp:
+                    if ep_resp.status != 200:
+                        err = await ep_resp.text()
+                        raise RuntimeError(f"coeiroink estimate_prosody failed ({ep_resp.status}): {err}")
+                    prosody_data = await ep_resp.json()
+                detail_list = prosody_data.get("detail", [])
 
             s_url = f"{target_base}/v1/synthesis"
             synth_payload = {
                 "speakerUuid": speaker_uuid,
                 "styleId": style_id,
                 "text": text,
-                "prosodyDetail": prosody_data.get("detail", []),
+                "prosodyDetail": detail_list,
                 "speedScale": speed,
                 "pitchScale": pitch,
                 "volumeScale": 1.0,
                 "intonationScale": 1.0,
-                "prePhonemeLength": 0.1,
-                "postPhonemeLength": 0.1,
+                "prePhonemeLength": float(pre_phoneme_length) if pre_phoneme_length is not None else 0.1,
+                "postPhonemeLength": float(post_phoneme_length) if post_phoneme_length is not None else 0.1,
                 "outputSamplingRate": 24000
             }
             async with self.session.post(s_url, json=synth_payload, timeout=aiohttp.ClientTimeout(total=8.0)) as s_resp:

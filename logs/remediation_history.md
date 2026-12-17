@@ -455,3 +455,19 @@
   - `bash -n` および `py_compile` 構文チェック全件通過。
   - `./scripts/rolling_update.sh --build` による本番反映（`36s`、イメージビルド `1.9s`）完了：`ttsbot-app-1` `healthy` 復帰、`ttsbot-tunnel-1` 無停止、`/health` HTTP 200 OK、`Python 3.15.3` + `is_mecari_available() == True`、起動エラーログ 0 件。
   - 本番イメージでの最終サンドボックス全単体テスト: **346 tests OK (24.047s)**、検証用一時コンテナ・イメージ残骸ゼロを確認済み（`git push` / GitHub リリースはユーザー確認待ち）。
+
+## 2026-12-17 13:40 Python 3.15 移行後の総点検: Worker Agent ランタイム追従の修正・3.15 標準機能による効率化 (Agent v3.15.9)
+- **背景・目的**:
+  - Python 3.15 移行後の全体点検で、Worker Agent が Agent 本体のみ v3.15.7 に更新され `python:3.14-slim` のまま残り、Master 調停モードではランタイム更新が二度と発火しないことを確認した。あわせて 3.15 で削除・非推奨となった API の使用有無、3.15 の新機能で置き換えられる箇所を点検した。
+- **点検結果 (3.15.3 本番イメージ)**:
+  - 全 `.py` を警告有効でコンパイル・全モジュール import: プロジェクト由来の警告 0 件。3.15 で削除された API の使用なし。UTF-8 モード既定化 (PEP 686) の影響なし。
+  - ライブラリ由来の将来の削除予定: `discord.py` 2.7.1 の `asyncio.iscoroutinefunction` (3.16) と `PyNaCl` 1.5.0 の `typing.ByteString` (3.17)。前者は discord.py master で修正済み (未リリース)、後者は PyNaCl 1.6.0 以降で修正済みだが discord.py 2.7.1 が `PyNaCl<1.6` に固定。いずれも discord.py の次期リリース待ちのため、3.16 移行時に再確認する。
+- **実施内容**:
+  1. **Worker Agent ランタイム追従 (`agent.py`, `server.py`)**: Agent が登録・ハートビートで `python_version` / `python_upgrade_pending` を報告し、Master は Agent バージョンが最新でも旧 Python のノードへ Agent 段階の更新を許可。再作成失敗時は 6 時間再要求しない。compose の Python イメージは目標より古いタグのみ書き換え。
+  2. **Agent コンテナ再作成のマウント不具合修正**: ヘルパーコンテナ (作業ディレクトリ `/work`) から `docker-compose.agent.yml` を実行すると相対パスが「ホスト上の `/work/...`」として解決され、再作成後の Agent が `agent.py` を見つけられず再起動を繰り返していた。相対パスをホスト絶対パスへ変換した `docker-compose.agent.recreate.yml` で再作成し、ホスト側パスを特定できない場合は再作成を見送る。`get_host_work_dir()` はコンテナ内パス (`/work`) を無効扱いにする。
+  3. **3.15 対応・効率化**: `asyncio.iscoroutinefunction` の廃止、ログ圧縮を標準 `compression.zstd` へ移行 (`zstandard` / `zstd` パッケージ削除)、`.pyc` 事前コンパイルと `PYTHONDONTWRITEBYTECODE` 撤廃、`scripts/profile_live.sh` (Python 3.15 標準サンプリングプロファイラによる稼働中計測) を追加。
+  4. **その他**: CI 構文チェックの対象漏れ修正と Worker 用スクリプトの 3.14 互換チェック追加、配信用 `volunteer_worker.py` の最新化、`config.json` / Slave `.env` の BOM 問題修正、Dockerfile の `python3-dev` 削除、`.dockerignore` のサブディレクトリ対応、`.env` に依存していたテストの隔離、`update.sh` のヘルスチェック待機を 120 秒へ延長。
+- **検証・本番反映結果**:
+  - 3.15 本番イメージで全 **371 tests OK**、`agent.py` / `volunteer_worker.py` の Python 3.14 構文チェック通過。
+  - 初回の反映で、v3.15.7 / v3.15.8 Agent の再作成処理によりローカルと Windows Worker 1 台の Agent が起動不能になったため、ホスト側から compose で再作成して復旧 (両台とも `python:3.15-slim` で正常稼働)。修正版 `agent.py` を配信後、`./update.sh --build --skip-git` で v3.15.9 を反映: `/health` 200 OK、Piggyback 更新で Windows Worker が v3.15.9 (Python 3.15) へ移行完了。
+  - 起動 import 時間: 約 2.6 秒 (初回) → 約 1.5 秒 (2 回目以降)、イメージ約 30 MB 削減。

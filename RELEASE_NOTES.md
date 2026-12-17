@@ -1,10 +1,23 @@
-## 🚀 アップデート内容 (Master / Worker Agent v3.15.7)
+## 🚀 アップデート内容 (Master / Worker Agent v3.15.9)
 
-### 🐍 ベースランタイムを Python 3.15 へ刷新（セキュリティ・脆弱性対策）
-Master コンテナおよび分散 Worker Agent の実行環境を、最新の **`python:3.15-slim`**（Python 3.15.3 / Debian 13 trixie）へ一括アップデートしました。
+### 🐍 Worker Agent の Python 3.15 自動追従を修正
+前回のアップデート (v3.15.7) で、既存の Worker Agent が Agent 本体だけ更新されて **Python 3.14 のコンテナのまま残る** 場合がありました。
 
-- **Master 本体コンテナ (`Dockerfile`):** ベースイメージおよび全依存ライブラリ（`discord.py`, `davey`, `aiohttp`, `cryptography`, `sudachipy`, `zstandard`, `google/mecari` ブリッジ `libmecari_bridge.so` 等）を Python 3.15 系へ移行し、最新セキュリティパッチを取り込みました。
-- **Worker Agent 自動追従 (`v3.15.7`):** ハートビート相乗り自動更新により、既存の各クラスタ Worker Agent コンテナも待機中（VC 無人時）に順次 `python:3.15-slim` へ自動再作成されます。新規セットアップスクリプト (`setup-worker.sh` / `setup-worker.ps1`) も Python 3.15 イメージを既定参照します。
+- **Python ランタイムの報告と更新判定:** Agent は登録・ハートビートで Python バージョンと「ランタイム更新待ち」を Master に報告し、Master は Agent バージョンが最新でも旧 Python のノードへ更新 (コンテナ再作成) を許可するようになりました。従来どおり VC 無人時に 1 台ずつ順番に実施されます。
+- **コンテナ再作成時のマウント不具合を修正:** Agent がヘルパーコンテナ経由で自身を再作成する際、`docker-compose.agent.yml` の相対パス (`./docker/agent` など) がホストのパスとして正しく解決されず、再作成後の Agent が `agent.py` を見つけられず起動を繰り返す不具合を修正しました。再作成時は相対パスをホストの絶対パスに変換した compose を使います。ホスト側のパスを特定できない場合は再作成せず、現在の Python のまま再起動します。
+- **再作成できない環境の保護:** コンテナ再作成に失敗して旧 Python のまま戻ったノードは、6 時間は再要求しないため、繰り返しドレインされることはありません。
+- **イメージ書き換えの安全化:** `docker-compose.agent.yml` の Python イメージは、目標 (`python:3.15-slim`) より古い場合だけ書き換えます。より新しいタグや独自イメージは維持されます。
 
-### 🔄 互換性と適用方法
-- **後方互換・無停止更新:** Master を更新すると、旧 Python 3.14 環境の Worker Agent も自己更新時に自動で `docker-compose.agent.yml` を `python:3.15-slim` へ書き換えてコンテナを再作成します（音声合成エンジンコンテナ自体の再ビルドは不要）。
+### 🙋 ボランティアワーカー
+- **配信版を最新化:** Web から配布される `volunteer_worker.py` が古い版のままだった問題を修正し、Master 側で事前計算した読み・抑揚データ (`precomputed_query`) を使った合成に対応しました。
+- **Windows の設定ファイル読み込みを修正:** Windows PowerShell 5.1 で保存した `config.json` (BOM 付き) を `run_volunteer.bat` が読めない問題を修正しました。設定は今後 BOM なしで保存されます。Slave 用 `setup-standby.ps1` が作成する `.env` も BOM なしになりました。
+
+### ⚡ 効率化
+- **ログ圧縮を標準ライブラリへ:** アーカイブログの zstd 圧縮を Python 標準の `compression.zstd` に切り替え、`zstandard` パッケージと `zstd` コマンドへの依存をなくしました (イメージ約 30 MB 削減)。
+- **起動の高速化:** アプリケーションコードをイメージ内で事前にバイトコード化し、`./src` をマウントする構成でも 2 回目以降の起動ではコンパイル済みのコードを再利用します (import 時間 約 2.6 秒 → 約 1.5 秒)。
+- **稼働中プロファイリング:** `scripts/profile_live.sh` を追加しました。Python 3.15 標準のサンプリングプロファイラで、稼働中の Bot を再起動や権限変更なしに計測できます (スタックの表示、関数別の集計、フレームグラフ)。
+
+### 🔧 その他
+- `update.sh` のヘルスチェック待機を 30 秒から 120 秒に延長しました (起動に約 1 分かかるため、正常な更新でもタイムアウト扱いで途中終了していました)。
+- Python 3.16 で削除予定の `asyncio.iscoroutinefunction` の使用を廃止しました。
+- CI の構文チェックの対象漏れ (サブディレクトリのファイル) を修正し、Worker 用スクリプトは Python 3.14 でも構文チェックするようにしました。

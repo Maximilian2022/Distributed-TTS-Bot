@@ -5,6 +5,7 @@ import time
 import json
 import logging
 import asyncio
+import inspect
 import zipfile
 import urllib.request
 from pathlib import Path
@@ -348,10 +349,10 @@ class CoeiroinkModelManager:
                 logger.info("All COEIROINK models downloaded successfully.")
 
                 if on_finish:
-                    if asyncio.iscoroutinefunction(on_finish):
-                        await on_finish()
-                    else:
-                        on_finish()
+                    # 同期/非同期どちらのコールバックも受け付ける (functools.partial 等で包まれた async 関数にも対応)
+                    finish_result = on_finish()
+                    if inspect.isawaitable(finish_result):
+                        await finish_result
 
             except Exception as e:
                 logger.error(f"Error during COEIROINK model batch download: {e}", exc_info=True)

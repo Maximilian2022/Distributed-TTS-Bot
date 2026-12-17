@@ -42,7 +42,7 @@ python -c "
 import json, os, sys
 cfg_path = r'%CONFIG_FILE%'
 if os.path.exists(cfg_path):
-    with open(cfg_path, 'r', encoding='utf-8') as f:
+    with open(cfg_path, 'r', encoding='utf-8-sig') as f:
         cfg = json.load(f)
     if cfg.get('auto_setup_engine', True):
         sys.exit(0)
@@ -66,7 +66,7 @@ cfg_path = r'%CONFIG_FILE%'
 worker_path = r'%SCRIPT_DIR%volunteer_worker.py'
 if os.path.exists(cfg_path):
     try:
-        with open(cfg_path, 'r', encoding='utf-8') as f:
+        with open(cfg_path, 'r', encoding='utf-8-sig') as f:
             cfg = json.load(f)
         s_url = cfg.get('server_url', '')
         http_base = re.sub(r'^wss://', 'https://', s_url)
@@ -96,7 +96,7 @@ config_path = r'%CONFIG_FILE%'
 if not os.path.exists(config_path):
     sys.exit(1)
 
-with open(config_path, 'r', encoding='utf-8') as f:
+with open(config_path, 'r', encoding='utf-8-sig') as f:
     cfg = json.load(f)
 
 server_url = cfg.get('server_url', '')

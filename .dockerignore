@@ -31,10 +31,10 @@ scratch/*
 .vscode/
 .idea/
 
-# Python byte code & caches
-__pycache__/
-*.py[cod]
-*$py.class
+# Python byte code & caches (サブディレクトリ内も含めて除外。ルート直下のみのパターンでは src/**/__pycache__ が混入する)
+**/__pycache__/
+**/*.py[cod]
+**/*$py.class
 *.so
 .pytest_cache/
 .coverage

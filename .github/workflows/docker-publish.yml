@@ -44,12 +44,19 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
-          python-version: '3.15'
+          # 最後に指定したバージョンが既定の python になる。3.14 は Worker 用スクリプトの旧ランタイム互換チェック用
+          python-version: |
+            3.14
+            3.15
           cache: 'pip'
 
       - name: Python Syntax Check & Unit Tests
         run: |
-          python -m py_compile src/*.py src/**/*.py scripts/*.py worker/*.py tests/*.py
+          shopt -s globstar
+          python -m py_compile src/**/*.py scripts/*.py worker/*.py tools/**/*.py tests/*.py
+          # agent.py は自己更新時に「旧ランタイム (Python 3.14) のプロセス」でダウンロード・再起動されるため、
+          # 新しい Python 専用の構文 (lazy import 等) が混入すると Worker が起動不能になる。旧バージョンでも構文チェックする
+          python3.14 -m py_compile src/web/static/agent.py src/web/static/volunteer/volunteer_worker.py worker/volunteer_worker.py tools/**/*.py
           pip install -r requirements.txt
           python -m unittest discover tests
 

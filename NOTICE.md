@@ -36,7 +36,6 @@ See the [LICENSE](LICENSE) file for the full license text.
 - **emoji**: BSD 3-Clause License
 - **janome**: Apache License 2.0
 - **SudachiPy & sudachidict_core**: Apache License 2.0
-- **zstandard**: BSD 3-Clause License
 - **google-cloud-texttospeech**: Apache License 2.0
 - **azure-cognitiveservices-speech**: MIT License
 

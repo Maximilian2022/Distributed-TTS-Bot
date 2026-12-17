@@ -1365,7 +1365,8 @@ if ($Result -eq [System.Windows.Forms.DialogResult]::OK) {
     # 設定保存
     if ($ChkSave.Checked) {
         $JsonStr = $NewConfig | ConvertTo-Json -Depth 4
-        Set-Content -Path $ConfigPath -Value $JsonStr -Encoding UTF8
+        # Windows PowerShell 5.1 の -Encoding UTF8 は BOM 付きになり、Python の json.load が失敗するため BOM なしで書き出す
+        [System.IO.File]::WriteAllText($ConfigPath, $JsonStr, (New-Object System.Text.UTF8Encoding($false)))
         Write-Host "[OK] 設定を $ConfigPath に保存しました。" -ForegroundColor Green
     }
 

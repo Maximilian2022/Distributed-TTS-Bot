@@ -1,5 +1,8 @@
 import asyncio
+import contextlib
 import gzip
+import os
+import shutil
 import json
 import subprocess
 import tempfile
@@ -420,6 +423,17 @@ class TestAppJsEncodingAndPipelineFixes(unittest.IsolatedAsyncioTestCase):
 
     def test_s2_2_b2_6_config_reload_preserves_dynamic_voices_and_hidden_flag(self):
         """S2-2 & B2-6: AppConfig.reload() での動的話者・シークレット保持と hidden フラグ読み込み"""
+        # load_config()/reload() はカレントディレクトリの .env を読み込み os.environ を書き換えるため、
+        # 開発環境の実 .env に左右されないよう config.yaml のみを置いた一時ディレクトリで実行し、環境変数も復元する
+        repo_root = Path(__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ):
+            for key in ("AZURE_SPEECH_KEY", "WEB_SESSION_SECRET", "SESSION_SECRET"):
+                os.environ.pop(key, None)
+            shutil.copy(repo_root / "config.yaml", Path(d) / "config.yaml")
+            with contextlib.chdir(d):
+                self._run_config_reload_preservation_checks()
+
+    def _run_config_reload_preservation_checks(self):
         cfg = load_config()
         self.assertIn("edge_nanami", cfg.voices)
         self.assertTrue(cfg.voices["edge_nanami"].hidden)

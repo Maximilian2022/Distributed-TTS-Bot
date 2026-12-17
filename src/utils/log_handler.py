@@ -16,13 +16,33 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional, List, Dict
 
-# zstandard ライブラリの動的ロード (ない場合は外部 zstd コマンドへフォールバック)
+# 標準ライブラリの zstd (Python 3.14+ の compression.zstd) を使用。
+# libzstd 無しでビルドされた Python など利用できない環境では外部 zstd コマンドへフォールバックする
 try:
-    import zstandard as zstd
-    HAS_ZSTANDARD_PKG = True
+    from compression import zstd
 except ImportError:
     zstd = None
-    HAS_ZSTANDARD_PKG = False
+
+ZSTD_LEVEL = 3
+_ZSTD_COPY_CHUNK = 1024 * 1024
+
+
+def _zstd_options() -> Dict:
+    """圧縮レベルと、libzstd がマルチスレッド対応なら CPU 数ぶんのワーカー数 (zstd -T0 相当) を指定"""
+    params = zstd.CompressionParameter
+    options = {params.compression_level: ZSTD_LEVEL}
+    try:
+        _, max_workers = params.nb_workers.bounds()
+        if max_workers > 0:
+            options[params.nb_workers] = min(os.cpu_count() or 1, max_workers)
+    except Exception:
+        pass
+    return options
+
+
+def _compress_with_stdlib(src: Path, dst: Path) -> None:
+    with open(src, "rb") as ifh, zstd.ZstdFile(dst, "wb", options=_zstd_options()) as ofh:
+        shutil.copyfileobj(ifh, ofh, _ZSTD_COPY_CHUNK)
 
 _GLOBAL_COMPRESSION_LOCKS: Dict[str, threading.Lock] = {}
 _LOCKS_GUARD = threading.Lock()
@@ -59,19 +79,17 @@ def compress_archive_worker(
 
         # 2. zstd 圧縮を実行
         compressed_success = False
-        if HAS_ZSTANDARD_PKG and zstd is not None:
+        if zstd is not None:
             try:
-                cctx = zstd.ZstdCompressor(level=3, threads=-1)
-                with open(tmp_archive, "rb") as ifh, open(target_zst, "wb") as ofh:
-                    cctx.copy_stream(ifh, ofh)
+                _compress_with_stdlib(tmp_archive, target_zst)
                 compressed_success = True
             except Exception as e:
-                sys.stderr.write(f"zstandard python compression failed: {e}\n")
+                sys.stderr.write(f"compression.zstd compression failed: {e}\n")
 
         if not compressed_success:
             try:
                 subprocess.run(
-                    ["zstd", "-T0", "-3", "-q", str(tmp_archive), "-o", str(target_zst)],
+                    ["zstd", "-T0", f"-{ZSTD_LEVEL}", "-q", "-f", str(tmp_archive), "-o", str(target_zst)],
                     check=True,
                     capture_output=True
                 )

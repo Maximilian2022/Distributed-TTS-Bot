@@ -183,7 +183,8 @@ CLOUDFLARE_TUNNEL_TOKEN=$TunnelToken
 
 "@
 
-Set-Content -Path $EnvFile -Value $envContent -Encoding UTF8
+# Windows PowerShell 5.1 の -Encoding UTF8 は BOM 付きになり、先頭の変数名が壊れるため BOM なしで書き出す
+[System.IO.File]::WriteAllText($EnvFile, $envContent, (New-Object System.Text.UTF8Encoding($false)))
 Write-Host "  ✓ .env ファイル作成完了: $EnvFile" -ForegroundColor Green
 
 # 5. Standby Watchdog コンテナの起動 (--profile standby 指定)

@@ -22,9 +22,9 @@ ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
 
 # C拡張やビルドに必要な開発パッケージを導入
+# (Python ヘッダーは python:*-slim イメージ同梱の /usr/local/include を使うため、Debian の python3-dev は不要)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     gcc \
-    python3-dev \
     libopus-dev \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
@@ -40,8 +40,9 @@ RUN pip install --no-cache-dir --prefix=/install -r requirements.txt -r requirem
 FROM python:3.15-slim AS runner
 ARG TARGETARCH
 
+# PYTHONDONTWRITEBYTECODE は指定しない: イメージ内で事前コンパイルした .pyc を使い、
+# ./src をバインドマウントする構成でも初回起動時に書き出した .pyc を次回以降の起動で再利用する
 ENV PYTHONUNBUFFERED=1 \
-    PYTHONDONTWRITEBYTECODE=1 \
     PYTHONPATH=/app \
     TZ=Asia/Tokyo \
     MECARI_LIB_DIR=/usr/local/lib/mecari \
@@ -56,7 +57,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     open-jtalk-mecab-naist-jdic \
     ca-certificates \
     tzdata \
-    zstd \
     && ln -snf /usr/share/zoneinfo/$TZ /etc/localtime && echo $TZ > /etc/timezone \
     && rm -rf /var/lib/apt/lists/*
 
@@ -77,6 +77,9 @@ COPY scripts/ ./scripts/
 COPY worker/ ./worker/
 COPY tools/ ./tools/
 COPY openjtalk_voices/ ./openjtalk_voices/
+
+# 起動高速化: アプリケーションコードを事前にバイトコードへコンパイル (import 時のコンパイルを省略)
+RUN python -m compileall -q -j 0 /app/src /app/scripts /app/worker /app/tools
 
 # ボットの起動
 CMD ["python", "-m", "src.main"]

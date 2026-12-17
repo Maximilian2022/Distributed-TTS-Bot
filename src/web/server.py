@@ -5720,6 +5720,14 @@ class WebServer:
         self.tts_manager.unregister_ws_worker_node(node_id)
         return True
 
+    @staticmethod
+    def _agent_needs_update(agent_version: str, data: Dict[str, Any]) -> bool:
+        """Agent 段階の更新要否: 新しい Agent がある、または Agent が旧 Python ランタイムで動作中 (コンテナ再作成待ち)。
+        Agent 側は再作成に失敗すると一定時間 python_upgrade_pending を下げるため、再作成できないノードへ許可が出続けることはない"""
+        if agent_version and _version_is_newer(AGENT_VERSION, agent_version):
+            return True
+        return bool(data.get("python_upgrade_pending"))
+
     def _is_agent_only_update_stage(self, agent_version: str, need_agent: bool, need_full: bool) -> bool:
         """段階更新の判定: 構成再適用を安全に行えない旧 Agent には、まず Agent のみを更新させる"""
         return bool(
@@ -5955,14 +5963,18 @@ class WebServer:
 
         worker_agent_ver = str(data.get("agent_version") or specs.get("agent_version") or "").strip()
         target_agent_ver = AGENT_VERSION
-        needs_agent_update = bool(worker_agent_ver) and _version_is_newer(target_agent_ver, worker_agent_ver)
+        needs_agent_update = self._agent_needs_update(worker_agent_ver, data)
 
         models_to_pull, models_to_upload = self._compute_coeiroink_model_diff(
             installed_models, installed_models_map
         )
         if needs_agent_update:
             # Worker Agent の更新が最優先。古い Agent で大容量モデルを Sync しないよう保留する
-            logger.info(f"🔄 [WorkerAPI] Worker '{node_id}' は旧バージョン ({worker_agent_ver} < {target_agent_ver}) のため、モデル同期を保留して先にバージョンアップを指示します。")
+            logger.info(
+                f"🔄 [WorkerAPI] Worker '{node_id}' は更新が必要 (Agent: {worker_agent_ver} → {target_agent_ver}, "
+                f"Python: {data.get('python_version') or '?'}{' → 更新待ち' if data.get('python_upgrade_pending') else ''}) "
+                f"のため、モデル同期を保留して先にバージョンアップを指示します。"
+            )
             models_to_pull = []
             models_to_upload = []
 
@@ -6234,7 +6246,8 @@ class WebServer:
         target_agent_ver = AGENT_VERSION
         target_manifest_ver = getattr(self, "TARGET_MANIFEST_VERSION", "2026.12.11.2")
         client_manifest = str(data.get("manifest_version") or "").strip()
-        need_agent = bool(agent_version) and _version_is_newer(target_agent_ver, agent_version)
+        runtime_pending = bool(data.get("python_upgrade_pending"))
+        need_agent = self._agent_needs_update(agent_version, data)
         need_full = bool(client_manifest) and client_manifest != target_manifest_ver
         needs_update = need_agent or need_full
         agent_only_stage = self._is_agent_only_update_stage(agent_version, need_agent, need_full)
@@ -6296,9 +6309,10 @@ class WebServer:
                     self._piggyback_updating_at = now
                     self._piggyback_stage = "agent" if agent_only_stage else "full"
                     update_available = True
+                    runtime_note = f", Python: {data.get('python_version') or '?'} → 更新" if runtime_pending else ""
                     logger.info(
                         f"🚀 [Piggyback AutoUpdate] {worker_ip} に更新許可を発行 (Agent: {agent_version} → {target_agent_ver}, "
-                        f"Manifest: {client_manifest or '-'} → {target_manifest_ver})。ノードをドレインします。"
+                        f"Manifest: {client_manifest or '-'} → {target_manifest_ver}{runtime_note})。ノードをドレインします。"
                     )
 
         models_to_pull, models_to_upload = self._compute_coeiroink_model_diff(
