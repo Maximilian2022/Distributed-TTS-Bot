@@ -178,5 +178,31 @@ class TestStagedRollout(unittest.TestCase):
         self.assertFalse(server._is_agent_only_update_stage(version_mod.AGENT_VERSION, False, True))
 
 
+
+class TestPiggybackHostIdentity(unittest.TestCase):
+    """Agent 再起動で接続経路 (LAN 直結 / トンネル経由) が変わっても同じノードとして扱う"""
+
+    @staticmethod
+    def _pool(*nodes):
+        from types import SimpleNamespace
+        return {"voicevox": SimpleNamespace(nodes=[SimpleNamespace(id=i, _host=h) for i, h in nodes])}
+
+    def test_registered_lan_host_wins_over_proxy_peer(self):
+        pool = self._pool(("worker_A_voicevox", "192.168.0.10"), ("worker_B_voicevox", "192.168.0.11"))
+        resolve = server_mod.WebServer._resolve_piggyback_host
+        self.assertEqual(resolve("worker_A", "172.22.0.3", pool), "192.168.0.10")  # トンネル経由
+        self.assertEqual(resolve("worker_A", "192.168.0.10", pool), "192.168.0.10")  # LAN 直結
+        self.assertEqual(resolve("worker_B", "127.0.0.1", pool), "192.168.0.11")
+
+    def test_falls_back_to_peer_when_not_registered_or_loopback(self):
+        resolve = server_mod.WebServer._resolve_piggyback_host
+        self.assertEqual(resolve("worker_C", "192.168.0.12", self._pool()), "192.168.0.12")
+        pool = self._pool(("worker_D_voicevox", "127.0.0.1"))
+        self.assertEqual(resolve("worker_D", "172.22.0.1", pool), "172.22.0.1")
+        # 前方一致の誤認をしない (worker_A と worker_AB)
+        pool = self._pool(("worker_AB_voicevox", "192.168.0.20"))
+        self.assertEqual(resolve("worker_A", "172.22.0.3", pool), "172.22.0.3")
+
+
 if __name__ == "__main__":
     unittest.main()

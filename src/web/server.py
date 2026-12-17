@@ -5763,6 +5763,22 @@ class WebServer:
             return True
         return bool(data.get("python_upgrade_pending"))
 
+    @staticmethod
+    def _resolve_piggyback_host(node_id: Any, peer_ip: str, pool_map: Dict[str, Any]) -> str:
+        """ピギーバック更新でノードを識別するホスト。
+
+        ノードプールに登録されたホスト (Worker の LAN IP) を優先する。ドレイン判定 (node._host in DRAINING_HOSTS) も
+        このホストで行うため一致させる必要がある。接続元 IP は Cloudflare Tunnel / リバースプロキシ経由だとプロキシの
+        IP になり、Agent 再起動で LAN 直結 ↔ トンネル経由が切り替わると同じノードを別ホストと誤認して段階更新が途切れる。
+        """
+        loopback = ("127.0.0.1", "localhost", "::1")
+        for p in pool_map.values():
+            for n in getattr(p, "nodes", []):
+                host = getattr(n, "_host", "")
+                if host and host not in loopback and str(getattr(n, "id", "")).startswith(f"{node_id}_"):
+                    return host
+        return peer_ip or ""
+
     def _is_agent_only_update_stage(self, agent_version: str, need_agent: bool, need_full: bool) -> bool:
         """段階更新の判定: 構成再適用を安全に行えない旧 Agent には、まず Agent のみを更新させる"""
         return bool(
@@ -6264,18 +6280,9 @@ class WebServer:
             any_human = rm.is_any_human_in_vc()
 
         # Phase 4: Master主導ピギーバック自動更新 (1台ずつドレイン・更新)
-        worker_ip = ""
         peername = request.transport.get_extra_info('peername')
-        if peername and isinstance(peername, tuple):
-            worker_ip = peername[0]
-        if not worker_ip or worker_ip in ("127.0.0.1", "localhost"):
-            for p in pool_map.values():
-                for n in p.nodes:
-                    if n.id.startswith(f"{node_id}_") and getattr(n, "_host", ""):
-                        worker_ip = n._host
-                        break
-                if worker_ip:
-                    break
+        peer_ip = peername[0] if peername and isinstance(peername, tuple) else ""
+        worker_ip = self._resolve_piggyback_host(node_id, peer_ip, pool_map)
 
         update_available = False
         target_agent_ver = AGENT_VERSION
