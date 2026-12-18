@@ -361,6 +361,113 @@ def read_local_manifest_version() -> str:
         return ""
 
 
+def render_worker_stack(manifest: dict, has_gpu: bool, *, thread_num: int, alloc_cpus: int,
+                        ram_vv: int, ram_sv: int, ram_ci: int) -> dict:
+    """マニフェストから各エンジンの Dockerfile / Compose を描画する (ファイル書き込みはしない)
+
+    GPU ノードでは 3 エンジンとも GPU 版 (NVIDIA デバイス予約 + GPU ビルド) になること。
+    VOICEVOX は以前 command 上書きで GPU 指定が消え、GPU 版イメージのまま CPU 合成になっていた。
+    """
+    engines = manifest.get("engines", {})
+    sv_meta = engines.get("sharevox", {})
+    if has_gpu:
+        sv_dockerfile = sv_meta.get("dockerfile_gpu", "")
+    else:
+        sv_dockerfile = sv_meta.get("dockerfile_cpu", "").format(THREAD_NUM=thread_num)
+
+    ci_meta = engines.get("coeiroink", {})
+    if has_gpu:
+        ci_dockerfile = ci_meta.get("dockerfile_template", "").format(
+            BASE_IMAGE=ci_meta.get("base_image_gpu", "nvidia/cuda:11.8.0-base-ubuntu22.04"),
+            COEIROINK_ZIP_URL=ci_meta.get("url_gpu", ""),
+            COEIROINK_DIR=ci_meta.get("dir_gpu", "COEIROINK_LINUX_GPU_v.2025.4.1")
+        )
+    else:
+        ci_dockerfile = ci_meta.get("dockerfile_template", "").format(
+            BASE_IMAGE=ci_meta.get("base_image_cpu", "ubuntu:22.04"),
+            COEIROINK_ZIP_URL=ci_meta.get("url_cpu", ""),
+            COEIROINK_DIR=ci_meta.get("dir_cpu", "COEIROINK_LINUX_CPU_v.2025.4.1")
+        )
+
+    if has_gpu:
+        vv_image = engines.get("voicevox", {}).get("image_gpu", "voicevox/voicevox_engine:nvidia-0.26.2")
+        vv_deploy = (
+            "    deploy:\n"
+            "      resources:\n"
+            "        reservations:\n"
+            "          devices:\n"
+            "            - driver: nvidia\n"
+            "              count: all\n"
+            "              capabilities: [gpu]\n"
+            f"        limits:\n"
+            f"          memory: {ram_vv}G"
+        )
+        sv_deploy = (
+            "    deploy:\n"
+            "      resources:\n"
+            "        reservations:\n"
+            "          devices:\n"
+            "            - driver: nvidia\n"
+            "              count: all\n"
+            "              capabilities: [gpu]\n"
+            f"        limits:\n"
+            f"          memory: {ram_sv}G"
+        )
+        ci_deploy = (
+            "    deploy:\n"
+            "      resources:\n"
+            "        reservations:\n"
+            "          devices:\n"
+            "            - driver: nvidia\n"
+            "              count: all\n"
+            "              capabilities: [gpu]\n"
+            f"        limits:\n"
+            f"          memory: {ram_ci}G"
+        )
+        ci_folder = ci_meta.get("dir_gpu", "COEIROINK_LINUX_GPU_v.2025.4.1")
+    else:
+        vv_image = engines.get("voicevox", {}).get("image_cpu", "voicevox/voicevox_engine:cpu-0.26.2")
+        vv_deploy = (
+            "    deploy:\n"
+            "      resources:\n"
+            "        limits:\n"
+            f"          cpus: \"{alloc_cpus}.0\"\n"
+            f"          memory: {ram_vv}G"
+        )
+        sv_deploy = (
+            "    deploy:\n"
+            "      resources:\n"
+            "        limits:\n"
+            f"          cpus: \"{alloc_cpus}.0\"\n"
+            f"          memory: {ram_sv}G"
+        )
+        ci_deploy = (
+            "    deploy:\n"
+            "      resources:\n"
+            "        limits:\n"
+            f"          cpus: \"{alloc_cpus}.0\"\n"
+            f"          memory: {ram_ci}G"
+        )
+        ci_folder = ci_meta.get("dir_cpu", "COEIROINK_LINUX_CPU_v.2025.4.1")
+
+    compose_content = manifest.get("compose_template", "").format(
+        VOICEVOX_IMAGE=vv_image,
+        THREAD_NUM=thread_num,
+        VV_DEPLOY=vv_deploy,
+        SV_DEPLOY=sv_deploy,
+        CI_DEPLOY=ci_deploy,
+        COEIROINK_DIR=ci_folder
+    )
+    return {
+        "vv_image": vv_image,
+        "coeiroink_dir": ci_folder,
+        "sharevox_dockerfile": sv_dockerfile,
+        "coeiroink_dockerfile": ci_dockerfile,
+        "coeiroink_entrypoint": ci_meta.get("entrypoint_sh", ""),
+        "compose": compose_content,
+    }
+
+
 def read_compose_service_image(compose_path: str, service: str) -> str:
     """生成済み compose ファイルから指定サービスの image を読む (PyYAML 非依存の簡易パース、無ければ空文字)"""
     try:
@@ -3574,115 +3681,34 @@ hosts allow = *
 
         logger.info(f"⚙️ [Reconfigure] 構成適用を開始します (work_dir={work_dir}, GPU={has_gpu})")
 
+        stack = render_worker_stack(
+            manifest, has_gpu, thread_num=thread_num, alloc_cpus=alloc_cpus,
+            ram_vv=ram_vv, ram_sv=ram_sv, ram_ci=ram_ci,
+        )
+        vv_image = stack["vv_image"]
+        compose_content = stack["compose"]
+
         # 1. SHAREVOX Dockerfile 生成
-        sv_meta = manifest.get("engines", {}).get("sharevox", {})
         sv_dir = os.path.join(work_dir, "docker", "sharevox")
         os.makedirs(sv_dir, exist_ok=True)
-        if has_gpu:
-            sv_dockerfile = sv_meta.get("dockerfile_gpu", "")
-        else:
-            sv_dockerfile = sv_meta.get("dockerfile_cpu", "").format(THREAD_NUM=thread_num)
         with open(os.path.join(sv_dir, "Dockerfile"), "w", encoding="utf-8", newline="\n") as f:
-            f.write(sv_dockerfile)
+            f.write(stack["sharevox_dockerfile"])
         result["steps"].append({"step": "sharevox_dockerfile", "success": True})
 
         # 2. COEIROINK Dockerfile & entrypoint.sh 生成
-        ci_meta = manifest.get("engines", {}).get("coeiroink", {})
         ci_dir = os.path.join(work_dir, "docker", "coeiroink")
         os.makedirs(ci_dir, exist_ok=True)
-        if has_gpu:
-            ci_dockerfile = ci_meta.get("dockerfile_template", "").format(
-                BASE_IMAGE=ci_meta.get("base_image_gpu", "nvidia/cuda:11.8.0-base-ubuntu22.04"),
-                COEIROINK_ZIP_URL=ci_meta.get("url_gpu", ""),
-                COEIROINK_DIR=ci_meta.get("dir_gpu", "COEIROINK_LINUX_GPU_v.2025.4.1")
-            )
-        else:
-            ci_dockerfile = ci_meta.get("dockerfile_template", "").format(
-                BASE_IMAGE=ci_meta.get("base_image_cpu", "ubuntu:22.04"),
-                COEIROINK_ZIP_URL=ci_meta.get("url_cpu", ""),
-                COEIROINK_DIR=ci_meta.get("dir_cpu", "COEIROINK_LINUX_CPU_v.2025.4.1")
-            )
         with open(os.path.join(ci_dir, "Dockerfile"), "w", encoding="utf-8", newline="\n") as f:
-            f.write(ci_dockerfile)
+            f.write(stack["coeiroink_dockerfile"])
         with open(os.path.join(ci_dir, "entrypoint.sh"), "w", encoding="utf-8", newline="\n") as f:
-            f.write(ci_meta.get("entrypoint_sh", ""))
+            f.write(stack["coeiroink_entrypoint"])
         try:
             os.chmod(os.path.join(ci_dir, "entrypoint.sh"), 0o755)
         except Exception:
             pass
         result["steps"].append({"step": "coeiroink_dockerfile", "success": True})
 
-        # 3. docker-compose.worker.yml 生成
-        if has_gpu:
-            vv_image = manifest.get("engines", {}).get("voicevox", {}).get("image_gpu", "voicevox/voicevox_engine:nvidia-0.26.2")
-            vv_deploy = (
-                "    deploy:\n"
-                "      resources:\n"
-                "        reservations:\n"
-                "          devices:\n"
-                "            - driver: nvidia\n"
-                "              count: all\n"
-                "              capabilities: [gpu]\n"
-                f"        limits:\n"
-                f"          memory: {ram_vv}G"
-            )
-            sv_deploy = (
-                "    deploy:\n"
-                "      resources:\n"
-                "        reservations:\n"
-                "          devices:\n"
-                "            - driver: nvidia\n"
-                "              count: all\n"
-                "              capabilities: [gpu]\n"
-                f"        limits:\n"
-                f"          memory: {ram_sv}G"
-            )
-            ci_deploy = (
-                "    deploy:\n"
-                "      resources:\n"
-                "        reservations:\n"
-                "          devices:\n"
-                "            - driver: nvidia\n"
-                "              count: all\n"
-                "              capabilities: [gpu]\n"
-                f"        limits:\n"
-                f"          memory: {ram_ci}G"
-            )
-            ci_folder = ci_meta.get("dir_gpu", "COEIROINK_LINUX_GPU_v.2025.4.1")
-        else:
-            vv_image = manifest.get("engines", {}).get("voicevox", {}).get("image_cpu", "voicevox/voicevox_engine:cpu-0.26.2")
-            vv_deploy = (
-                "    deploy:\n"
-                "      resources:\n"
-                "        limits:\n"
-                f"          cpus: \"{alloc_cpus}.0\"\n"
-                f"          memory: {ram_vv}G"
-            )
-            sv_deploy = (
-                "    deploy:\n"
-                "      resources:\n"
-                "        limits:\n"
-                f"          cpus: \"{alloc_cpus}.0\"\n"
-                f"          memory: {ram_sv}G"
-            )
-            ci_deploy = (
-                "    deploy:\n"
-                "      resources:\n"
-                "        limits:\n"
-                f"          cpus: \"{alloc_cpus}.0\"\n"
-                f"          memory: {ram_ci}G"
-            )
-            ci_folder = ci_meta.get("dir_cpu", "COEIROINK_LINUX_CPU_v.2025.4.1")
-
-        compose_content = manifest.get("compose_template", "").format(
-            VOICEVOX_IMAGE=vv_image,
-            THREAD_NUM=thread_num,
-            VV_DEPLOY=vv_deploy,
-            SV_DEPLOY=sv_deploy,
-            CI_DEPLOY=ci_deploy,
-            COEIROINK_DIR=ci_folder
-        )
-
+        # 3. docker-compose.worker.yml 生成 (内容は render_worker_stack で描画済み)
         # ホスト側作業ディレクトリの解決と、COEIROINK ハイブリッドRAMDiskマウントパスの正規化
         # (ヘルパーコンテナ経由起動時に相対パスが /work/coeiroink_models に誤解決され空マウントされる不具合を防止)
         host_work = docker_api.get_host_work_dir() or work_dir

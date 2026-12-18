@@ -6,6 +6,7 @@
 - GPU 版は VV_USE_GPU=1 が既定値。command で上書きすると GPU 指定が消え CPU 推論になる
 """
 import ast
+import json
 import os
 import re
 import tempfile
@@ -98,6 +99,101 @@ class TestComposeTemplate(unittest.TestCase):
         # 2026.12.11.2 は旧 ubuntu20.04 タグ + command 上書きの構成。これに戻すと新イメージが起動しない
         self.assertNotEqual(m.group(1), "2026.12.11.2")
         self.assertIn(f'getattr(self, "TARGET_MANIFEST_VERSION", "{m.group(1)}")', src)
+
+
+def _worker_manifest() -> dict:
+    server = server_mod.WebServer.__new__(server_mod.WebServer)
+    server.TARGET_MANIFEST_VERSION = "test"
+    return server._build_worker_manifest()
+
+
+def _render_stack(has_gpu: bool) -> dict:
+    """配布マニフェストを、Worker の Agent と同じ描画処理に通す"""
+    stack = agent_mod.render_worker_stack(
+        _worker_manifest(), has_gpu, thread_num=4, alloc_cpus=4, ram_vv=4, ram_sv=4, ram_ci=6,
+    )
+    stack["services"] = yaml.safe_load(stack["compose"])["services"]
+    return stack
+
+
+def _dockerfile_cmd(dockerfile: str) -> list:
+    cmds = [line for line in dockerfile.splitlines() if line.startswith("CMD ")]
+    return json.loads(cmds[-1][len("CMD "):])
+
+
+ENGINE_SERVICES = ("worker-voicevox", "worker-sharevox", "worker-coeiroink")
+# GPU を見えなくしたり CPU に固定したりする環境変数 (どれか一つで GPU 版イメージでも CPU 合成になる)
+GPU_DISABLING_ENV = ("VV_USE_GPU=0", "CUDA_VISIBLE_DEVICES=", "CUDA_VISIBLE_DEVICES=-1", "NVIDIA_VISIBLE_DEVICES=none")
+
+
+class TestGpuWorkersSynthesizeOnGpu(unittest.TestCase):
+    """GPU Worker では VOICEVOX / SHAREVOX / COEIROINK の 3 エンジンとも GPU で合成させる
+
+    VOICEVOX は以前、compose の command 上書きで GPU 指定が消え、GPU 版イメージのまま CPU 合成していた。
+    エンジンの /supported_devices は「CUDA が使える」ことしか示さないため、構成の段階で GPU 指定の欠落を検出する。
+    """
+
+    def setUp(self):
+        self.gpu = _render_stack(has_gpu=True)
+
+    def test_every_engine_reserves_the_gpu(self):
+        for name in ENGINE_SERVICES:
+            with self.subTest(service=name):
+                devices = self.gpu["services"][name]["deploy"]["resources"]["reservations"]["devices"]
+                self.assertTrue(any(d.get("driver") == "nvidia" and "gpu" in d.get("capabilities", []) for d in devices))
+
+    def test_no_engine_overrides_its_gpu_launch(self):
+        for name in ENGINE_SERVICES:
+            svc = self.gpu["services"][name]
+            with self.subTest(service=name):
+                # command / entrypoint を上書きすると、イメージや Dockerfile 側の GPU 起動指定が消える
+                self.assertNotIn("command", svc)
+                self.assertNotIn("entrypoint", svc)
+                for env in svc.get("environment", []):
+                    self.assertNotIn(env, GPU_DISABLING_ENV)
+
+    def test_voicevox_uses_the_gpu_image(self):
+        self.assertEqual(self.gpu["vv_image"], server_mod.VOICEVOX_ENGINE_IMAGE_GPU)
+        self.assertEqual(self.gpu["services"]["worker-voicevox"]["image"], server_mod.VOICEVOX_ENGINE_IMAGE_GPU)
+
+    def test_sharevox_builds_the_gpu_engine_with_use_gpu(self):
+        dockerfile = self.gpu["sharevox_dockerfile"]
+        froms = [line for line in dockerfile.splitlines() if line.startswith("FROM ")]
+        self.assertTrue(froms[-1].startswith("FROM sharevox/sharevox_engine:nvidia-"), froms[-1])
+        self.assertIn("--use_gpu", _dockerfile_cmd(dockerfile))
+
+    def test_coeiroink_builds_the_gpu_edition_on_cuda(self):
+        dockerfile = self.gpu["coeiroink_dockerfile"]
+        self.assertTrue(dockerfile.startswith("FROM nvidia/cuda:"), dockerfile.splitlines()[0])
+        self.assertIn("COEIROINK_LINUX_GPU_", dockerfile)
+        self.assertIn("COEIROINK_LINUX_GPU_", self.gpu["coeiroink_dir"])
+        for volume in self.gpu["services"]["worker-coeiroink"]["volumes"]:
+            self.assertIn(f"/opt/coeiroink/{self.gpu['coeiroink_dir']}/", volume)
+
+    def test_cpu_workers_stay_on_cpu(self):
+        cpu = _render_stack(has_gpu=False)
+        self.assertNotIn("nvidia", cpu["compose"])
+        self.assertEqual(cpu["vv_image"], server_mod.VOICEVOX_ENGINE_IMAGE_CPU)
+        self.assertNotIn("--use_gpu", cpu["sharevox_dockerfile"])
+        self.assertNotIn("nvidia", cpu["coeiroink_dockerfile"])
+        self.assertIn("COEIROINK_LINUX_CPU_", cpu["coeiroink_dir"])
+
+    def test_manual_setup_scripts_launch_gpu_engines_like_the_manifest(self):
+        sharevox_gpu_cmd = next(
+            line for line in _worker_manifest()["engines"]["sharevox"]["dockerfile_gpu"].splitlines()
+            if line.startswith("CMD ")
+        )
+        for name in ("setup-worker.sh", "setup-worker.ps1"):
+            text = (STATIC / name).read_text(encoding="utf-8-sig")
+            with self.subTest(file=name):
+                self.assertIn(sharevox_gpu_cmd, text)
+                self.assertIn("FROM sharevox/sharevox_engine:nvidia-", text)
+                self.assertIn("COEIROINK_LINUX_GPU_", text)
+                self.assertIn('"nvidia/cuda:', text)
+                # VOICEVOX / SHAREVOX / COEIROINK の 3 サービス分の GPU 予約
+                self.assertGreaterEqual(text.count("capabilities: [gpu]"), 3)
+                for env in GPU_DISABLING_ENV:
+                    self.assertNotIn(f"- {env}\n", text)
 
 
 

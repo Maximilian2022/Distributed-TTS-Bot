@@ -9,7 +9,8 @@ Worker が使う VOICEVOX ENGINE の Docker タグ (`cpu/nvidia-ubuntu20.04-late
 - **旧イメージの片付け:** 再構成後に新しい VOICEVOX の起動を確認できたら、更新前の VOICEVOX イメージだけを削除します (GPU 版は 10GB 超)。強制削除や prune は行わず、利用者が差し替えたイメージには触れません。
 - **段階更新:** 片付け処理を持つ Agent v3.15.11 を先に配り、その Agent で構成を再適用します。各 Worker は「Agent 更新 → 構成再適用」の順に自動で進みます。
 - **手動セットアップ:** `setup-worker.sh` / `setup-worker.ps1` も同じイメージと起動設定に揃えました。
-- **SHAREVOX / COEIROINK:** SHAREVOX は 2023 年の 0.2.1 が最新のため据え置き、COEIROINK も現行版のままです。
+- **SHAREVOX / COEIROINK:** SHAREVOX は 2023 年の 0.2.1 が最新のため据え置き、COEIROINK も現行版のままです。どちらも以前から GPU Worker では GPU で合成していることを実機で確認しました。
+- **GPU 指定の退行防止:** GPU Worker 向けの構成で 3 エンジンの GPU 指定 (デバイス予約・GPU 版ビルド・起動オプション) が外れていないかをテストで検査します。エンジンが返す対応デバイス情報は「CUDA が使える」ことしか示さないため、構成の段階で検出します。
 
 ### 🛠️ Worker 自動更新の修正
 - **トンネル経由の Worker でも構成更新できるように:** Agent がマニフェスト (`/api/worker/manifest`) を取得するとき Worker トークンを付けていなかったため、Cloudflare Tunnel など WAN 経由で接続している Worker では 403 となり、構成の更新に失敗していました。

@@ -6946,7 +6946,11 @@ class WebServer:
             await resp.write_eof()
             return resp
 
-        manifest = {
+        return web.json_response(self._build_worker_manifest())
+
+    def _build_worker_manifest(self) -> dict:
+        """Worker 向け構成マニフェスト本体 (要求に依存しない部分。テストから GPU/CPU の描画結果を検証できるよう分離)"""
+        return {
             "manifest_version": self.TARGET_MANIFEST_VERSION,
             "agent_version": AGENT_VERSION,
             "engines": {
@@ -7103,7 +7107,6 @@ class WebServer:
                 "        max-file: \"2\"\n"
             )
         }
-        return web.json_response(manifest)
 
     async def api_worker_models_list(self, request: web.Request) -> web.Response:
         """Worker 向け COEIROINK モデル一覧 (モデルフォルダ名, 表示名, UUID, スタイル数, 推定サイズ, tree_sha256) を返却"""
