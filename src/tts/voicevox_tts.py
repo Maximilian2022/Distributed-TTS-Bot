@@ -5,8 +5,8 @@ import asyncio
 import logging
 import urllib.parse
 from typing import Optional, Dict, Any, List, Set
-from src.tts.base import BaseTTSClient, TTSError, TTSConnectionError
-from src.tts.node_pool import TTSNodePool
+from src.tts.base import BaseTTSClient, TTSError, TTSConnectionError, UnsupportedStyleError
+from src.tts.node_pool import TTSNodePool, fetch_unsupported_style_ids, retry_on_unsupported_style
 
 logger = logging.getLogger(__name__)
 
@@ -119,12 +119,13 @@ class VoicevoxTTSClient(BaseTTSClient):
             dyn *= 1.5
         return round(min(25.0, max(6.0, dyn, float(base_timeout or 6.0) * 0.6)), 2)
 
-    def _resolve_query_target_url(self, guild_id: Optional[Any] = None) -> Optional[str]:
+    def _resolve_query_target_url(self, guild_id: Optional[Any] = None, style_id: Optional[int] = None) -> Optional[str]:
         """全体プロソディ解析用の HTTP ノード URL (ギルド専用 -> GPU -> priority 順) を解決する。"""
         if self.node_pool:
             candidates = [
                 n for n in getattr(self.node_pool, "nodes", [])
                 if getattr(n, "is_available", False) and not getattr(n, "is_ws", False) and getattr(n, "url", "")
+                and (style_id is None or not hasattr(n, "supports_style") or n.supports_style(style_id))
             ]
             if not candidates:
                 return None
@@ -154,7 +155,7 @@ class VoicevoxTTSClient(BaseTTSClient):
         """
         if not text:
             return None
-        target_url = self._resolve_query_target_url(guild_id=guild_id)
+        target_url = self._resolve_query_target_url(guild_id=guild_id, style_id=self._extract_style_id(voice_name))
         if not target_url:
             return None
 
@@ -183,7 +184,7 @@ class VoicevoxTTSClient(BaseTTSClient):
         """
         if not kana:
             return None
-        target_url = self._resolve_query_target_url(guild_id=guild_id)
+        target_url = self._resolve_query_target_url(guild_id=guild_id, style_id=self._extract_style_id(voice_name))
         if not target_url:
             return None
 
@@ -215,6 +216,7 @@ class VoicevoxTTSClient(BaseTTSClient):
         except Exception:
             return None
 
+    @retry_on_unsupported_style
     async def synthesize(
         self,
         text: str,
@@ -242,7 +244,8 @@ class VoicevoxTTSClient(BaseTTSClient):
                 is_longest_chunk=is_longest_chunk,
                 guild_id=guild_id,
                 prefer_earliest_finish=prefer_earliest_finish,
-                avoid_nodes=avoid_nodes
+                avoid_nodes=avoid_nodes,
+                style_id=self._extract_style_id(voice_name)
             )
             if not lease:
                 raise TTSConnectionError("No available VOICEVOX node in pool (all busy or offline)")
@@ -303,6 +306,13 @@ class VoicevoxTTSClient(BaseTTSClient):
             )
             return res
 
+    @staticmethod
+    async def _raise_if_unsupported_style(session: aiohttp.ClientSession, target_url: str, style_id: int) -> None:
+        """合成失敗の原因が「このエンジンに無いスタイル」なら、故障と区別して通知する"""
+        style_ids = await fetch_unsupported_style_ids(session, target_url, style_id)
+        if style_ids is not None:
+            raise UnsupportedStyleError(f"VOICEVOX ({target_url}) はスタイル {style_id} を持っていません。", style_ids)
+
     async def _synthesize_on_node(
         self,
         target_url: str,
@@ -336,6 +346,7 @@ class VoicevoxTTSClient(BaseTTSClient):
                 async with session.post(query_url, timeout=query_timeout) as q_resp:
                     if q_resp.status != 200:
                         err_msg = await q_resp.text()
+                        await self._raise_if_unsupported_style(session, target_url, style_id)
                         logger.error(f"VOICEVOX audio_query failed on {target_url} ({q_resp.status}): {err_msg}")
                         raise TTSError(f"VOICEVOX audio_query HTTP {q_resp.status}: {err_msg}")
                     query_data = await q_resp.json()
@@ -365,6 +376,7 @@ class VoicevoxTTSClient(BaseTTSClient):
                     return await s_resp.read()
                 else:
                     err_msg = await s_resp.text()
+                    await self._raise_if_unsupported_style(session, target_url, style_id)
                     logger.error(f"VOICEVOX synthesis failed on {target_url} ({s_resp.status}): {err_msg}")
                     raise TTSError(f"VOICEVOX synthesis HTTP {s_resp.status}: {err_msg}")
         except asyncio.TimeoutError:

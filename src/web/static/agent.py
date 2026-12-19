@@ -268,7 +268,7 @@ AUTO_UPDATE_CHECK_INTERVAL = int(os.getenv("AUTO_UPDATE_CHECK_INTERVAL", "60"))
 try:
     from src.version import AGENT_VERSION
 except ImportError:
-    AGENT_VERSION = "3.15.11"
+    AGENT_VERSION = "3.15.12"
 # Agent コンテナの目標 Python ランタイム。これより古い Python で動いている場合は
 # docker-compose.agent.yml のイメージを書き換えてコンテナを再作成する。
 # 注意: 本ファイルは自己更新時に「旧ランタイム」で実行されるため、目標バージョン専用の構文・API は使わないこと。
@@ -895,6 +895,7 @@ ENGINES = {
         "container_name": "ttsworker-coeiroink",
         "port": 50031,
         "health_path": "/docs",
+        "start_timeout": 120.0,  # PyTorch とモデルの読み込みで実測 34〜70 秒
     }
 }
 
@@ -2288,6 +2289,32 @@ hosts allow = *
             )
             return False
 
+    async def _wait_engine_healthy(self, engine_name: str) -> bool:
+        """エンジンがヘルスチェックに応答するまで待つ (ホスト到達可能IPを自動フォールバック)"""
+        meta = ENGINES[engine_name]
+        limit = meta.get("start_timeout", 60.0)
+        session = await self.get_session()
+        candidate_hosts = ordered_engine_hosts(meta["port"])
+        deadline = time.monotonic() + limit
+        while time.monotonic() < deadline:
+            for h in candidate_hosts:
+                health_url = f"http://{h}:{meta['port']}{meta['health_path']}"
+                try:
+                    async with session.get(health_url, timeout=aiohttp.ClientTimeout(total=0.8)) as resp:
+                        if resp.status in (200, 404):
+                            remember_engine_host(meta["port"], h)
+                            logger.info(f"✅ '{engine_name}' が正常に起動しました (Health OK via {h})。")
+                            self.engine_healthy[engine_name] = True
+                            self.engine_fail_count[engine_name] = 0
+                            self.engine_restart_count[engine_name] = 0
+                            return True
+                except Exception:
+                    pass
+            await asyncio.sleep(0.5)
+
+        logger.warning(f"⚠️ '{engine_name}' のヘルスチェック待機がタイムアウトしました ({limit:.0f}秒)。")
+        return False
+
     async def start_engine(self, engine_name: str) -> bool:
         """指定エンジンのコンテナを起動し、ヘルスチェック通過を待機"""
         if engine_name not in ENGINES:
@@ -2304,6 +2331,9 @@ hosts allow = *
                 if "storage/ssd" not in mounts_str or "storage/ram" not in mounts_str:
                     logger.warning(f"⚠️ [Engine Start] '{cname}' のマウント不整合 (storage/ssd 欠落) を検出。再作成します...")
                     await self.fix_coeiroink_mount()
+            if engine_name in self._starting_engines:
+                # 別の要求による起動の途中。準備完了前に「起動済み」と答えると Master が合成を送って失敗する
+                await self._wait_engine_healthy(engine_name)
             return True
 
         self._starting_engines.add(engine_name)
@@ -2344,27 +2374,7 @@ hosts allow = *
                     logger.error(f"❌ コンテナ起動失敗 ({cname}): {out}")
                     return False
 
-            # ヘルスチェック待機 (最大60秒、ホスト到達可能IPを自動フォールバック)
-            session = await self.get_session()
-            candidate_hosts = ordered_engine_hosts(meta["port"])
-
-            for _ in range(120):
-                for h in candidate_hosts:
-                    health_url = f"http://{h}:{meta['port']}{meta['health_path']}"
-                    try:
-                        async with session.get(health_url, timeout=aiohttp.ClientTimeout(total=0.8)) as resp:
-                            if resp.status in (200, 404):
-                                remember_engine_host(meta["port"], h)
-                                logger.info(f"✅ '{engine_name}' が正常に起動しました (Health OK via {h})。")
-                                self.engine_healthy[engine_name] = True
-                                self.engine_fail_count[engine_name] = 0
-                                self.engine_restart_count[engine_name] = 0
-                                return True
-                    except Exception:
-                        pass
-                await asyncio.sleep(0.5)
-
-            logger.warning(f"⚠️ '{engine_name}' のヘルスチェック待機がタイムアウトしました。")
+            await self._wait_engine_healthy(engine_name)
             return True
         finally:
             self._starting_engines.discard(engine_name)

@@ -27,7 +27,7 @@ logger = logging.getLogger(__name__)
 # ホスト/コンテナ内のワーカーログ保存ルートディレクトリ
 LOG_DIR_BASE = os.getenv("WORKER_LOG_DIR", os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "logs", "workers")))
 MAX_LOG_LINES_PER_FILE = 3000   # 1ファイルあたりの最大保持行数 (bot.log と完全同一の3,000行)
-KEEP_LINES_ON_ROTATE = 100      # ローテーション時に最新ログに残す直近行数 (100行)
+KEEP_LINES_ON_ROTATE = 100      # ローテーション時に最新ログに残す直近行数の下限 (取得行数の2倍がこれを超えればそちらを優先)
 _CTRL_CHAR_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]')
 
 
@@ -179,7 +179,7 @@ class WorkerLogCollector:
         return True
 
     def _write_logs_file(self, filepath: Union[str, Path], lines: List[str]) -> None:
-        """ログファイルに書き出し（行数上限時に *-archive.log へ退避し直近100行保持する2段階ハイブリッドローテーション）"""
+        """ログファイルに書き出し（行数上限時に *-archive.log へ退避し直近の行を保持する2段階ハイブリッドローテーション）"""
         base_str = os.path.realpath(str(LOG_DIR_BASE))
         target_str = os.path.realpath(str(filepath))
         if not (target_str == base_str or target_str.startswith(base_str + os.sep)):
@@ -196,7 +196,9 @@ class WorkerLogCollector:
 
             # 既存末尾と新規先頭の重複を排除してマージ
             merged = list(existing_lines)
-            existing_set = set(existing_lines[-200:]) if len(existing_lines) >= 200 else set(existing_lines)
+            # (Worker は毎回直近 N 行を返すため、照合範囲と保持行数が N より狭いと、はみ出した行を毎回書き足してしまう)
+            overlap = max(KEEP_LINES_ON_ROTATE, len(lines) * 2)
+            existing_set = set(existing_lines[-overlap:])
             
             for line in lines:
                 s_line = _CTRL_CHAR_RE.sub('', line).rstrip("\r\n")
@@ -206,8 +208,8 @@ class WorkerLogCollector:
 
             # 行数判定: MAX_LOG_LINES_PER_FILE (3000行) を超えた場合はローテーションを実施
             if len(merged) >= MAX_LOG_LINES_PER_FILE:
-                older_lines = merged[:-KEEP_LINES_ON_ROTATE]
-                recent_lines = merged[-KEEP_LINES_ON_ROTATE:]
+                older_lines = merged[:-overlap]
+                recent_lines = merged[-overlap:]
 
                 # アーカイブファイルパス: 例 logs/workers/<node_id>/agent-archive.log
                 archive_filename = sanitize_filename(f"{target_path.stem}-archive.log")
@@ -221,7 +223,7 @@ class WorkerLogCollector:
                 with open(archive_path, "a", encoding="utf-8", errors="replace") as af:
                     af.write("\n".join(older_lines) + "\n")
 
-                # 直近100行をアクティブファイルに上書き
+                # 直近の行をアクティブファイルに上書き
                 with open(target_path, "w", encoding="utf-8") as f:
                     f.write("\n".join(recent_lines) + "\n")
 

@@ -2406,6 +2406,15 @@ class TTSManager:
                                 fail_cnt += 1
                                 continue
 
+                    # エンジン更新の途中で、稼働中のどのノードもまだ持っていない声は作らない (次回の起動時か試聴時に生成される)
+                    if pool and prov in ("voicevox", "sharevox"):
+                        style_id = self.voicevox_client._extract_style_id(voice_cfg.voice_name)
+                        ready_nodes = [n for n in pool.nodes if n.is_available]
+                        if ready_nodes and not any(n.supports_style(style_id) for n in ready_nodes):
+                            logger.info(f"Preview for {spk_id} skipped: no running {prov} node has style {style_id} yet.")
+                            fail_cnt += 1
+                            continue
+
                 await self.get_audio_path(
                     user_id=self.PREVIEW_USER_ID,
                     speaker_id=spk_id,

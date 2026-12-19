@@ -23,6 +23,7 @@ except ImportError:
 from src.utils.async_task import safe_create_task
 from src.tts.coeiroink_ram_manager import get_dynamic_pin_limit
 from src.tts.coeiroink_tts import build_coeiroink_warmup_payload
+from src.tts.node_pool import engine_start_timeout
 
 logger = logging.getLogger(__name__)
 
@@ -787,40 +788,41 @@ class LocalEngineResourceManager:
             if sem is None:
                 self._prewarm_semaphore = asyncio.Semaphore(4)
                 sem = self._prewarm_semaphore
+            # 1. 外部ワーカーのコンテナ先行起動 (POST /engine/start)
+            # 起動待ちは COEIROINK で 1 分を超えるため、モデルロード用セマフォの外で待つ (他エンジンの準備を止めない)
+            engine_ready = bool(node.is_available)
+            if not engine_ready:
+                try:
+                    url = f"http://{ip}:50030/engine/start"
+                    session = self._get_http_session()
+                    req_timeout = aiohttp.ClientTimeout(total=engine_start_timeout(prov), connect=3.0)
+                    async with session.post(url, json={"engine": prov}, headers=agent_auth_headers(), timeout=req_timeout) as resp:
+                        if resp.status == 200:
+                            body_ok = True
+                            try:
+                                res_json = await resp.json(content_type=None)
+                                if isinstance(res_json, dict) and res_json.get("success") is False:
+                                    body_ok = False
+                                    logger.warning(
+                                        f"⚠️ [Worker Pre-warm] Worker ({ip}) declined engine '{prov}' start: {res_json.get('error') or res_json}"
+                                    )
+                            except Exception:
+                                pass
+                            if body_ok:
+                                logger.info(f"✨ [Worker Pre-warm] Remote engine '{prov}' ready on worker ({ip})")
+                                node.engine_running = True
+                                node.is_healthy = True
+                                node.specs["engine_running"] = True
+                                node.specs["engine_healthy"] = True
+                                node.unhealthy_until = 0.0
+                                engine_ready = True
+                except Exception as e:
+                    logger.warning(f"⚠️ [Worker Pre-warm] Failed to start engine '{prov}' on worker ({ip}): {type(e).__name__}: {e}")
+
+            if not engine_ready:
+                return
+
             async with sem:
-                # 1. 外部ワーカーのコンテナ先行起動 (POST /engine/start)
-                engine_ready = bool(node.is_available)
-                if not engine_ready:
-                    try:
-                        url = f"http://{ip}:50030/engine/start"
-                        session = self._get_http_session()
-                        req_timeout = aiohttp.ClientTimeout(total=12.0, connect=3.0)
-                        async with session.post(url, json={"engine": prov}, headers=agent_auth_headers(), timeout=req_timeout) as resp:
-                            if resp.status == 200:
-                                body_ok = True
-                                try:
-                                    res_json = await resp.json(content_type=None)
-                                    if isinstance(res_json, dict) and res_json.get("success") is False:
-                                        body_ok = False
-                                        logger.warning(
-                                            f"⚠️ [Worker Pre-warm] Worker ({ip}) declined engine '{prov}' start: {res_json.get('error') or res_json}"
-                                        )
-                                except Exception:
-                                    pass
-                                if body_ok:
-                                    logger.info(f"✨ [Worker Pre-warm] Remote engine '{prov}' ready on worker ({ip})")
-                                    node.engine_running = True
-                                    node.is_healthy = True
-                                    node.specs["engine_running"] = True
-                                    node.specs["engine_healthy"] = True
-                                    node.unhealthy_until = 0.0
-                                    engine_ready = True
-                    except Exception as e:
-                        logger.warning(f"⚠️ [Worker Pre-warm] Failed to start engine '{prov}' on worker ({ip}): {type(e).__name__}: {e}")
-
-                if not engine_ready:
-                    return
-
                 # 2. モデル事前ロード (エンジンURLへ直接リクエスト)
                 for vcfg in needed_voice_configs:
                     if getattr(vcfg, "provider", "") == prov:

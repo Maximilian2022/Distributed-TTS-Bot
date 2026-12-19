@@ -7,6 +7,7 @@
 
 import os
 import re
+import functools
 import json
 import asyncio
 import time
@@ -16,7 +17,7 @@ from pathlib import Path
 from typing import List, Optional, Dict, Any, Tuple, Set
 import aiohttp
 from src.config import TTSNodeConfig
-from src.tts.base import TTSConnectionError, TTSError
+from src.tts.base import TTSConnectionError, TTSError, UnsupportedStyleError
 from src.utils.latency_profiler import latency_profiler
 from src.utils.alert_service import (
     alert_service,
@@ -251,6 +252,16 @@ scan_local_coeiroink_models()
 DRAINING_HOSTS: set = set()
 
 
+# Agent へエンジン起動を依頼してから応答を待つ上限 (秒)。COEIROINK はモデル・PyTorch の読み込みで 1 分を超えることがある
+DEFAULT_ENGINE_START_TIMEOUT = 35.0
+ENGINE_START_TIMEOUTS = {"coeiroink": 130.0}
+STYLE_IDS_TTL_SECONDS = 300.0
+
+
+def engine_start_timeout(engine: str) -> float:
+    return ENGINE_START_TIMEOUTS.get(str(engine).lower(), DEFAULT_ENGINE_START_TIMEOUT)
+
+
 class TTSNode:
     """単一の TTS エンジンノード（コンピュートワーカー）を管理"""
 
@@ -280,6 +291,8 @@ class TTSNode:
         self.failed_requests = 0
         self.last_latency_ms = 0.0
         self.last_start_attempt = 0.0
+        self._style_ids: Optional[frozenset] = None  # 保有スタイル ID (未保有が判明したときだけ記録)
+        self._style_ids_until = 0.0
         self._session: Optional[aiohttp.ClientSession] = None
         try:
             self._host = urlparse(self.url).hostname or ""
@@ -308,7 +321,7 @@ class TTSNode:
         """このノードのホストが更新/再起動のため割り当て停止(ドレイン)中か"""
         return bool(self._host) and self._host in DRAINING_HOSTS
 
-    async def try_remote_start(self, timeout: float = 35.0) -> bool:
+    async def try_remote_start(self, timeout: float = DEFAULT_ENGINE_START_TIMEOUT) -> bool:
         """ワーカーのAgentに対してエンジンのオンデマンド遠隔起動を試みる (GPU・CPU・自ホスト問わず自律復帰)"""
         if not self.url or getattr(self, "is_ws", False) or str(self.url).startswith("ws://"):
             return False
@@ -321,10 +334,11 @@ class TTSNode:
             # localhost/127.0.0.1 の場合もローカルAgentポート50030へ接続
             target_ip = "127.0.0.1" if ip in ("localhost", "127.0.0.1") else ip
             engine = self.engine_name.lower()
+            timeout = max(timeout, engine_start_timeout(engine))
             agent_url = f"http://{target_ip}:50030/engine/start"
             logger.info(f"⚡ [On-Demand Start] Sending remote start for '{engine}' to worker ({target_ip}:50030) (waiting up to {timeout:.0f}s)...")
             
-            # コンテナ起動＋ヘルスチェック完了（最大60秒、実測10〜15秒）を待機できる専用タイムアウトで送出
+            # コンテナ起動＋ヘルスチェック完了 (実測: VOICEVOX 8〜15秒、COEIROINK 34〜70秒) を待機できる専用タイムアウトで送出
             client_to = aiohttp.ClientTimeout(total=timeout, connect=5.0)
             async with aiohttp.ClientSession(timeout=client_to) as temp_session:
                 async with temp_session.post(agent_url, json={"engine": engine}, headers=agent_auth_headers()) as resp:
@@ -554,6 +568,17 @@ class TTSNode:
 
         return False
 
+    def learn_style_ids(self, style_ids: frozenset) -> None:
+        """保有スタイルを記録する。エンジン更新で増えるため、期限が切れたら再び全スタイルを候補に含める"""
+        self._style_ids = style_ids
+        self._style_ids_until = time.time() + STYLE_IDS_TTL_SECONDS
+
+    def supports_style(self, style_id: Optional[int]) -> bool:
+        """指定スタイルを合成できる見込みがあるか (未保有と分かっている場合だけ False)"""
+        if style_id is None or self._style_ids is None or time.time() >= self._style_ids_until:
+            return True
+        return style_id in self._style_ids
+
     def mark_success(self, latency_ms: float = 0.0):
         """リクエスト成功時の状態更新"""
         self.is_healthy = True
@@ -699,6 +724,33 @@ class TTSNode:
         }
 
 
+async def fetch_unsupported_style_ids(session: aiohttp.ClientSession, base_url: str, style_id: int) -> Optional[frozenset]:
+    """合成に失敗したエンジンが指定スタイルを持っていない場合だけ、保有スタイル ID の集合を返す (持っている・確認不能なら None)"""
+    try:
+        async with session.get(f"{base_url}/speakers", timeout=aiohttp.ClientTimeout(total=3.0)) as resp:
+            if resp.status != 200:
+                return None
+            speakers = await resp.json()
+        ids = frozenset(int(st["id"]) for sp in speakers for st in sp.get("styles", []))
+    except Exception:
+        return None
+    return ids if ids and style_id not in ids else None
+
+
+def retry_on_unsupported_style(synthesize):
+    """指定スタイルを持たないノードに当たったら、そのノードを候補から外して別のノードで合成し直す"""
+    @functools.wraps(synthesize)
+    async def wrapper(self, *args, **kwargs):
+        # 未保有と判明したノードは次の acquire_node で候補から外れるため、多くてもノード数で終わる
+        for _ in range(len(self.node_pool.nodes) if self.node_pool else 0):
+            try:
+                return await synthesize(self, *args, **kwargs)
+            except UnsupportedStyleError as e:
+                logger.info(f"ℹ️ [NodePool] {e} 別のノードで合成します。")
+        return await synthesize(self, *args, **kwargs)
+    return wrapper
+
+
 class NodeLease:
     """ノード貸出スコープ管理（非同期コンテキストマネージャー）"""
 
@@ -735,6 +787,9 @@ class NodeLease:
                 self.node.mark_success(latency_ms)
                 if self.text_len > 0:
                     latency_profiler.record_synth(self.node, self.text_len, latency_ms, engine_name=self.pool.engine_name)
+            elif isinstance(exc_val, UnsupportedStyleError):
+                # エンジン自体は正常に応答しているため隔離・障害通知はしない
+                self.node.learn_style_ids(exc_val.style_ids)
             else:
                 if isinstance(exc_val, (aiohttp.ClientError, asyncio.TimeoutError, ConnectionError, TTSConnectionError, TTSError, OSError)):
                     self.node.mark_failed(
@@ -1091,12 +1146,14 @@ class TTSNodePool:
         model_name: Optional[str] = None,
         guild_id: Optional[Any] = None,
         prefer_earliest_finish: bool = False,
-        avoid_nodes: Optional[Set[str]] = None
+        avoid_nodes: Optional[Set[str]] = None,
+        style_id: Optional[int] = None
     ) -> Optional[NodeLease]:
         """
         エンジン毎の動的 4段階 Tier ルーティング (WebUIでエンジン毎に優先順位を設定可能)
         - デフォルト: GPU+RAMDisk -> CPU+RAMDisk -> GPU+SSD -> CPU+SSD
         - avoid_nodes: 同一発話内で別チャンクが割り当て済みのノード (分散ロードバランシング)
+        - style_id: 指定時、そのスタイルを持たないと分かっているノードを除外 (VOICEVOX / SHAREVOX)
         - 全ノードがビジーの場合は空くまで最大 timeout 秒待機
         """
         now_ts = time.time()
@@ -1111,12 +1168,14 @@ class TTSNodePool:
             and n.has_gpu
             and not n.semaphore.locked()
             and n.supports_model(self.engine_name, model_name)
+            and n.supports_style(style_id)
             and (not getattr(n, "exclusive_guild_id", None) or (target_gid_check and target_gid_check == str(n.exclusive_guild_id)))
             for n in self.nodes
         )
         has_any_available_node = any(
             n.is_available
             and n.supports_model(self.engine_name, model_name)
+            and n.supports_style(style_id)
             and (not getattr(n, "exclusive_guild_id", None) or (target_gid_check and target_gid_check == str(n.exclusive_guild_id)))
             for n in self.nodes
         )
@@ -1131,6 +1190,7 @@ class TTSNodePool:
                 and not n.draining
                 and n.is_agent_reachable
                 and n.supports_model(self.engine_name, model_name)
+                and n.supports_style(style_id)
             ):
                 # 既に稼働中ノード（特に空きGPU）がある場合、下位CPUノードは起こさない
                 if not n.has_gpu and (has_idle_gpu_node or has_any_available_node):
@@ -1164,7 +1224,7 @@ class TTSNodePool:
                 if not n.is_available:
                     continue
                 # モデル保有判定（ボランティア機等の未保有モデルへのリクエスト送出を完全防止）
-                if not n.supports_model(self.engine_name, model_name):
+                if not (n.supports_model(self.engine_name, model_name) and n.supports_style(style_id)):
                     continue
                 ex_gid = getattr(n, "exclusive_guild_id", None)
                 if ex_gid:
@@ -1183,7 +1243,7 @@ class TTSNodePool:
                 for n in self.nodes:
                     if not n.enabled or n.draining:
                         continue
-                    if not n.supports_model(self.engine_name, model_name):
+                    if not (n.supports_model(self.engine_name, model_name) and n.supports_style(style_id)):
                         continue
                     ex_gid = getattr(n, "exclusive_guild_id", None)
                     if ex_gid and (not target_gid_str or target_gid_str != str(ex_gid)):

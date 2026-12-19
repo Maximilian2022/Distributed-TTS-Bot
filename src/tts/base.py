@@ -16,6 +16,13 @@ class NothingToSpeakError(TTSError):
     """読み上げ可能な文字が無いテキスト (記号・絵文字・空白のみ等)。無音が正しい結果なのでエラー扱いしない"""
     pass
 
+class UnsupportedStyleError(TTSError):
+    """エンジンは正常だが、指定スタイル (声) を持っていない。版の違うエンジンが混在する更新中に起こるため故障扱いしない"""
+
+    def __init__(self, message: str, style_ids: frozenset):
+        super().__init__(message)
+        self.style_ids = style_ids  # そのエンジンが実際に持つスタイル ID
+
 # 後方互換用エイリアス
 ConnectionError = TTSConnectionError
 
