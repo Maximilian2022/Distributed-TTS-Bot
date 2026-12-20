@@ -7,7 +7,7 @@
 ARG MECARI_COMMIT=8c688b865ea15adec1c7d8a7454d5dee6aa8ea95
 ARG MECARI_MODEL_URL=https://github.com/google/mecari/releases/download/models-20261212/mecari_prons_pitch.bin.xz
 
-FROM gcr.io/google.com/absl-177019/oss-linux-latest@sha256:fd9e2ce179533e027466d47157a7581aec99de5a72b46ac43165a5d58855d3ba AS mecari-builder
+FROM gcr.io/google.com/absl-177019/oss-linux-latest@sha256:a2ef1d5cae4905ccd14ad678858fc5bc2e99e9ad09cd8d208cd72074fbf3e497 AS mecari-builder
 
 ARG MECARI_COMMIT
 ARG MECARI_MODEL_URL
