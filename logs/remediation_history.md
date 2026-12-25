@@ -556,7 +556,7 @@
   1. `src/web/server.py:6284` を同ファイル内他 5 箇所と同じ `peername = request.transport.get_extra_info('peername') if request.transport else None` に統一。
   2. `tests/test_worker_rollout_and_log_fixes.py` に `request.transport=None` でも `AttributeError` にならず 200 応答する回帰テスト `TestWorkerHeartbeatNoneTransport` を追加。
 - **検証**: 一時コンテナ (`madpiero/ttsbot:latest`, `--rm`) で `tests.test_worker_rollout_and_log_fixes` を実行し **10 tests OK**。
-- **本番反映**: 未実施（本番影響を最小化するため、NodePool ルーティング対策等の次改修とまとめて反映予定）。
+- **本番反映**: 2026-12-25 22:25 完了（`./update.sh --build --skip-git` にて下記 NodePool / 名前再プリキャッシュ改修とまとめて反映。`/health` 200 OK、起動エラー 0 件、HA Standby Slave 2 台へのスナップショット配信完了）。
 
 ## 2026-12-25 22:13 NodePool CPU 誤ルーティング対策 (1-A/1-B/1-C) および 設定・辞書変更時の名前再プリキャッシュ
 - **経緯**: 過去 1 週間（2026-12-18〜2026-12-25）のフォールバック 76 件のうち 62 件が 12/23 に集中。調査の結果、(1) モデル切替コールドロードの外れ値で GPU プロファイラが汚染され、フラット比較する `prefer_earliest_finish` が空き GPU より初期値のままの CPU ノードを誤選択し、Speculative キャンセル時に学習されないままループしていたこと、(2) 名前事前キャッシュが VC 入室時のみ発火し、VC 参加中の話者・`strip_name_brackets`・辞書変更後に未キャッシュ＋Azure フォールバックでキャッシュ未保存が連鎖していたことが判明。
@@ -570,5 +570,5 @@
      - `invalidate_author_name_cache()` / `schedule_member_name_precache()`（1.5s デバウンス＋VC 在室確認＋任意のモデルプリウォーム）/ `schedule_guild_vc_name_precache()`（変更語が `display_name` に部分一致する VC メンバーのみ対象）を追加。
      - Web API（`api_set_my_voice`, `api_sync_voice`, `api_admin_update_guild_user_voice`, `api_upsert_my_dict`, `api_delete_my_dict`, `api_add_dict`, `api_delete_dict`, `api_delete_dict_batch`, `api_update_dict`, `api_import_dict`）、Discord コマンド（`VoiceSelectView.select_callback`, `/voice`, `/userdict add/delete`, `/dict add/delete`）、誤読提案承認（`MisreadSuggestionEditModal` / 一括承認）からマルチ Bot 横断で呼び出すよう接続。
 - **検証**: 新規回帰テスト `tests/test_routing_and_name_precache.py`（10 件）を追加。一時コンテナ (`madpiero/ttsbot:latest`, `--rm`) で新規テスト **10 tests OK**、続けて全テストスイート **444 tests OK (34.006s)**。
-- **本番反映**: 未実施（本番反映待ち）。
+- **本番反映**: 2026-12-25 22:25 完了（`./update.sh --build --skip-git`、バックアップ: `data_backup/20261225_222215`）。新コンテナ `ttsbot-app-1` `/health` 200 OK、`bot.is_ready=true`、`database=connected`、`workers=12`（VOICEVOX 4 台 online）、`data/.ha_updating` 解除済み、HA Standby Slave 2 台（`192.168.11.244` / `192.168.11.248`）へ最新コードスナップショット配信完了、起動後の `ERROR` / `Traceback` 0 件。
 
