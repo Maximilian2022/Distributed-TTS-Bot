@@ -202,5 +202,67 @@ class TestCoeiroinkStartWait(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(warmed.count("coeiroink"), 4)
 
 
+class TestWorkerHeartbeatNoneTransport(unittest.IsolatedAsyncioTestCase):
+    async def test_heartbeat_handles_none_transport_without_attribute_error(self):
+        from src.web import server as server_mod
+
+        node = SimpleNamespace(
+            id="worker_test_voicevox",
+            hostname="test-host",
+            url="http://192.168.11.200:50021",
+            specs={},
+            is_healthy=True,
+            engine_running=True,
+            is_direct_reachable=True,
+            unhealthy_until=0.0,
+        )
+        pool = SimpleNamespace(nodes=[node], update_heartbeat=MagicMock(return_value=True))
+        empty_pool = SimpleNamespace(nodes=[], update_heartbeat=MagicMock(return_value=False))
+
+        ws = server_mod.WebServer.__new__(server_mod.WebServer)
+        ws.tts_manager = SimpleNamespace(
+            voicevox_pool=pool,
+            sharevox_pool=empty_pool,
+            coeiroink_pool=empty_pool,
+            resource_manager=None,
+        )
+        ws._verify_worker_or_setup_token = AsyncMock(return_value=(True, None))
+        ws._is_wan_request = MagicMock(return_value=False)
+        ws._verify_worker_direct_reachability = AsyncMock(return_value=True)
+        ws._retire_redundant_ws_tunnel_node = MagicMock()
+        ws._agent_needs_update = MagicMock(return_value=False)
+        ws._is_agent_only_update_stage = MagicMock(return_value=False)
+        ws._compute_coeiroink_model_diff = MagicMock(return_value=([], []))
+        ws._filter_models_for_worker_push = MagicMock(return_value=[])
+        ws._get_master_lan_url = MagicMock(return_value="http://192.168.11.245:8080")
+        ws._idle_policy_payload = AsyncMock(return_value=None)
+        ws.PIGGYBACK_MIN_AGENT_VERSION = "3.12.0"
+        ws.PIGGYBACK_UPDATE_TIMEOUT = 900.0
+        ws._piggyback_cooldown_until = {}
+        ws._syncing_models = set()
+        ws._model_sync_cooldowns = {}
+        ws.workers_metrics_history = {}
+        ws.workers_latest_resources = {}
+
+        request = SimpleNamespace(
+            transport=None,
+            remote=None,
+            json=AsyncMock(return_value={
+                "node_id": "worker_test",
+                "ip": "192.168.11.200",
+                "agent_port": 50030,
+                "agent_version": server_mod.AGENT_VERSION,
+                "engines": {"voicevox": {"running": True, "healthy": True}},
+            }),
+        )
+
+        resp = await ws.api_worker_heartbeat(request)
+        self.assertEqual(resp.status, 200)
+        import json
+        payload = json.loads(resp.text)
+        self.assertTrue(payload["registered"])
+        self.assertEqual(payload["node_id"], "worker_test")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -7,7 +7,7 @@ import asyncio
 import urllib.parse
 from urllib.parse import urlparse
 from pathlib import Path
-from typing import Optional, Dict, Any, List, Tuple
+from typing import Optional, Dict, Any, List, Tuple, Sequence
 from collections import deque
 from dataclasses import asdict
 import aiosqlite
@@ -3055,6 +3055,7 @@ class WebServer:
                 name=f"warmup_{speaker_id}"
             )
 
+        self._trigger_member_name_precache(user["user_id"], guild_id=guild_id, warmup_model=True)
         return web.json_response({"success": True, "voice": updated})
 
     # --- ユーザー個人専用辞書 API (/api/me/dict) ---
@@ -3097,6 +3098,7 @@ class WebServer:
             return web.json_response({"error": "個人辞書の登録上限（200件）に達しています。不要な単語を削除してください。"}, status=400)
         await self.db.add_user_dictionary_word(uid, word, reading)
         purged = await self.cache_manager.purge_by_word(word) if self.cache_manager else 0
+        self._trigger_member_name_precache(uid, guild_id=None, warmup_model=False)
         return web.json_response({"success": True, "word": word, "reading": reading, "purged_cache_count": purged})
 
     async def api_delete_my_dict(self, request: web.Request) -> web.Response:
@@ -3112,6 +3114,7 @@ class WebServer:
         if not deleted:
             return web.json_response({"error": "Word not found"}, status=404)
         purged = await self.cache_manager.purge_by_word(word) if self.cache_manager else 0
+        self._trigger_member_name_precache(uid, guild_id=None, warmup_model=False)
         return web.json_response({"success": True, "word": word, "purged_cache_count": purged})
 
     async def api_get_user_guild_voices(self, request: web.Request) -> web.Response:
@@ -3149,6 +3152,61 @@ class WebServer:
 
         return web.json_response({"guilds": result})
 
+    def _iter_vc_cogs(self) -> List[Any]:
+        """マルチ Bot プール横断で VCHandlerCog を重複なく列挙する"""
+        bots: List[Any] = []
+        pool = getattr(self, "bot_pool", None)
+        if pool and hasattr(pool, "get_all_bots"):
+            bots.extend(pool.get_all_bots() or [])
+        elif pool and hasattr(pool, "bots"):
+            bots.extend(pool.bots.values())
+        if getattr(self, "bot", None) is not None:
+            bots.append(self.bot)
+        cogs: List[Any] = []
+        seen: set = set()
+        for b in bots:
+            if not b or not hasattr(b, "get_cog"):
+                continue
+            cog = b.get_cog("VCHandlerCog")
+            if cog and id(cog) not in seen:
+                seen.add(id(cog))
+                cogs.append(cog)
+        return cogs
+
+    def _trigger_member_name_precache(
+        self,
+        user_id: int,
+        guild_id: Optional[int] = None,
+        warmup_model: bool = True,
+    ) -> None:
+        """VC 参加中メンバーの名前プレフィックス再プリキャッシュを全 Bot 横断で非同期予約する"""
+        try:
+            for cog in self._iter_vc_cogs():
+                if hasattr(cog, "schedule_member_name_precache"):
+                    cog.schedule_member_name_precache(
+                        user_id=user_id,
+                        guild_id=guild_id,
+                        warmup_model=warmup_model,
+                    )
+        except Exception as e:
+            logger.debug(f"Failed to trigger member name precache for user {user_id}: {e}")
+
+    def _trigger_guild_vc_name_precache(
+        self,
+        guild_id: int,
+        changed_words: Optional[Sequence[str]] = None,
+    ) -> None:
+        """サーバー辞書変更に伴う VC 参加中メンバーの名前プレフィックス再プリキャッシュを全 Bot 横断で予約する"""
+        try:
+            for cog in self._iter_vc_cogs():
+                if hasattr(cog, "schedule_guild_vc_name_precache"):
+                    cog.schedule_guild_vc_name_precache(
+                        guild_id=guild_id,
+                        changed_words=changed_words,
+                    )
+        except Exception as e:
+            logger.debug(f"Failed to trigger guild VC name precache for guild {guild_id}: {e}")
+
     async def api_sync_voice(self, request: web.Request) -> web.Response:
         """指定サーバー (from_guild_id) の音声設定を現在のサーバー (to_guild_id) に同期"""
         user = self._require_auth(request)
@@ -3176,6 +3234,7 @@ class WebServer:
         if not updated:
             return web.json_response({"error": "Source guild voice settings not found"}, status=404)
 
+        self._trigger_member_name_precache(user_id, guild_id=to_id, warmup_model=True)
         return web.json_response({"success": True, "voice": updated})
 
     async def api_preview_audio(self, request: web.Request) -> web.Response:
@@ -3546,6 +3605,7 @@ class WebServer:
 
         await self.db.add_dictionary_word(guild.id, word, reading)
         purged = await self.cache_manager.purge_by_word(word)
+        self._trigger_guild_vc_name_precache(guild.id, changed_words=[word])
         return web.json_response({"success": True, "purged_cache_count": purged})
 
     async def api_delete_dict(self, request: web.Request) -> web.Response:
@@ -3563,6 +3623,7 @@ class WebServer:
         deleted = await self.db.delete_dictionary_word(guild.id, word)
         if deleted:
             purged = await self.cache_manager.purge_by_word(word)
+            self._trigger_guild_vc_name_precache(guild.id, changed_words=[word])
             return web.json_response({"success": True, "purged_cache_count": purged})
         return web.json_response({"error": "Word not found"}, status=404)
 
@@ -3585,6 +3646,8 @@ class WebServer:
 
         deleted_count = await self.db.delete_dictionary_words_batch(guild.id, clean_words)
         purged = await self.cache_manager.purge_by_words(clean_words) if deleted_count > 0 else 0
+        if deleted_count > 0:
+            self._trigger_guild_vc_name_precache(guild.id, changed_words=clean_words)
         return web.json_response({
             "success": True,
             "deleted_count": deleted_count,
@@ -3610,6 +3673,7 @@ class WebServer:
         updated = await self.db.update_dictionary_word(guild.id, old_word, new_word, reading)
         if updated:
             purged = await self.cache_manager.purge_by_words([old_word, new_word])
+            self._trigger_guild_vc_name_precache(guild.id, changed_words=[old_word, new_word])
             return web.json_response({"success": True, "purged_cache_count": purged})
         return web.json_response({"error": "Word not found"}, status=404)
 
@@ -4040,6 +4104,8 @@ class WebServer:
 
         imported_count = await self.db.add_dictionary_words_batch(guild.id, cleaned_items)
         purged = await self.cache_manager.purge_by_words([w for w, _ in cleaned_items])
+        if imported_count > 0:
+            self._trigger_guild_vc_name_precache(guild.id, changed_words=[w for w, _ in cleaned_items])
 
         return web.json_response({
             "success": True,
@@ -5579,6 +5645,7 @@ class WebServer:
         )
 
         logger.info(f"Admin updated voice settings for user {target_user_id} in guild {guild.id}: {updated}")
+        self._trigger_member_name_precache(target_user_id, guild_id=guild.id, warmup_model=True)
         return web.json_response({
             "success": True,
             "user_id": str(target_user_id),
@@ -6281,7 +6348,7 @@ class WebServer:
             any_human = rm.is_any_human_in_vc()
 
         # Phase 4: Master主導ピギーバック自動更新 (1台ずつドレイン・更新)
-        peername = request.transport.get_extra_info('peername')
+        peername = request.transport.get_extra_info('peername') if request.transport else None
         peer_ip = peername[0] if peername and isinstance(peername, tuple) else ""
         worker_ip = self._resolve_piggyback_host(node_id, peer_ip, pool_map)
 

@@ -787,6 +787,14 @@ class NodeLease:
                 self.node.mark_success(latency_ms)
                 if self.text_len > 0:
                     latency_profiler.record_synth(self.node, self.text_len, latency_ms, engine_name=self.pool.engine_name)
+            elif exc_type is asyncio.CancelledError:
+                # 投機負け等でキャンセルされても、隔離はせず経過時間を下限観測として控えめに学習する
+                if self.text_len > 0:
+                    updated = latency_profiler.record_synth_lower_bound(
+                        self.node, self.text_len, latency_ms, engine_name=self.pool.engine_name
+                    )
+                    if updated or (self.node.last_latency_ms <= 0.0 and latency_ms > 0.0):
+                        self.node.last_latency_ms = max(self.node.last_latency_ms, latency_ms)
             elif isinstance(exc_val, UnsupportedStyleError):
                 # エンジン自体は正常に応答しているため隔離・障害通知はしない
                 self.node.learn_style_ids(exc_val.style_ids)
@@ -1083,6 +1091,25 @@ class TTSNodePool:
                 return in_ram
         return available
 
+    def _select_earliest_finish_node(
+        self,
+        available: List[TTSNode],
+        text_len: int,
+        model_name: Optional[str] = None,
+    ) -> Optional[TTSNode]:
+        """完了予測最短ノードを選定する (空き GPU がある場合はアイドル CPU より必ず GPU 群を優先)"""
+        cands = self._earliest_finish_candidates(available, model_name)
+        if not cands:
+            return None
+        # 空き GPU が 1 台以上存在するなら、アイドル CPU ノードには絶対に負けないよう GPU 群から最短を選ぶ
+        # (全 GPU がビジーで待ち行列 pending_est_ms が長い高負荷時のみ、従来通り CPU との ETA 比較を許可)
+        idle_gpus = [
+            n for n in cands
+            if n.has_gpu and n.active_count == 0 and n.pending_est_ms <= 0.0 and not n.semaphore.locked()
+        ]
+        pool_cands = [n for n in cands if n.has_gpu] if idle_gpus else cands
+        return min(pool_cands, key=lambda n: (self.predict_eta_ms(n, text_len), n.priority))
+
     def peek_earliest_finish(
         self,
         text_len: int,
@@ -1091,10 +1118,9 @@ class TTSNodePool:
     ) -> Tuple[Optional[TTSNode], float]:
         """完了予測が最短のノードと予測時間 (ms) をロック取得なしで参照 (先頭パーツ計画・Preroll 推定用)"""
         available = self._filter_available_nodes(model_name, guild_id)
-        cands = self._earliest_finish_candidates(available, model_name)
-        if not cands:
+        best = self._select_earliest_finish_node(available, text_len, model_name=model_name)
+        if not best:
             return None, 0.0
-        best = min(cands, key=lambda n: (self.predict_eta_ms(n, text_len), n.priority))
         return best, self.predict_eta_ms(best, text_len)
 
     def _filter_available_nodes(self, model_name: Optional[str], guild_id: Optional[Any]) -> List[TTSNode]:
@@ -1259,10 +1285,12 @@ class TTSNodePool:
                 await asyncio.sleep(0.1)
                 continue
 
-            # 先頭パーツ: 空き枠優先ではなく完了予測最短ノードへ (枠が埋まっていてもそのノードの空きを待つ)
+            # 先頭パーツ: 空き枠優先ではなく完了予測最短ノードへ (空き GPU 優先ガード付き)
             if prefer_earliest_finish:
-                cands = self._earliest_finish_candidates(available, model_name)
-                best = min(cands, key=lambda n: (self.predict_eta_ms(n, text_len), n.priority))
+                best = self._select_earliest_finish_node(available, text_len, model_name=model_name)
+                if not best:
+                    await asyncio.sleep(0.03)
+                    continue
                 try:
                     await asyncio.wait_for(best.semaphore.acquire(), timeout=0.05)
                     best.active_count += 1

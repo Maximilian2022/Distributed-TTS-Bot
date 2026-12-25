@@ -2,7 +2,7 @@ import asyncio
 import os
 import re
 import logging
-from typing import Optional, List, Tuple, Any, Dict
+from typing import Optional, List, Tuple, Any, Dict, Sequence
 
 import discord
 from discord import app_commands
@@ -267,6 +267,18 @@ class VoiceSelectView(discord.ui.View):
             speaker_id=chosen_id,
             guild_id=self.guild_id
         )
+        try:
+            client = interaction.client
+            pool = getattr(client, "bot_pool", None)
+            bots = pool.get_all_bots() if (pool and hasattr(pool, "get_all_bots")) else [client]
+            seen_cogs = set()
+            for b in bots:
+                cog = b.get_cog("VCHandlerCog") if b and hasattr(b, "get_cog") else None
+                if cog and id(cog) not in seen_cogs and hasattr(cog, "schedule_member_name_precache"):
+                    seen_cogs.add(id(cog))
+                    cog.schedule_member_name_precache(self.user_id, guild_id=self.guild_id, warmup_model=True)
+        except Exception as e:
+            logger.debug(f"Failed to trigger member name precache from VoiceSelectView: {e}")
 
         await interaction.response.edit_message(
             content=f"✅ 声質を **{name}** に変更しました！",
@@ -315,6 +327,59 @@ class CommandsCog(commands.Cog):
         self.vc_handler = vc_handler
         self.bot_pool = bot_pool
         self.disaster_service = disaster_service
+
+    def _iter_vc_cogs(self) -> List[Any]:
+        bots: List[Any] = []
+        if self.bot_pool and hasattr(self.bot_pool, "get_all_bots"):
+            bots.extend(self.bot_pool.get_all_bots() or [])
+        elif self.bot_pool and hasattr(self.bot_pool, "bots"):
+            bots.extend(self.bot_pool.bots.values())
+        if getattr(self, "bot", None) is not None:
+            bots.append(self.bot)
+        cogs: List[Any] = []
+        seen: set = set()
+        for b in bots:
+            if not b or not hasattr(b, "get_cog"):
+                continue
+            cog = b.get_cog("VCHandlerCog")
+            if cog and id(cog) not in seen:
+                seen.add(id(cog))
+                cogs.append(cog)
+        if not cogs and getattr(self, "vc_handler", None) is not None:
+            cogs.append(self.vc_handler)
+        return cogs
+
+    def _trigger_member_name_precache(
+        self,
+        user_id: int,
+        guild_id: Optional[int] = None,
+        warmup_model: bool = True,
+    ) -> None:
+        try:
+            for cog in self._iter_vc_cogs():
+                if hasattr(cog, "schedule_member_name_precache"):
+                    cog.schedule_member_name_precache(
+                        user_id=user_id,
+                        guild_id=guild_id,
+                        warmup_model=warmup_model,
+                    )
+        except Exception as e:
+            logger.debug(f"Failed to trigger member name precache for user {user_id}: {e}")
+
+    def _trigger_guild_vc_name_precache(
+        self,
+        guild_id: int,
+        changed_words: Optional[Sequence[str]] = None,
+    ) -> None:
+        try:
+            for cog in self._iter_vc_cogs():
+                if hasattr(cog, "schedule_guild_vc_name_precache"):
+                    cog.schedule_guild_vc_name_precache(
+                        guild_id=guild_id,
+                        changed_words=changed_words,
+                    )
+        except Exception as e:
+            logger.debug(f"Failed to trigger guild VC name precache for guild {guild_id}: {e}")
 
     async def _require_system_admin_perm(self, interaction: discord.Interaction) -> bool:
         """システム最高管理者 (DISCORD_OWNER_USER_ID / ADMIN_USER_IDS / Bot Application Owner) のみ許可"""
@@ -597,6 +662,12 @@ class CommandsCog(commands.Cog):
                 volume=new_volume,
                 guild_id=guild_id
             )
+            if speaker is not None or pitch is not None or speed is not None:
+                self._trigger_member_name_precache(
+                    user_id=user_id,
+                    guild_id=guild_id,
+                    warmup_model=(speaker is not None),
+                )
 
         current_speaker_id = settings["speaker_id"]
         speaker_info = self.config.voices.get(current_speaker_id)
@@ -746,6 +817,7 @@ class CommandsCog(commands.Cog):
 
         await self.db.add_user_dictionary_word(interaction.user.id, w, r)
         purged = await self.cache_manager.purge_by_word(w) if self.cache_manager else 0
+        self._trigger_member_name_precache(interaction.user.id, guild_id=None, warmup_model=False)
         embed = discord.Embed(
             title="👤 マイ個人辞書に登録しました",
             description="他のメンバーの発言には影響せず、**あなたが発言したときだけ**最優先で読み替えられます。",
@@ -769,6 +841,7 @@ class CommandsCog(commands.Cog):
             await interaction.response.send_message(f"⚠️ **「{w}」** はあなたの個人辞書に登録されていません。", ephemeral=True)
             return
         purged = await self.cache_manager.purge_by_word(w) if self.cache_manager else 0
+        self._trigger_member_name_precache(interaction.user.id, guild_id=None, warmup_model=False)
         await interaction.response.send_message(
             f"🗑️ マイ個人辞書から **「{w}」** を削除しました。" + (f"（キャッシュ {purged} 件整理）" if purged else ""),
             ephemeral=True,
@@ -822,6 +895,7 @@ class CommandsCog(commands.Cog):
         await self.db.add_dictionary_word(interaction.guild_id, w, r)
         # 単語辞書更新時は当該単語を含むキャッシュのみを選択的パージ
         purged = await self.cache_manager.purge_by_word(w)
+        self._trigger_guild_vc_name_precache(interaction.guild_id, changed_words=[w])
         dashboard_url = getattr(self.config, "web_dashboard_url", "http://localhost:8088") or "http://localhost:8088"
 
         embed = discord.Embed(
@@ -853,6 +927,7 @@ class CommandsCog(commands.Cog):
         if deleted:
             # 該当単語を含むキャッシュのみを選択的パージ
             purged = await self.cache_manager.purge_by_word(w)
+            self._trigger_guild_vc_name_precache(interaction.guild_id, changed_words=[w])
             embed = discord.Embed(
                 title="🗑️ 辞書削除完了",
                 description=(

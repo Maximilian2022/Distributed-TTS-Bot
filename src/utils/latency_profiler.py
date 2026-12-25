@@ -91,26 +91,95 @@ class NodeLatencyProfile:
         self.last_updated = time.time()
         self.last_synth_ms = 0.0
 
+    def _resolve_prior(self) -> Tuple[float, float]:
+        """エンジン種別・ハードウェア構成に応じた事前分布 (base_ms, ms_per_char) を返す"""
+        eng_priors = ENGINE_INITIAL_PRIORS.get(self.engine_name, ENGINE_INITIAL_PRIORS["VOICEVOX"])
+        if "cloud" in eng_priors:
+            p = eng_priors["cloud"]
+        elif self.has_gpu:
+            g_upper = (self.gpu_name or "").upper()
+            if self.vram_mb >= 16000 or any(k in g_upper for k in ("4090", "4080", "3090", "3080", "7900", "A100", "H100")):
+                p = eng_priors.get("gpu_top", eng_priors.get("cpu", {"base_ms": 100.0, "ms_per_char": 20.0}))
+            elif self.vram_mb >= 8000 or any(k in g_upper for k in ("4070", "3070", "3060", "2080", "1080", "1070", "6800", "6700", "7800", "7700")):
+                p = eng_priors.get("gpu_mid", eng_priors.get("cpu", {"base_ms": 150.0, "ms_per_char": 35.0}))
+            else:
+                p = eng_priors.get("gpu_gen", eng_priors.get("cpu", {"base_ms": 120.0, "ms_per_char": 25.0}))
+        else:
+            p = eng_priors.get("cpu", eng_priors.get("cloud", {"base_ms": 220.0, "ms_per_char": 65.0}))
+        return float(p.get("base_ms", 120.0)), float(p.get("ms_per_char", 25.0))
+
+    def _max_ms_per_char(self, prior_rate: float) -> float:
+        """物理的にあり得る 1 文字あたり処理時間の上限クランプ値"""
+        return max(prior_rate * 4.0, 120.0 if self.has_gpu else 400.0)
+
     def record(self, text_len: int, synth_ms: float) -> None:
-        """推論実績を反映してプロファイルを更新 (適応型EWMA: 指数移動平均)"""
+        """推論実績を反映してプロファイルを更新 (外れ値ガード付き適応型EWMA)"""
         if text_len <= 0 or synth_ms <= 0:
             return
+
+        expected_ms = max(30.0, self.base_latency_ms + text_len * self.ms_per_char)
+        prior_base, prior_rate = self._resolve_prior()
+        prior_est_ms = max(30.0, prior_base + text_len * prior_rate)
+        max_rate = self._max_ms_per_char(prior_rate)
+
+        # コールドロード等の単発スパイクでプロファイルが汚染されるのを防止
+        is_gpu_spike = self.has_gpu and synth_ms >= max(1800.0, expected_ms * 2.5, prior_est_ms * 3.0)
+        is_general_spike = self.sample_count >= 2 and synth_ms >= max(2500.0, expected_ms * 3.0)
+        is_outlier = is_gpu_spike or is_general_spike
 
         self.sample_count += 1
         self.last_synth_ms = synth_ms
         self.last_updated = time.time()
 
+        if is_outlier:
+            eff_synth_ms = min(synth_ms, max(expected_ms * 2.0, prior_est_ms * 2.5))
+            alpha = 0.05
+            instant_rate = min(
+                max_rate,
+                max(3.0, (eff_synth_ms - max(20.0, self.base_latency_ms * 0.5)) / max(1, text_len)),
+            )
+            self.ms_per_char = round(alpha * instant_rate + (1.0 - alpha) * self.ms_per_char, 1)
+            # 外れ値時は短文の base_latency_ms 汚染を避ける
+            return
+
         # サンプル初期 (N < 4) は実測値への収束を早めるため alpha を動的適応 (1回目で100%、2回目で50%等)
         alpha = max(0.25, 1.0 / float(self.sample_count))
 
-        # 1文字あたりの時間 (最小でも 3ms/字)
-        instant_rate = max(3.0, (synth_ms - max(20.0, self.base_latency_ms * 0.5)) / max(1, text_len))
+        # 1文字あたりの時間 (最小 3ms/字、物理上限 max_rate でクランプ)
+        instant_rate = min(
+            max_rate,
+            max(3.0, (synth_ms - max(20.0, self.base_latency_ms * 0.5)) / max(1, text_len)),
+        )
 
         self.ms_per_char = round(alpha * instant_rate + (1.0 - alpha) * self.ms_per_char, 1)
 
         # 基本オーバーヘッドの微調整 (短文の場合に強く影響)
         if text_len <= 5:
             self.base_latency_ms = round(alpha * max(20.0, synth_ms - text_len * self.ms_per_char) + (1.0 - alpha) * self.base_latency_ms, 1)
+
+    def record_lower_bound(self, text_len: int, elapsed_ms: float) -> bool:
+        """
+        キャンセルされたリクエストの経過時間を「少なくともこれ以上かかった」下限観測として控えめに反映。
+        推定値以下の早期キャンセルでは楽観方向へ更新しない。
+        """
+        if text_len <= 0 or elapsed_ms <= 0:
+            return False
+
+        est_ms = self.estimate(text_len)
+        if elapsed_ms <= est_ms:
+            return False
+
+        _, prior_rate = self._resolve_prior()
+        max_rate = self._max_ms_per_char(prior_rate)
+        lb_rate = min(
+            max_rate,
+            max(self.ms_per_char, (elapsed_ms - max(20.0, self.base_latency_ms * 0.5)) / max(1, text_len)),
+        )
+        alpha = 0.15
+        self.ms_per_char = round(alpha * lb_rate + (1.0 - alpha) * self.ms_per_char, 1)
+        self.last_synth_ms = max(self.last_synth_ms, elapsed_ms)
+        self.last_updated = time.time()
+        return True
 
     def _maybe_apply_aging(self) -> None:
         """数時間アクセスのないノードプロファイルを事前基準値(Prior)へ緩やかに回帰 (時間的エージング)"""
@@ -257,6 +326,17 @@ class EngineLatencyProfiler:
             f"📊 [Profiler] Updated {profile.node_id}/{profile.engine_name}: "
             f"{text_len} chars in {synth_ms:.0f}ms -> rate: {profile.ms_per_char:.1f}ms/char (base: {profile.base_latency_ms:.0f}ms)"
         )
+
+    def record_synth_lower_bound(self, node: Any, text_len: int, elapsed_ms: float, engine_name: Optional[str] = None) -> bool:
+        """キャンセルされた推論の経過時間を下限観測として控えめに反映 (更新したか返す)"""
+        profile = self.get_or_create(node, engine_name=engine_name)
+        updated = profile.record_lower_bound(text_len, elapsed_ms)
+        if updated:
+            logger.debug(
+                f"📊 [Profiler] Lower-bound updated {profile.node_id}/{profile.engine_name}: "
+                f"{text_len} chars >= {elapsed_ms:.0f}ms -> rate: {profile.ms_per_char:.1f}ms/char"
+            )
+        return updated
 
     def record_synth_direct(self, engine_name: str, text_len: int, synth_ms: float, node_id: str = "cloud_direct") -> None:
         """クラウドTTSや直接実行エンジン等の実績を記録"""

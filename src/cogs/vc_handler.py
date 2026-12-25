@@ -8,7 +8,7 @@ import time
 import logging
 from dataclasses import dataclass, asdict
 from pathlib import Path
-from typing import Optional, Dict, List, Set, Any, Tuple
+from typing import Optional, Dict, List, Set, Any, Tuple, Sequence
 import discord
 from discord.ext import commands
 
@@ -552,6 +552,7 @@ class VCHandlerCog(commands.Cog):
         # 入室プリウォーム・バッチ集約用ステート (同時多人数入室ストーム対策)
         self._pending_prewarm_members: Dict[int, Set[int]] = {}  # guild_id -> set(member_ids)
         self._prewarm_batch_tasks: Dict[int, asyncio.Task] = {}  # guild_id -> debounce task
+        self._member_name_precache_tasks: Dict[Tuple[int, int], asyncio.Task] = {}  # (guild_id, user_id) -> debounce task
         self._name_cache_semaphore = asyncio.Semaphore(1)  # 発言者名事前キャッシュ合成の直列化 (通常合成への影響ゼロ化)
         self._auto_leave_task: Optional[asyncio.Task] = None
         # 動的サーバーネーム（ニックネーム）管理ステート
@@ -3030,8 +3031,130 @@ class VCHandlerCog(commands.Cog):
         finally:
             self._prewarm_batch_tasks.pop(guild_id, None)
 
+    def invalidate_author_name_cache(self, guild_id: Optional[int] = None, user_id: Optional[int] = None) -> None:
+        """短期の発言者名クリーンキャッシュを即時無効化する"""
+        cache = getattr(self, "_author_name_clean_cache", None)
+        if not cache:
+            return
+        if guild_id is None and user_id is None:
+            cache.clear()
+            return
+        target_keys = [
+            k for k in list(cache.keys())
+            if (guild_id is None or k[0] == guild_id) and (user_id is None or k[1] == user_id)
+        ]
+        for k in target_keys:
+            cache.pop(k, None)
+
+    def schedule_member_name_precache(
+        self,
+        user_id: int,
+        guild_id: Optional[int] = None,
+        delay: float = 1.5,
+        warmup_model: bool = True,
+    ) -> int:
+        """設定変更・個人辞書変更後に VC 参加中メンバーの名前プレフィックスをデバウンス再プリキャッシュする"""
+        self.invalidate_author_name_cache(guild_id=guild_id, user_id=user_id)
+        if not getattr(self, "bot", None):
+            return 0
+        if not hasattr(self, "_member_name_precache_tasks"):
+            self._member_name_precache_tasks = {}
+
+        scheduled = 0
+        for guild in getattr(self.bot, "guilds", []) or []:
+            if guild_id is not None and guild.id != guild_id:
+                continue
+            vc = getattr(guild, "voice_client", None)
+            ch = getattr(vc, "channel", None) if vc else None
+            if not ch:
+                continue
+            member = guild.get_member(user_id)
+            if not member or getattr(member, "bot", False) or member not in getattr(ch, "members", []):
+                continue
+
+            key = (guild.id, user_id)
+            existing = self._member_name_precache_tasks.get(key)
+            if existing and not existing.done():
+                existing.cancel()
+
+            async def _runner(g=guild, uid=user_id, task_key=key, wait_s=delay, do_warmup=warmup_model):
+                current_task = asyncio.current_task()
+                try:
+                    if wait_s > 0:
+                        await asyncio.sleep(wait_s)
+                    vc_now = getattr(g, "voice_client", None)
+                    ch_now = getattr(vc_now, "channel", None) if vc_now else None
+                    if not ch_now:
+                        return
+                    m_now = g.get_member(uid)
+                    if not m_now or getattr(m_now, "bot", False) or m_now not in getattr(ch_now, "members", []):
+                        return
+                    if do_warmup:
+                        rm = getattr(getattr(self, "tts_manager", None), "resource_manager", None)
+                        if rm and hasattr(rm, "prewarm_for_users"):
+                            await rm.prewarm_for_users(g.id, [uid])
+                    await self._cache_member_name_prefix(g, m_now)
+                except asyncio.CancelledError:
+                    pass
+                except Exception as e:
+                    logger.debug(f"Debounced member name precache failed for guild={g.id} user={uid}: {e}")
+                finally:
+                    if self._member_name_precache_tasks.get(task_key) is current_task:
+                        self._member_name_precache_tasks.pop(task_key, None)
+
+            self._member_name_precache_tasks[key] = safe_create_task(
+                _runner(),
+                name=f"reprecache_name_{guild.id}_{user_id}",
+            )
+            scheduled += 1
+        return scheduled
+
+    def schedule_guild_vc_name_precache(
+        self,
+        guild_id: int,
+        changed_words: Optional[Sequence[str]] = None,
+        delay: float = 1.5,
+    ) -> int:
+        """サーバー辞書変更後に、変更語を含む（または全）VC 参加中メンバーの名前プレフィックスを再プリキャッシュする"""
+        self.invalidate_author_name_cache(guild_id=guild_id)
+        if not getattr(self, "bot", None):
+            return 0
+        guild = self.bot.get_guild(guild_id)
+        if not guild:
+            return 0
+        vc = getattr(guild, "voice_client", None)
+        ch = getattr(vc, "channel", None) if vc else None
+        if not ch:
+            return 0
+
+        norm_words: Optional[Set[str]] = None
+        if changed_words is not None:
+            norm_words = {str(w).strip().lower() for w in changed_words if str(w).strip()}
+            if not norm_words:
+                return 0
+
+        scheduled = 0
+        for member in getattr(ch, "members", []) or []:
+            if getattr(member, "bot", False):
+                continue
+            if norm_words is not None:
+                raw_name = str(getattr(member, "display_name", "") or "")
+                stripped_name = _RE_STRIP_NAME_BRACKETS.sub("", raw_name).strip()
+                raw_l = raw_name.lower()
+                stripped_l = stripped_name.lower()
+                if not any(w in raw_l or w in stripped_l for w in norm_words):
+                    continue
+            scheduled += self.schedule_member_name_precache(
+                member.id,
+                guild_id=guild_id,
+                delay=delay,
+                warmup_model=False,
+            )
+        return scheduled
+
     async def _cache_member_name_prefix(self, guild: discord.Guild, member: discord.Member) -> None:
         """発言者名（「〇〇さん、」）のキャッシュ生成（セマフォで直列化し、通常合成への影響を最小化）"""
+        self.invalidate_author_name_cache(guild_id=guild.id, user_id=member.id)
         async with self._name_cache_semaphore:
             try:
                 available_speaker_ids = list(self.config.voices.keys())
@@ -3092,6 +3215,11 @@ class VCHandlerCog(commands.Cog):
                         logger.debug(f"[Pre-warm] Name prefix '{name_prefix}' already in cache for {member.display_name}")
                         return
 
+                    is_local = (
+                        self.tts_manager._is_local_provider(provider)
+                        if hasattr(self.tts_manager, "_is_local_provider")
+                        else str(provider).lower() in ("voicevox", "sharevox", "coeiroink")
+                    )
                     await asyncio.wait_for(
                         self.tts_manager.get_audio_path(
                             user_id=member.id,
@@ -3101,12 +3229,13 @@ class VCHandlerCog(commands.Cog):
                             text=name_prefix,
                             local_tts_kanji_reading=local_kanji,
                             guild_id=guild.id,
+                            local_only=is_local,
                         ),
-                        timeout=5.0
+                        timeout=12.0
                     )
                     logger.info(f"✨ [Pre-warm] Cached author prefix for '{member.display_name}': '{name_prefix}' ({spk_id})")
             except asyncio.TimeoutError:
-                logger.debug(f"[Pre-warm] Name cache timed out (5s) for member {member.id} ({member.display_name}), skipping pre-warm")
+                logger.debug(f"[Pre-warm] Name cache timed out (12s) for member {member.id} ({member.display_name}), skipping pre-warm")
             except Exception as e:
                 logger.debug(f"Pre-warm name cache failed for member {member.id}: {e}")
 
@@ -3991,6 +4120,8 @@ class MisreadSuggestionEditModal(discord.ui.Modal, title="読み方を編集し�
                 await self.cog.db.add_dictionary_word(self.guild_id, word, new_reading)
 
             purged = await self.cog.cache_manager.purge_by_word(word) if self.cog.cache_manager else 0
+            if hasattr(self.cog, "schedule_guild_vc_name_precache"):
+                self.cog.schedule_guild_vc_name_precache(self.guild_id, changed_words=[word])
             self.entry["reading"] = new_reading
             self.entry["status"] = "approved"
             await self.approval_view.refresh_message(
@@ -4204,6 +4335,8 @@ class MisreadSuggestionApprovalView(discord.ui.View):
             entry["status"] = "approved"
             registered_words.append(word)
 
+        if registered_words and hasattr(self.cog, "schedule_guild_vc_name_precache"):
+            self.cog.schedule_guild_vc_name_precache(self.guild_id, changed_words=registered_words)
         self.last_note = (
             f"✅ {len(registered_words)}件を辞書登録し、音声キャッシュ {total_purged}件を削除しました"
             f" (操作: {interaction.user.display_name})。"

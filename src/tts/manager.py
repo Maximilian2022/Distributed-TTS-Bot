@@ -1995,6 +1995,7 @@ class TTSManager:
         speculative_timeout: Optional[float] = None,
         local_tts_kanji_reading: bool = True,
         guild_id: Optional[Any] = None,
+        local_only: bool = False,
     ) -> Path:
         """
         スマートパーツ分割・並列合成・ゼロ遅延WAV結合による音声ファイル取得。
@@ -2064,6 +2065,7 @@ class TTSManager:
                 local_tts_kanji_reading=local_tts_kanji_reading,
                 pre_resolved_local_text=full_cache_text if is_local else None,
                 guild_id=guild_id,
+                local_only=local_only,
             )
             worker_lbl = self._get_worker_label_for_provider(used_provider)
             is_fb_single = (used_provider != provider)
@@ -2155,6 +2157,7 @@ class TTSManager:
                     local_tts_kanji_reading=local_tts_kanji_reading,
                     pre_resolved_local_text=resolved_chunk_texts[i] if is_local else None,
                     guild_id=guild_id,
+                    local_only=local_only,
                 )
                 for i in missed_indices
             ]
