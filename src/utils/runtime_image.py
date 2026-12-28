@@ -3,7 +3,7 @@ Docker イメージ (Python ランタイム・依存ライブラリ) の識別�
 
 ソースコード (/app/src) は Master から自動同期されるが、Python 本体やライブラリはイメージに焼き込まれているため、
 Slave は Master と同じイメージを取得し直さない限り古いランタイムのまま残る。
-イメージ構築時に Dockerfile と requirements.txt から「ランタイム指紋」を計算して /app/.runtime_fingerprint に保存し、
+イメージ構築時に Dockerfile と requirements.txt / requirements-optional.txt から「ランタイム指紋」を計算して /app/.runtime_fingerprint に保存し、
 Master と Slave で指紋を比べてイメージの更新要否を判定する。
 """
 import functools

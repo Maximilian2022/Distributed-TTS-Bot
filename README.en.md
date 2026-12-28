@@ -3,7 +3,7 @@
 <div align="center">
 
 ![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)
-![Python](https://img.shields.io/badge/Python-3.10%2B-blue.svg)
+![Python](https://img.shields.io/badge/Python-3.15-blue.svg)
 ![Docker](https://img.shields.io/badge/Docker-Ready-2496ED.svg)
 ![Discord](https://img.shields.io/badge/Discord-pycord-5865F2.svg)
 
@@ -85,6 +85,11 @@ Automatically profiles connected worker hardware specs (GPU presence, RAMDisk re
 
 ### 6. 🎛️ Comprehensive Web Management Dashboard
 - Built-in responsive WebUI for guild settings, custom user dictionaries, live metrics, multi-bot pool scaling (Bots #1–#10), and one-click copyable worker setup commands.
+
+### 8. ⚡ Modal Serverless GPU Integration & Measured-Speed Routing
+- **Scale-to-Zero Co-located GPU Workers**: Connects with user/admin Modal accounts to auto-deploy VOICEVOX / COEIROINK / optional SHAREVOX into a single GPU-snapshot-enabled container (`\$0` when idle) with a monthly budget breaker (default `\$28`), 30-min hybrid Billing API sync, free `/tmp` NVMe caching, and RAM-Guard.
+- **Measured-Speed GPU Routing**: Ranks GPU workers by recent median synthesis latency per text-length bucket, falling back to hardware power scores when samples are insufficient.
+- **COEIROINK v2.15.1 CUDA 12.8 / Python 3.15**: Runs on Python 3.15 and CUDA 12.8 with compatibility guards for legacy Pascal GPUs.
 
 ### 7. 🚫 Robust NG Words & Streamer Incident Prevention (Moderation)
 - **Real-Time Masking**: Instantly masks abusive, offensive, or sensitive terms into `＊＊＊` within milliseconds before synthesis.

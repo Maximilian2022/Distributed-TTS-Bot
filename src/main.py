@@ -463,16 +463,25 @@ async def main():
         except Exception as e:
             logging.debug(f"Background preview pre-caching exception: {e}")
 
+    active_bg_tasks = []
+    active_bg_started = False
+
     def start_active_background_tasks():
-        """Active昇格時または通常起動時にバックグラウンド監視・事前ウォームタスクを開始"""
+        """Active昇格時または通常起動時にバックグラウンド監視・事前ウォームタスクを開始 (二重起動防止)"""
+        nonlocal active_bg_started
+        if active_bg_started:
+            return
+        active_bg_started = True
         resource_manager.set_standby_mode(False)
         resource_manager.start_idle_monitor()
         # Modal ワーカーの中断復旧とプール復元 (待機系で行うと稼働系の作業中の状態を壊すため、稼働系になってから)
-        safe_create_task(web_server.restore_modal_workers_to_pool(), name="restore_modal_workers")
-        safe_create_task(broadcast_pinned_models_to_workers(), name="broadcast_pinned_models_to_workers")
-        safe_create_task(delayed_precache_previews(), name="delayed_precache_previews")
-        safe_create_task(tts_manager.start_heartbeat_monitor(), name="tts_heartbeat_monitor")
-        safe_create_task(web_server.start_modal_billing_sync_loop(interval_seconds=1800.0), name="modal_billing_sync_loop")
+        active_bg_tasks.extend([
+            safe_create_task(web_server.restore_modal_workers_to_pool(), name="restore_modal_workers"),
+            safe_create_task(broadcast_pinned_models_to_workers(), name="broadcast_pinned_models_to_workers"),
+            safe_create_task(delayed_precache_previews(), name="delayed_precache_previews"),
+            safe_create_task(tts_manager.start_heartbeat_monitor(), name="tts_heartbeat_monitor"),
+            safe_create_task(web_server.start_modal_billing_sync_loop(interval_seconds=1800.0), name="modal_billing_sync_loop"),
+        ])
 
     # ローカルTTSエンジン（VOICEVOX / SHAREVOX / COEIROINK）の話者・スタイルを動的取得して config.voices に登録
     for engine_name, init_fn in [
@@ -507,8 +516,22 @@ async def main():
 
     loop.set_exception_handler(loop_exception_handler)
 
+    shutdown_started = False
+
     async def shutdown_all():
+        nonlocal shutdown_started
+        if shutdown_started:
+            return
+        shutdown_started = True
         logging.info("Received termination signal. Closing all bots and services safely...")
+        # 0. Active バックグラウンドタスクのキャンセルと回収
+        pending_bg = [t for t in active_bg_tasks if t and not t.done()]
+        for t in pending_bg:
+            t.cancel()
+        if pending_bg:
+            await asyncio.gather(*pending_bg, return_exceptions=True)
+        active_bg_tasks.clear()
+
         # 1. WebServer の停止
         try:
             await web_server.stop()
@@ -724,7 +747,9 @@ async def main():
         except Exception as e:
             logging.warning(f"Failed to reload credentials on active promotion: {e}")
 
-        # Active昇格: スタンバイ解除とバックグラウンドタスク群を開始
+        # Active昇格: 同期済みディスク状態ファイルの再読込 + スタンバイ解除とバックグラウンドタスク群を開始
+        if hasattr(web_server, "reload_state_files_from_disk"):
+            web_server.reload_state_files_from_disk()
         start_active_background_tasks()
 
         logging.info("🚀 [STANDBY MODE -> ACTIVE] Promoting to active! Connecting all bots to Discord Gateway...")

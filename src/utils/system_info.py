@@ -94,11 +94,10 @@ def get_local_ip_candidates() -> List[str]:
     # 2. 外向きダミーUDP接続による主インターフェースIP検出
     for target in [("8.8.8.8", 80), ("1.1.1.1", 80), ("10.255.255.255", 1)]:
         try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            s.settimeout(1.0)
-            s.connect(target)
-            ip = s.getsockname()[0]
-            s.close()
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.settimeout(1.0)
+                s.connect(target)
+                ip = s.getsockname()[0]
             if ip and not ip.startswith("127.") and not ip.startswith("169.254."):
                 candidates.add(ip)
         except Exception:

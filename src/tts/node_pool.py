@@ -424,33 +424,33 @@ class TTSNode:
             logger.info(f"⚡ [On-Demand Start] Sending remote start for '{engine}' to worker ({target_ip}:50030) (waiting up to {timeout:.0f}s)...")
             
             # コンテナ起動＋ヘルスチェック完了 (実測: VOICEVOX 8〜15秒、COEIROINK 34〜70秒) を待機できる専用タイムアウトで送出
+            temp_session = await self._get_agent_session()
             client_to = aiohttp.ClientTimeout(total=timeout, connect=5.0)
-            async with aiohttp.ClientSession(timeout=client_to) as temp_session:
-                async with temp_session.post(agent_url, json={"engine": engine}, headers=agent_auth_headers()) as resp:
-                    if resp.status == 200:
-                        body_ok = True
-                        try:
-                            data = await resp.json(content_type=None)
-                            if isinstance(data, dict) and data.get("success") is False:
-                                body_ok = False
-                                logger.warning(
-                                    f"⚠️ [On-Demand Start] Worker ({target_ip}) reported failure for '{engine}': "
-                                    f"{data.get('error') or data}"
-                                )
-                        except Exception:
-                            pass
-                        if not body_ok:
-                            return False
-                        logger.info(f"✨ [On-Demand Start] Successfully woke engine '{engine}' on worker ({target_ip})")
-                        self.is_healthy = True
-                        self.engine_running = True
-                        self.specs["engine_running"] = True
-                        self.specs["engine_healthy"] = True
-                        self.unhealthy_until = 0.0
-                        return True
-                    else:
-                        err_text = await resp.text()
-                        logger.warning(f"⚠️ [On-Demand Start] Worker ({target_ip}) returned HTTP {resp.status} for '{engine}': {err_text}")
+            async with temp_session.post(agent_url, json={"engine": engine}, headers=agent_auth_headers(), timeout=client_to) as resp:
+                if resp.status == 200:
+                    body_ok = True
+                    try:
+                        data = await resp.json(content_type=None)
+                        if isinstance(data, dict) and data.get("success") is False:
+                            body_ok = False
+                            logger.warning(
+                                f"⚠️ [On-Demand Start] Worker ({target_ip}) reported failure for '{engine}': "
+                                f"{data.get('error') or data}"
+                            )
+                    except Exception:
+                        pass
+                    if not body_ok:
+                        return False
+                    logger.info(f"✨ [On-Demand Start] Successfully woke engine '{engine}' on worker ({target_ip})")
+                    self.is_healthy = True
+                    self.engine_running = True
+                    self.specs["engine_running"] = True
+                    self.specs["engine_healthy"] = True
+                    self.unhealthy_until = 0.0
+                    return True
+                else:
+                    err_text = await resp.text()
+                    logger.warning(f"⚠️ [On-Demand Start] Worker ({target_ip}) returned HTTP {resp.status} for '{engine}': {err_text}")
         except Exception as e:
             logger.warning(f"Could not remote-start engine on worker {self.id} ({self.url}): {type(e).__name__}: {e}")
         return False
@@ -1044,15 +1044,46 @@ class TTSNodePool:
             for n in self.nodes
         )
 
-    def kick_cold_nodes(self, guild_id: Optional[Any] = None, model_name: Optional[str] = None) -> bool:
+    def has_active_non_modal_gpu_node(self, guild_id: Optional[Any] = None, model_name: Optional[str] = None) -> bool:
+        """Master ローカル GPU を含む、このギルドがすぐ使える非 Modal GPU ノードが存在するか判定"""
+        return any(
+            is_node_accessible(n, guild_id)
+            and not is_cold_node(n)
+            and not getattr(n, "is_modal", False)
+            and n.has_gpu
+            and n.supports_model(self.engine_name, model_name)
+            for n in self.nodes
+        )
+
+    def kick_cold_nodes(
+        self,
+        guild_id: Optional[Any] = None,
+        model_name: Optional[str] = None,
+        style_id: Optional[int] = None,
+    ) -> bool:
         """すぐ使える GPU が埋まっているとき、未起動のサーバーレスを 1 台だけ裏で起動し始める"""
-        for n in self.nodes:
-            if (
-                is_cold_node(n)
-                and is_node_accessible(n, guild_id)
-                and n.supports_model(self.engine_name, model_name)
-            ):
-                return bool(n.kick_cold_start(f"{self.engine_name} の空き GPU なし"))
+        target_gid_str = str(guild_id).strip() if guild_id is not None else None
+        cold_cands = [
+            n for n in self.nodes
+            if is_cold_node(n)
+            and is_node_accessible(n, guild_id)
+            and n.supports_model(self.engine_name, model_name)
+            and n.supports_style(style_id)
+        ]
+        if not cold_cands:
+            return False
+        # 専用ノード -> primary_gpu -> burst_only の順で優先起動
+        cold_cands.sort(
+            key=lambda n: (
+                0 if (target_gid_str and str(getattr(n, "exclusive_guild_id", "") or "") == target_gid_str) else 1,
+                0 if getattr(n, "routing_mode", "burst_only") == "primary_gpu" else 1,
+                int(getattr(n, "priority", 50)),
+                str(getattr(n, "id", "")),
+            )
+        )
+        for n in cold_cands:
+            if n.kick_cold_start(f"{self.engine_name} の空き GPU なし"):
+                return True
         return False
 
     @staticmethod
@@ -1139,7 +1170,7 @@ class TTSNodePool:
                 break
             await asyncio.sleep(0.25)
 
-        ready = any(n.is_available for n in self.nodes)
+        ready = pool_has_ready_node(self, engine=self.engine_name)
         if not ready:
             logger.warning(f"⚠️ [NodePool] Wake-up for '{self.engine_name}' did not bring any node online within {timeout:.1f}s.")
         return ready
@@ -1204,9 +1235,9 @@ class TTSNodePool:
             engine_name=self.engine_name,
         ) or {}
 
-        def modal_pack_key(node: TTSNode) -> Tuple[Any, ...]:
+        def modal_pack_key(node: TTSNode) -> Tuple[int, int, int, int, int, int, str]:
             """
-            GPU バケット整列キー:
+            GPU バケット整列キー (全ノードで 7 要素・同型タプルに統一し TypeError と優先順位逆転を根絶):
             1. burst_only Modal は自宅GPU / primary_gpu Modal の空きを使い切ってから
             2. 非 Modal GPU は avoid_nodes・負荷・実測の速さ (実測がそろわないか差が小さければパワースコア) の順
             3. 複数 Modal 間はパッキング割り当て (ウォーム中優先 -> 空き枠あり -> 少ない方へ詰める)
@@ -1215,10 +1246,26 @@ class TTSNodePool:
                 burst_rank = is_modal_burst(node)
                 warm_rank = 0 if getattr(node, "is_warm", False) else 1
                 has_free_slot = 0 if node.active_count < node.max_concurrent else 1
-                return (burst_rank, warm_rank, has_free_slot, node.active_count, node.priority, node.id)
+                return (
+                    int(burst_rank),
+                    1,
+                    int(warm_rank),
+                    int(has_free_slot),
+                    int(node.active_count),
+                    int(node.priority),
+                    str(node.id),
+                )
             score = latency_profiler.get_or_create(node, engine_name=self.engine_name).gpu_power_score
             score_key = int(-score * 100) if (is_longest_chunk or text_len >= long_threshold) else int(score * 100)
-            return (0, is_avoided(node), node.active_count, measured_ranks.get(str(node.id), 0), score_key, node.priority, f"{node.last_latency_ms:012.2f}_{node.id}")
+            return (
+                0,
+                0,
+                int(is_avoided(node)),
+                int(node.active_count),
+                int(measured_ranks.get(str(node.id), 0)),
+                int(score_key),
+                f"{int(node.priority):06d}_{node.last_latency_ms:012.2f}_{node.id}",
+            )
 
         gpu_sort_key = modal_pack_key
 
@@ -1241,6 +1288,31 @@ class TTSNodePool:
         ordered_nodes: List[TTSNode] = []
         for tier_key in current_order:
             ordered_nodes.extend(buckets.get(tier_key, []))
+
+        # primary_gpu モードの Modal GPU (gpu_ssd) がデフォルト Tier 順で cpu_ram より後ろに沈まないよう繰り上げ
+        if (
+            buckets.get("cpu_ram")
+            and "cpu_ram" in current_order
+            and "gpu_ssd" in current_order
+            and current_order.index("cpu_ram") < current_order.index("gpu_ssd")
+        ):
+            primary_modals = [
+                n for n in buckets.get("gpu_ssd", [])
+                if getattr(n, "is_modal", False) and getattr(n, "routing_mode", "burst_only") == "primary_gpu"
+            ]
+            if primary_modals:
+                primary_set = set(id(n) for n in primary_modals)
+                rebuilt: List[TTSNode] = []
+                inserted = False
+                cpu_ram_set = set(id(n) for n in buckets["cpu_ram"])
+                for n in ordered_nodes:
+                    if id(n) in primary_set:
+                        continue
+                    if not inserted and id(n) in cpu_ram_set:
+                        rebuilt.extend(primary_modals)
+                        inserted = True
+                    rebuilt.append(n)
+                ordered_nodes = rebuilt
 
         # 自宅 GPU が全ビジー/停止中で burst_only Modal が利用可能なら、
         # 満杯ビジーな自宅 GPU や自宅 CPU より空いている Modal を優先する
@@ -1277,8 +1349,15 @@ class TTSNodePool:
             in_ram = [n for n in available if n.has_model_in_ram(model_name)]
             if in_ram:
                 if all(n.semaphore.locked() for n in in_ram):
-                    # RAM 保持ノードが満杯のときは、起動済みサーバーレスへのあふれも候補に含める
-                    return in_ram + [n for n in available if getattr(n, "is_modal", False) and not is_cold_node(n) and n not in in_ram]
+                    # RAM 保持ノードが満杯のときは、非 Modal GPU(SSD) および起動済みサーバーレスへのあふれも候補に含める
+                    return in_ram + [
+                        n for n in available
+                        if n not in in_ram
+                        and (
+                            (n.has_gpu and not getattr(n, "is_modal", False))
+                            or (getattr(n, "is_modal", False) and not is_cold_node(n))
+                        )
+                    ]
                 return in_ram
         return available
 
@@ -1321,15 +1400,18 @@ class TTSNodePool:
         if other_free_gpus:
             return min(other_free_gpus, key=lambda n: (self.predict_eta_ms(n, text_len), n.priority))
         if available_modals:
-            return min(
-                available_modals,
-                key=lambda n: (
-                    0 if getattr(n, "is_warm", False) else 1,
-                    n.active_count,
-                    n.priority,
-                    n.id,
-                ),
-            )
+            # コールド起動待ちが ETA を大きく悪化させる場合は自宅 CPU の方も候補に残す
+            warm_modals = [n for n in available_modals if not is_cold_node(n)]
+            if warm_modals:
+                return min(
+                    warm_modals,
+                    key=lambda n: (
+                        0 if getattr(n, "routing_mode", "burst_only") == "primary_gpu" else 1,
+                        n.active_count,
+                        n.priority,
+                        n.id,
+                    ),
+                )
 
         # 3. 従来の全候補 ETA 比較 (burst_only Modal しかない/全ビジー時は自宅 GPU 群を優先)
         idle_gpus = [
@@ -1421,6 +1503,7 @@ class TTSNodePool:
         has_idle_gpu_node = any(
             n.is_available
             and is_node_allowed_now(n)
+            and not is_cold_node(n)
             and n.has_gpu
             and not n.semaphore.locked()
             and n.supports_model(self.engine_name, model_name)
@@ -1430,15 +1513,18 @@ class TTSNodePool:
         )
         has_any_available_node = any(
             n.is_available
-            and is_node_allowed_now(n)
+            and is_node_accessible(n, guild_id)
+            and not is_cold_node(n)
             and n.supports_model(self.engine_name, model_name)
             and n.supports_style(style_id)
-            and (not getattr(n, "exclusive_guild_id", None) or (target_gid_check and target_gid_check == str(n.exclusive_guild_id)))
             for n in self.nodes
         )
 
         candidates_to_start = []
         for n in self.nodes:
+            ex_gid = getattr(n, "exclusive_guild_id", None)
+            if ex_gid and (not target_gid_check or target_gid_check != str(ex_gid)):
+                continue
             if (
                 n.enabled
                 and not getattr(n, "is_ws", False)
@@ -1494,10 +1580,10 @@ class TTSNodePool:
 
             available = self._exclude_cold_nodes(filtered_nodes)
             if len(available) < len(filtered_nodes) and not any(
-                n.has_gpu and not n.semaphore.locked() for n in available
+                n.has_gpu and not is_cold_node(n) and not n.semaphore.locked() for n in available
             ):
-                # あふれ始めたので裏で起動し、起動済みになった要求から使う
-                self.kick_cold_nodes(guild_id, model_name)
+                # あふれ始めたときは裏で /ping 起動 (180s 待機) を開始
+                self.kick_cold_nodes(guild_id, model_name, style_id=style_id)
             if not available:
                 # 起動試行中またはタイムアウト内にクールダウン復帰する条件一致ノードが1台も無ければ無駄に待たず即座にフォールバック
                 deadline_ts = start + timeout

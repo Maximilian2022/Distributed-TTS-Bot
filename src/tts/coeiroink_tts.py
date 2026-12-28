@@ -13,9 +13,12 @@ logger = logging.getLogger(__name__)
 def build_coeiroink_warmup_payload(voice_name: str, text: str = "っ") -> Optional[Dict[str, Any]]:
     """
     COEIROINK のウォームアップ / 事前ロード用ダミー推論 payload を生成
-    voice_name: 例 "speakerUuid_styleId"
+    voice_name: 例 "speakerUuid_styleId" または "ci_speakerUuid_styleId"
     """
-    parts = str(voice_name).split("_")
+    raw = str(voice_name or "").strip()
+    if raw.startswith("ci_"):
+        raw = raw[3:]
+    parts = raw.split("_")
     if len(parts) < 2:
         return None
     spk_uuid = parts[0]
@@ -179,19 +182,23 @@ class CoeiroinkTTSClient(BaseTTSClient):
             return None
         target_url: Optional[str] = None
         if self.node_pool:
+            gid_str = str(guild_id) if guild_id is not None else None
             candidates = [
                 n for n in getattr(self.node_pool, "nodes", [])
                 if getattr(n, "is_available", False)
                 and not getattr(n, "is_ws", False)
                 and not getattr(n, "is_modal", False)
                 and getattr(n, "url", "")
+                and (
+                    not getattr(n, "exclusive_guild_id", None)
+                    or (gid_str is not None and str(getattr(n, "exclusive_guild_id")) == gid_str)
+                )
             ]
             if not candidates:
                 return None
-            gid_str = str(guild_id) if guild_id is not None else None
             candidates.sort(
                 key=lambda n: (
-                    0 if (gid_str and getattr(n, "exclusive_guild_id", None) == gid_str) else 1,
+                    0 if (gid_str and str(getattr(n, "exclusive_guild_id", "") or "") == gid_str) else 1,
                     0 if getattr(n, "has_gpu", False) else 1,
                     getattr(n, "priority", 50),
                 )

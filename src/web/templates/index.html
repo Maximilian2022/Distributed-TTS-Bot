@@ -822,6 +822,10 @@
                         <input type="checkbox" id="modal-input-allow-background">
                         試聴・事前生成にも使う (課金が増えます・既定はオフ)
                       </label>
+                      <label id="modal-input-admin-wrap" hidden style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;">
+                        <input type="checkbox" id="modal-input-is-admin-worker" checked>
+                        管理者ノードとして登録 (オフにするとボランティア表記)
+                      </label>
                     </div>
                     <div style="display:flex;gap:8px;flex-wrap:wrap;">
                       <button type="button" id="modal-btn-verify" class="btn btn-secondary btn-sm">🔍 接続テスト</button>
@@ -2780,7 +2784,7 @@
                   </div>
                   <div style="display:flex;align-items:center;gap:12px;">
                     <label style="font-size:12px;color:var(--text-muted);display:flex;align-items:center;gap:6px;cursor:pointer;">
-                      <input type="checkbox" onchange="toggleLogAutoRefresh(this)"> 3秒ごとに自動更新
+                      <input type="checkbox" id="log-auto-refresh-check" onchange="toggleLogAutoRefresh(this)"> 3秒ごとに自動更新
                     </label>
                     <button type="button" class="btn btn-secondary btn-sm" onclick="loadLogs()">再読み込み</button>
                   </div>
@@ -3286,9 +3290,9 @@
         showToast("キャッシュをバイパスして最新バージョンを読み込みます...", "info");
       }
       setTimeout(() => {
-        const u = new URL(windolocation.href);
-        u.searchParams.set("nocache", Date.
-          window.location.href = u.toString();
+        const u = new URL(window.location.href);
+        u.searchParams.set("nocache", Date.now());
+        window.location.href = u.toString();
       }, 250);
     }
   </script>

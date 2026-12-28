@@ -217,6 +217,8 @@ class WebServer:
         self.ha_slave_delivered_cache_sync_nodes: Dict[str, float] = {}
         self._code_hash_cache = None
         self._code_hash_cache_time = 0.0
+        self._ha_snapshot_lock = asyncio.Lock()
+        self._ha_snapshot_cache: Dict[str, Any] = {}
         self._syncing_models: set = set()
         self._model_sync_cooldowns: Dict[str, float] = {}
         # WAN (Cloudflare Tunnel 100MB 上限) 越しのモデル分割アップロード: upload_id -> 状態
@@ -436,6 +438,8 @@ class WebServer:
         """
         Discord ユーザーを取得。内部キャッシュ ➔ Botキャッシュ ➔ fetch_user の順で探索。
         """
+        if not self.bot:
+            return None
         u = self.bot.get_user(user_id)
         if u:
             return u
@@ -944,40 +948,41 @@ class WebServer:
         )
         # 外部 Webhook 受付は Cookie ではなく Bearer トークンで認証するため CSRF の対象外 (スクリプトは Origin を送らない)
         is_webhook_token_call = path.startswith("/api/webhook/") and bool(request.headers.get("Authorization"))
-        if (is_wan and request.method in ("POST", "PUT", "PATCH", "DELETE") and path.startswith("/api/")
+        if (request.method in ("POST", "PUT", "PATCH", "DELETE") and path.startswith("/api/")
                 and not is_machine_worker_api and not is_ha_secret_call and not is_webhook_token_call):
             origin = request.headers.get("Origin") or ""
             referer = request.headers.get("Referer") or ""
-            allowed_hosts = set()
-            req_host = (request.host.split(":")[0] if request.host else "").lower()
-            if req_host:
-                allowed_hosts.add(req_host)
-            dash_url = getattr(self.config, "web_dashboard_url", "")
-            if dash_url:
-                try:
-                    d_host = urlparse(dash_url).hostname
-                    if d_host and d_host.lower() not in ("localhost", "127.0.0.1"):
-                        allowed_hosts.add(d_host.lower())
-                except Exception:
-                    pass
-
-            valid_csrf = False
-            for check_url in (origin, referer):
-                if check_url:
+            if is_wan or origin or referer:
+                allowed_hosts = set()
+                req_host = (request.host.split(":")[0] if request.host else "").lower()
+                if req_host:
+                    allowed_hosts.add(req_host)
+                dash_url = getattr(self.config, "web_dashboard_url", "")
+                if dash_url:
                     try:
-                        p_host = urlparse(check_url).hostname
-                        if p_host and p_host.lower() in allowed_hosts:
-                            valid_csrf = True
-                            break
+                        d_host = urlparse(dash_url).hostname
+                        if d_host and d_host.lower() not in ("localhost", "127.0.0.1"):
+                            allowed_hosts.add(d_host.lower())
                     except Exception:
                         pass
 
-            if not (origin or referer):
-                logger.warning(f"🚫 [CSRF] Blocked WAN request missing Origin and Referer headers to '{path}'")
-                return web.json_response({"error": "Missing Origin or Referer header for cross-site verification."}, status=403)
-            elif not valid_csrf:
-                logger.warning(f"🚫 [CSRF] Blocked cross-origin request to '{path}' from Origin='{origin}', Referer='{referer}'")
-                return web.json_response({"error": "Cross-Origin request forbidden."}, status=403)
+                valid_csrf = False
+                for check_url in (origin, referer):
+                    if check_url:
+                        try:
+                            p_host = urlparse(check_url).hostname
+                            if p_host and p_host.lower() in allowed_hosts:
+                                valid_csrf = True
+                                break
+                        except Exception:
+                            pass
+
+                if is_wan and not (origin or referer):
+                    logger.warning(f"🚫 [CSRF] Blocked WAN request missing Origin and Referer headers to '{path}'")
+                    return web.json_response({"error": "Missing Origin or Referer header for cross-site verification."}, status=403)
+                elif (origin or referer) and not valid_csrf:
+                    logger.warning(f"🚫 [CSRF] Blocked cross-origin request to '{path}' from Origin='{origin}', Referer='{referer}'")
+                    return web.json_response({"error": "Cross-Origin request forbidden."}, status=403)
 
         # 3. レート制限ミドルウェア
         if not path.startswith("/api/") or (path.startswith("/api/worker/") and path not in worker_manage_paths) or path == "/health":
@@ -993,7 +998,11 @@ class WebServer:
         now = time.time()
         window = 60.0
 
-        is_heavy = any(path.startswith(p) for p in ("/api/preview", "/api/cache/purge", "/api/cache/scan", "/api/dict/import"))
+        is_heavy = (
+            any(path.startswith(p) for p in ("/api/preview", "/api/cache/purge", "/api/cache/scan", "/api/dict/import"))
+            or path.startswith("/api/modal/workers/verify")
+            or (path.startswith("/api/modal/") and request.method in ("POST", "PUT", "PATCH", "DELETE"))
+        )
         max_requests = 30 if is_heavy else 120
         bucket_key = f"{client_key}_{'heavy' if is_heavy else 'general'}"
 
@@ -1186,6 +1195,12 @@ class WebServer:
         """指定ギルド（または所属ギルド）と、そのギルド内でのユーザー権限を取得・検証"""
         user = self._require_auth(request)
         user_id = user["user_id"]
+
+        if not self.bot:
+            raise web.HTTPServiceUnavailable(
+                text=json.dumps({"error": "Bot is starting up. Please retry shortly."}),
+                content_type="application/json"
+            )
 
         target_guild_id: Optional[int] = None
         if guild_id_param:
@@ -1872,7 +1887,7 @@ class WebServer:
         )
 
     def _get_code_hash(self) -> str:
-        """src/ 配下の Python コードのハッシュ値を計算 (キャッシュ付き)"""
+        """src/ 配下の Python およびフロントエンド静的資産のハッシュ値を計算 (キャッシュ付き)"""
         now = time.time()
         if self._code_hash_cache and (now - self._code_hash_cache_time) < 10.0:
             return self._code_hash_cache
@@ -1880,14 +1895,22 @@ class WebServer:
         try:
             src_dir = Path(__file__).resolve().parent.parent  # /app/src
             hasher = hashlib.sha256()
-            for p in sorted(src_dir.rglob("*.py")):
-                if "__pycache__" in str(p):
+            candidates: List[Path] = []
+            for p in src_dir.rglob("*"):
+                if not p.is_file() or "__pycache__" in p.parts:
                     continue
+                if p.suffix == ".py" or (
+                    p.suffix in (".html", ".js", ".css")
+                    and "web" in p.parts
+                ):
+                    candidates.append(p)
+            for p in sorted(candidates, key=lambda x: x.relative_to(src_dir).as_posix()):
                 try:
                     stat = p.stat()
-                    hasher.update(p.name.encode())
-                    hasher.update(str(stat.st_mtime).encode())
-                    hasher.update(str(stat.st_size).encode())
+                    rel = p.relative_to(src_dir).as_posix()
+                    hasher.update(rel.encode("utf-8"))
+                    hasher.update(str(stat.st_mtime_ns).encode("ascii"))
+                    hasher.update(str(stat.st_size).encode("ascii"))
                 except Exception:
                     pass
             self._code_hash_cache = hasher.hexdigest()
@@ -1896,8 +1919,41 @@ class WebServer:
         except Exception:
             return "unknown_code_hash"
 
+    _HA_SNAPSHOT_EXCLUDED_TABLES = (
+        "metrics_history",
+        "cache_metadata",
+        "latency_incidents",
+        "playback_latency_history",
+    )
+
+    def reload_state_files_from_disk(self) -> None:
+        """Standby から Active 昇格時に同期済みディスク設定・キャッシュを再読込"""
+        try:
+            self._load_cluster_workers()
+        except Exception as e:
+            logger.debug(f"reload cluster_workers failed: {e}")
+        try:
+            from src.tts.node_pool import load_tier_routing_from_disk
+            load_tier_routing_from_disk()
+        except Exception as e:
+            logger.debug(f"reload tier_routing failed: {e}")
+        try:
+            if self.tts_manager and hasattr(self.tts_manager, "load_cached_voices"):
+                self.tts_manager.load_cached_voices()
+        except Exception as e:
+            logger.debug(f"reload voices_cache failed: {e}")
+        try:
+            from src.utils.text_cleaner import (
+                ensure_common_reading_dicts_loaded,
+                ensure_english_kana_dicts_loaded,
+            )
+            ensure_common_reading_dicts_loaded(force=True)
+            ensure_english_kana_dicts_loaded(force=True)
+        except Exception as e:
+            logger.debug(f"reload text_cleaner dicts failed: {e}")
+
     async def api_ha_db_snapshot(self, request: web.Request) -> web.Response:
-        """Slave 同期用 SQLite 完全整合性バックアップ (gzip 圧縮) 配信"""
+        """Slave 同期用 SQLite 完全整合性バックアップ (除外4テーブル空・軽量キャッシュ付き gzip 配信)"""
         authed, _ = await self._is_ha_authorized(request)
         if not authed:
             return web.json_response({"error": "Unauthorized HA request. Invalid or unconfigured HA secret."}, status=403)
@@ -1941,23 +1997,61 @@ class WebServer:
             return web.json_response({"error": "Database file not found on Master node"}, status=404)
 
         loop = asyncio.get_running_loop()
+        excluded_set = set(self._HA_SNAPSHOT_EXCLUDED_TABLES)
 
-        def _generate_compressed_snapshot():
+        def _compute_sync_state_key() -> str:
+            """除外 4 テーブル以外の全テーブル内容から軽量フィンガープリントを算出 (ディスク書込 0 B)"""
+            hasher = hashlib.sha256()
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            try:
+                cur = conn.cursor()
+                tables = [
+                    r[0] for r in cur.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+                    ).fetchall()
+                    if r[0] not in excluded_set
+                ]
+                hasher.update(",".join(tables).encode("utf-8"))
+                for tname in tables:
+                    safe_t = tname.replace('"', '""')
+                    hasher.update(f"|{tname}:".encode("utf-8"))
+                    rows = cur.execute(f'SELECT * FROM "{safe_t}"').fetchall()
+                    for row in rows:
+                        hasher.update(repr(row).encode("utf-8", errors="replace"))
+            finally:
+                conn.close()
+            return hasher.hexdigest()
+
+        def _generate_slim_compressed_snapshot() -> Tuple[bytes, str, int]:
             with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tmp_f:
                 tmp_path = tmp_f.name
             try:
-                # Read-only URI で WAL モード下でもアトミックバックアップ
                 src_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
                 dst_conn = sqlite3.connect(tmp_path)
-                src_conn.backup(dst_conn)
-                dst_conn.close()
-                src_conn.close()
+                try:
+                    src_conn.backup(dst_conn)
+                finally:
+                    src_conn.close()
+                try:
+                    existing_tables = {
+                        r[0] for r in dst_conn.execute(
+                            "SELECT name FROM sqlite_master WHERE type='table'"
+                        ).fetchall()
+                    }
+                    for tbl in self._HA_SNAPSHOT_EXCLUDED_TABLES:
+                        if tbl in existing_tables:
+                            safe_t = tbl.replace('"', '""')
+                            dst_conn.execute(f'DELETE FROM "{safe_t}"')
+                    dst_conn.commit()
+                    dst_conn.execute("VACUUM")
+                finally:
+                    dst_conn.close()
 
                 with open(tmp_path, "rb") as f:
                     raw_data = f.read()
 
                 sha256 = hashlib.sha256(raw_data).hexdigest()
-                compressed = gzip.compress(raw_data, compresslevel=6)
+                compressed = gzip.compress(raw_data, compresslevel=3)
                 return compressed, sha256, len(raw_data)
             finally:
                 if os.path.exists(tmp_path):
@@ -1967,7 +2061,29 @@ class WebServer:
                         pass
 
         try:
-            compressed_data, sha256_hash, raw_size = await loop.run_in_executor(None, _generate_compressed_snapshot)
+            async with self._ha_snapshot_lock:
+                now_mono = time.monotonic()
+                cache = self._ha_snapshot_cache
+                if cache and (now_mono - cache.get("checked_at", 0.0)) < 15.0:
+                    compressed_data = cache["gzip_bytes"]
+                    sha256_hash = cache["etag"]
+                    raw_size = cache["raw_size"]
+                else:
+                    state_key = await loop.run_in_executor(None, _compute_sync_state_key)
+                    if cache and cache.get("state_key") == state_key:
+                        cache["checked_at"] = now_mono
+                        compressed_data = cache["gzip_bytes"]
+                        sha256_hash = cache["etag"]
+                        raw_size = cache["raw_size"]
+                    else:
+                        compressed_data, sha256_hash, raw_size = await loop.run_in_executor(None, _generate_slim_compressed_snapshot)
+                        self._ha_snapshot_cache = {
+                            "state_key": state_key,
+                            "etag": sha256_hash,
+                            "gzip_bytes": compressed_data,
+                            "raw_size": raw_size,
+                            "checked_at": now_mono,
+                        }
 
             # If-None-Match による帯域節約 (変更なしなら 304)
             if_none_match = request.headers.get("If-None-Match", "").strip('"')
@@ -3156,7 +3272,7 @@ class WebServer:
         saved_map = {row["guild_id"]: row for row in saved_list}
 
         result = []
-        for g in self.bot.guilds:
+        for g in (self.bot.guilds if self.bot else []):
             # ユーザーが所属しているかチェック
             m = await self._get_or_fetch_member(g, user_id)
             if not m:
@@ -3328,7 +3444,7 @@ class WebServer:
         user_id = user["user_id"]
 
         result = []
-        for guild in self.bot.guilds:
+        for guild in (self.bot.guilds if self.bot else []):
             member = await self._get_or_fetch_member(guild, user_id)
             if not member:
                 continue
@@ -4376,7 +4492,7 @@ class WebServer:
 
         # 2. サーバー接続状況
         guilds_data = []
-        for g in self.bot.guilds:
+        for g in (self.bot.guilds if self.bot else []):
             vc = g.voice_client
             guilds_data.append({
                 "id": str(g.id),
@@ -4387,6 +4503,12 @@ class WebServer:
 
         # 3. TTS利用状況 (Azure 50万文字/月, Google 100万文字/月, VOICEVOX)
         tts_usage = await self.db.get_monthly_tts_usage()
+
+        raw_nodes = self.tts_manager.get_node_status() if hasattr(self.tts_manager, "get_node_status") else {}
+        filtered_nodes = {
+            eng: [n for n in nlist if not n.get("is_modal")]
+            for eng, nlist in (raw_nodes or {}).items()
+        }
 
         data_to_cache = {
             "cache": {
@@ -4409,10 +4531,10 @@ class WebServer:
             },
             "bot": {
                 "guilds": guilds_data,
-                "total_guilds": len(self.bot.guilds)
+                "total_guilds": len(self.bot.guilds) if self.bot else 0
             },
             "bot_pool": self.bot_pool.get_pool_status() if self.bot_pool else [],
-            "nodes": self.tts_manager.get_node_status() if hasattr(self.tts_manager, "get_node_status") else {},
+            "nodes": filtered_nodes,
             "tts_usage": tts_usage,
             "latest_agent_version": AGENT_VERSION
         }
@@ -4501,6 +4623,8 @@ class WebServer:
         except Exception:
             body = {}
 
+        if not self.bot:
+            return web.json_response({"error": "Bot is starting up"}, status=503)
         guild_id = body.get("guild_id")
         if not guild_id and self.bot.guilds:
             guild_id = self.bot.guilds[0].id
@@ -5580,7 +5704,7 @@ class WebServer:
                 username = cached.get("username") or f"ユーザー ({uid})"
                 is_in_guild = cached.get("is_in_guild", False)
             else:
-                user = self.bot.get_user(uid)
+                user = self.bot.get_user(uid) if self.bot else None
                 if user:
                     display_name = getattr(user, "global_name", None) or user.name
                     username = user.name
@@ -6508,7 +6632,8 @@ class WebServer:
         w_settings = await self._worker_settings()
         result = {}
         for engine_name, pool in pool_map.items():
-            status_list = pool.get_status()
+            # Modal サーバーレスノードは専用管理画面で扱うため既存分散ノード一覧から除外
+            status_list = [n for n in pool.get_status() if not n.get("is_modal")]
             for node_dict in status_list:
                 node_id = str(node_dict.get("id", ""))
                 base_id = re.sub(r"_(voicevox|sharevox|coeiroink)$", "", node_id)
@@ -6543,6 +6668,11 @@ class WebServer:
         ip = str(data.get("ip", "")).strip()
         if not node_id and not ip:
             return web.json_response({"error": "node_id or ip is required"}, status=400)
+        if node_id.startswith("modal_"):
+            return web.json_response(
+                {"error": "Modal サーバーレスノードは Modal 管理画面から停止・撤去してください。"},
+                status=400,
+            )
 
         kicked = False
         target_name = node_id or ip
@@ -8890,7 +9020,7 @@ class WebServer:
 
     def _require_login_user(self, request: web.Request) -> Dict[str, Any]:
         user = self.auth.get_current_user(request)
-        if not user or not user.get("user_id"):
+        if not user or user.get("user_id") is None:
             raise web.HTTPUnauthorized(text="Login required")
         return user
 
@@ -9071,6 +9201,8 @@ class WebServer:
                     logger.info(f"🛑 [Modal Budget Breaker] Stopped Modal app '{app_name}' ({worker_id}).")
                 else:
                     logger.warning(f"⚠️ [Modal Budget Breaker] Stop failed for '{app_name}': {msg}")
+            if self.tts_manager and hasattr(self.tts_manager, "unregister_modal_worker_node"):
+                self.tts_manager.unregister_modal_worker_node(worker_id)
         except Exception as e:
             logger.warning(f"⚠️ [Modal Budget Breaker] Exception stopping {worker_id}: {e}")
 
@@ -9439,7 +9571,8 @@ class WebServer:
             return web.json_response({"status": "error", "message": err or "入力エラー"}, status=400)
 
         owner_name = str(user.get("global_name") or user.get("username") or user["user_id"])
-        is_admin_flag = bool(body.get("is_admin_worker", False)) and is_sys_admin
+        raw_admin_flag = body.get("is_admin_worker")
+        is_admin_flag = (True if raw_admin_flag is None else bool(raw_admin_flag)) and is_sys_admin
         created = await self.db.create_modal_worker(
             discord_user_id=int(user["user_id"]),
             owner_name=owner_name,
@@ -9464,9 +9597,11 @@ class WebServer:
     async def api_modal_workers_update(self, request: web.Request) -> web.Response:
         """Modal ワーカー設定を更新"""
         worker_id = request.match_info.get("worker_id", "")
-        rec, err_resp, _ = await self._get_modal_worker_with_auth(request, worker_id, include_secrets=False)
+        rec, err_resp, is_sys_admin = await self._get_modal_worker_with_auth(request, worker_id, include_secrets=False)
         if err_resp or not rec:
             return err_resp or web.json_response({"status": "error"}, status=404)
+        if worker_id in self._modal_jobs or self.modal_deployer.get_worker_lock(worker_id).locked():
+            return web.json_response({"status": "error", "message": self._MODAL_BUSY_MESSAGE}, status=409)
         try:
             body = await request.json()
         except Exception:
@@ -9474,58 +9609,69 @@ class WebServer:
         validated, err = self._validate_modal_worker_payload(body or {}, is_create=False)
         if err or not validated:
             return web.json_response({"status": "error", "message": err or "更新項目がありません。"}, status=400)
+        if is_sys_admin and "is_admin_worker" in (body or {}):
+            validated["is_admin_worker"] = bool(body.get("is_admin_worker"))
 
-        prev_engines = set(rec.get("engines") or [])
-        prev_gpu = str(rec.get("gpu_type") or "T4").upper()
-        prev_scaledown = int(rec.get("scaledown_seconds") or 90)
-        prev_max_c = int(rec.get("max_containers") or 1)
+        async with self.modal_deployer.get_worker_lock(worker_id):
+            if worker_id in self._modal_jobs:
+                return web.json_response({"status": "error", "message": self._MODAL_BUSY_MESSAGE}, status=409)
+            prev_engines = set(rec.get("engines") or [])
+            prev_gpu = str(rec.get("gpu_type") or "T4").upper()
+            prev_scaledown = int(rec.get("scaledown_seconds") or 90)
+            prev_max_c = int(rec.get("max_containers") or 1)
 
-        await self.db.update_modal_worker(worker_id, validated)
-        updated = await self.db.get_modal_worker(worker_id, include_secrets=False)
+            await self.db.update_modal_worker(worker_id, validated)
+            updated = await self.db.get_modal_worker(worker_id, include_secrets=False)
 
-        new_engines = set((updated or {}).get("engines") or [])
-        needs_redeploy = bool(
-            (updated and updated.get("status") == "deployed")
-            and (
-                new_engines != prev_engines
-                or str(updated.get("gpu_type") or "T4").upper() != prev_gpu
-                or int(updated.get("scaledown_seconds") or 90) != prev_scaledown
-                or int(updated.get("max_containers") or 1) != prev_max_c
-                or "token_id" in validated
-                or "token_secret" in validated
+            new_engines = set((updated or {}).get("engines") or [])
+            needs_redeploy = bool(
+                (updated and updated.get("status") == "deployed")
+                and (
+                    new_engines != prev_engines
+                    or str(updated.get("gpu_type") or "T4").upper() != prev_gpu
+                    or int(updated.get("scaledown_seconds") or 90) != prev_scaledown
+                    or int(updated.get("max_containers") or 1) != prev_max_c
+                    or "token_id" in validated
+                    or "token_secret" in validated
+                )
             )
-        )
 
-        in_pool = bool(self.tts_manager and worker_id in self.tts_manager.modal_worker_nodes)
-        if validated.get("enabled") and updated and updated.get("status") == "deployed" and not in_pool:
-            # 無効のまま起動した場合など、プールに居ないワーカーを有効化した
-            full_rec = await self.db.get_modal_worker(worker_id, include_secrets=True)
-            if full_rec:
-                self._register_modal_worker_record(full_rec)
+            in_pool = bool(self.tts_manager and worker_id in self.tts_manager.modal_worker_nodes)
+            if validated.get("enabled") and updated and updated.get("status") == "deployed" and not in_pool:
+                # 無効のまま起動した場合など、プールに居ないワーカーを有効化した
+                full_rec = await self.db.get_modal_worker(worker_id, include_secrets=True)
+                if full_rec:
+                    self._register_modal_worker_record(full_rec)
+                    in_pool = True
+
+            if in_pool and worker_id in self.tts_manager.modal_worker_nodes and updated:
+                live_node = self.tts_manager.modal_worker_nodes[worker_id]
+                safe_live_patch = dict(updated)
+                # 外されたエンジンは該当プールから即座に除外して幽霊ノードを残さない
+                removed_engines = set(getattr(live_node, "supported_engines", [])) - new_engines
+                for rem_eng in removed_engines:
+                    rem_pool = getattr(self.tts_manager, f"{rem_eng}_pool", None)
+                    if rem_pool and hasattr(rem_pool, "remove_node"):
+                        rem_pool.remove_node(live_node.id)
+                live_deployed_engines = set(getattr(live_node, "supported_engines", []))
+                safe_live_patch["engines"] = [
+                    e for e in (updated.get("engines") or [])
+                    if e in live_deployed_engines
+                ]
+                # - gpu_type / scaledown_seconds / max_containers は課金計算・コンテナ設定に直結するため現状維持
+                safe_live_patch.pop("gpu_type", None)
+                safe_live_patch.pop("scaledown_seconds", None)
+                safe_live_patch.pop("max_containers", None)
+                # - status 等は DB 側の作業状態 (同期中など)。稼働中のコンテナは動き続けているので反映しない
+                for key in ("status", "endpoint_url"):
+                    safe_live_patch.pop(key, None)
+                live_node.update_from_record(safe_live_patch)
+
         if "monthly_budget_usd" in validated and updated and updated.get("status") == "budget_paused":
             # 予算を上げた場合は、前回の失敗による待ち時間を挟まず復帰を試みる
             self._modal_resume_attempts.pop(worker_id, None)
             await self.resume_budget_paused_modal_workers(current_utc_year_month())
             updated = await self.db.get_modal_worker(worker_id, include_secrets=False)
-
-        if in_pool and worker_id in self.tts_manager.modal_worker_nodes and updated:
-            live_node = self.tts_manager.modal_worker_nodes[worker_id]
-            safe_live_patch = dict(updated)
-            # 再デプロイが必要な項目は実稼働コンテナと乖離しないよう安全反映
-            # - engines: 外されたエンジンは即座に除外、新しく追加されたエンジンは再デプロイ完了後に有効化
-            live_deployed_engines = set(getattr(live_node, "supported_engines", []))
-            safe_live_patch["engines"] = [
-                e for e in (updated.get("engines") or [])
-                if e in live_deployed_engines
-            ]
-            # - gpu_type / scaledown_seconds / max_containers は課金計算・コンテナ設定に直結するため現状維持
-            safe_live_patch.pop("gpu_type", None)
-            safe_live_patch.pop("scaledown_seconds", None)
-            safe_live_patch.pop("max_containers", None)
-            # - status 等は DB 側の作業状態 (同期中など)。稼働中のコンテナは動き続けているので反映しない
-            for key in ("status", "endpoint_url"):
-                safe_live_patch.pop(key, None)
-            live_node.update_from_record(safe_live_patch)
 
         return web.json_response({"status": "ok", "worker": updated, "needs_redeploy": needs_redeploy})
 
@@ -9561,17 +9707,29 @@ class WebServer:
 
     @staticmethod
     def _modal_workspace_key(rec: Dict[str, Any]) -> str:
-        """請求がまとめられる単位 (ワークスペース)。URL は https://<workspace>--<app>...modal.run の形"""
+        """請求がまとめられる単位 (トークン ID 優先で未デプロイ/デプロイ済の重複 CLI 起動を防止)"""
+        tid = str(rec.get("token_id") or "").strip()
+        if tid:
+            return f"token:{tid}"
         host = str(rec.get("endpoint_url") or "").partition("://")[2]
         workspace, sep, _ = host.partition("--")
-        return f"ws:{workspace.lower()}" if sep and workspace else f"token:{rec.get('token_id') or rec.get('worker_id')}"
+        return f"ws:{workspace.lower()}" if sep and workspace else f"wid:{rec.get('worker_id')}"
 
-    async def _modal_billing_share(self, rec: Dict[str, Any]) -> float:
+    async def _modal_billing_share(
+        self,
+        rec: Dict[str, Any],
+        all_workers_cache: Optional[List[Dict[str, Any]]] = None,
+    ) -> float:
         """公式の請求額はワークスペース合計なので、同居するワーカー間で推定利用額に応じて分ける"""
         key = self._modal_workspace_key(rec)
+        all_workers = (
+            all_workers_cache
+            if all_workers_cache is not None
+            else await self.db.list_modal_workers(discord_user_id=None, include_secrets=True)
+        )
         siblings = [
-            w for w in await self.db.list_modal_workers(discord_user_id=None, include_secrets=True)
-            if self._modal_workspace_key(w) == key or w.get("token_id") == rec.get("token_id")
+            w for w in all_workers
+            if self._modal_workspace_key(w) == key or (rec.get("token_id") and w.get("token_id") == rec.get("token_id"))
         ]
         if len(siblings) <= 1:
             return 1.0
@@ -9584,9 +9742,11 @@ class WebServer:
         self,
         worker_id: str,
         summary_cache: Optional[Dict[str, Dict[str, Any]]] = None,
+        worker_rec: Optional[Dict[str, Any]] = None,
+        all_workers_cache: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """Modal 公式 billing summary を取得して DB・稼働中ノードへハイブリッド反映する"""
-        rec = await self.db.get_modal_worker(worker_id, include_secrets=True)
+        rec = worker_rec if worker_rec is not None else await self.db.get_modal_worker(worker_id, include_secrets=True)
         if not rec:
             raise RuntimeError("Modal ワーカーが見つかりません。")
         tid = rec.get("token_id") or ""
@@ -9601,7 +9761,7 @@ class WebServer:
             summary = await self.modal_deployer.fetch_billing_summary(tid, tsec, year_month=ym)
             if summary_cache is not None:
                 summary_cache[cache_key] = summary
-        share = await self._modal_billing_share(rec)
+        share = await self._modal_billing_share(rec, all_workers_cache=all_workers_cache)
 
         node = getattr(self.tts_manager, "modal_worker_nodes", {}).get(worker_id) if self.tts_manager else None
         last_synth = float(getattr(node, "_last_synth_monotonic", 0.0)) if node else 0.0
@@ -9619,33 +9779,45 @@ class WebServer:
         if node is not None:
             breaker_triggered = await node.apply_billing_sync(synced)
         elif rec.get("status") == "deployed" and synced["effective_cost_usd"] >= float(rec.get("monthly_budget_usd") or 28.0):
-            await self.db.mark_modal_budget_paused(worker_id, ym)
-            app_name = rec.get("app_name") or ""
-            if app_name:
-                await self.modal_deployer.stop_worker(tid, tsec, app_name)
-            breaker_triggered = True
+            async with self.modal_deployer.get_worker_lock(worker_id):
+                latest = await self.db.get_modal_worker(worker_id)
+                if latest and latest.get("status") == "deployed":
+                    await self.db.mark_modal_budget_paused(worker_id, ym)
+                    app_name = rec.get("app_name") or ""
+                    if app_name:
+                        await self.modal_deployer.stop_worker(tid, tsec, app_name)
+                    if self.tts_manager and hasattr(self.tts_manager, "unregister_modal_worker_node"):
+                        self.tts_manager.unregister_modal_worker_node(worker_id)
+                    breaker_triggered = True
         synced["breaker_triggered"] = breaker_triggered
         return synced
 
     async def sync_all_modal_workers_billing(self) -> int:
-        """登録済み全有効 Modal ワーカーの公式請求サマリーを順次同期"""
+        """登録済み全有効 (デプロイ済/予算停止中) Modal ワーカーの公式請求サマリーを 1 クエリで集約同期"""
         if not self.db:
             return 0
         try:
-            workers = await self.db.list_modal_workers(discord_user_id=None, include_secrets=False)
+            all_workers = await self.db.list_modal_workers(discord_user_id=None, include_secrets=True)
         except Exception as e:
             logger.debug(f"[Modal Billing Sync] list error: {e}")
             return 0
         synced_count = 0
         summary_cache: Dict[str, Dict[str, Any]] = {}
-        for w in workers:
+        for w in all_workers:
             if not w.get("enabled"):
+                continue
+            if w.get("status") not in ("deployed", "budget_paused"):
                 continue
             wid = str(w.get("worker_id") or "")
             if not wid:
                 continue
             try:
-                await self.sync_modal_worker_billing(wid, summary_cache)
+                await self.sync_modal_worker_billing(
+                    wid,
+                    summary_cache,
+                    worker_rec=w,
+                    all_workers_cache=all_workers,
+                )
                 synced_count += 1
             except Exception as e:
                 logger.warning(f"⚠️ [Modal Billing Sync] Failed for worker '{wid}': {sanitize_modal_output(str(e))[:200]}")
@@ -10029,7 +10201,23 @@ class WebServer:
             ))
 
     async def stop(self):
-        """Webサーバーを安全に停止"""
+        """Webサーバーおよび進行中デプロイ・WS接続を安全に停止"""
+        pending_tasks = [t for t in list(self._modal_deploy_tasks.values()) if t and not t.done()]
+        for t in pending_tasks:
+            t.cancel()
+        if pending_tasks:
+            await asyncio.gather(*pending_tasks, return_exceptions=True)
+        self._modal_deploy_tasks.clear()
+
+        for cid, conn in list(self.worker_ws_connections.items()):
+            try:
+                ws = getattr(conn, "ws", conn)
+                if hasattr(ws, "close") and not ws.closed:
+                    await ws.close(code=1001, message=b"Server shutting down")
+            except Exception:
+                pass
+        self.worker_ws_connections.clear()
+
         if self.site:
             await self.site.stop()
         if self.runner:

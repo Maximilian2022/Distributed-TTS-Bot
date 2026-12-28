@@ -20,6 +20,11 @@
    - Discord APIの接続仕様（1 Botクライアントにつき全サーバー通じて同時1VC接続）に対応するため、最大10台のBotアカウントを動的にプール管理し、複数VCへの同時参加・負荷分散を実現します。
 5. **高可用性 (HA) 冗長構成**
    - Master-Slave Active-Standby 構成を標準でサポートし、死活監視デーモン（HA Watchdog）による自動フェイルオーバーと、SQLiteオンラインバックアップによる継続的なデータ同期を提供します。
+   - 同期スナップショットは高頻度ログ系テーブル（`metrics_history`・`cache_metadata`・`latency_incidents`・`playback_latency_history`）を除外し、事前フィンガープリント判定と短期キャッシュで SSD 書込・転送量を最小化します。
+6. **ランタイム & サーバーレス GPU 拡張（2026-12 更新）**
+   - **Python 3.15** ランタイム、`google/mecari` × `SudachiPy` ハイブリッド解析、COEIROINK **v2.15.1 (CUDA 12.8)** に対応。
+   - **Modal サーバーレス GPU ワーカー**: Scale-to-Zero・GPU Memory Snapshot・1 往復 `/tts` (`wav_gzip`)・`/tmp` NVMe キャッシュ・月額予算オートブレーカー（既定 `\$28`）・公式 Billing API 30 分ハイブリッド同期を統合。
+   - **実測速度ルーティング**: 同一文字数バケットの直近中央値レイテンシで GPU ノードを優先選定し、サンプル不足時のみハードウェアスコアへフォールバック。
 
 ---
 

@@ -116,6 +116,10 @@ class SQLitePool:
                     except Exception:
                         pass
                 conn._last_used_at = time.monotonic()
+                try:
+                    conn.row_factory = None
+                except Exception:
+                    pass
 
             if not self._is_closed and conn is not None:
                 try:
@@ -4227,6 +4231,8 @@ class Database:
                 prepared["auto_resume_monthly"] = 1 if v else 0
             elif k == "is_admin_worker":
                 prepared["is_admin_worker"] = 1 if v else 0
+            elif k == "allow_background":
+                prepared["allow_background"] = 1 if v else 0
             elif k in self._MODAL_ALLOWED_UPDATE_FIELDS:
                 prepared[k] = v
 

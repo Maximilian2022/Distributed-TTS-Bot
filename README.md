@@ -3,7 +3,7 @@
 <div align="center">
 
 ![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)
-![Python](https://img.shields.io/badge/Python-3.10%2B-blue.svg)
+![Python](https://img.shields.io/badge/Python-3.15-blue.svg)
 ![Docker](https://img.shields.io/badge/Docker-Ready-2496ED.svg)
 ![Discord](https://img.shields.io/badge/Discord-pycord-5865F2.svg)
 
@@ -85,6 +85,11 @@ graph TD
 ### 6. 🎛️ 直感的な WebUI 管理ダッシュボード
 - ブラウザからギルドごとの読み上げ設定、ユーザー個別辞書、Bot 稼働スロット（1〜10号機）、分散 Worker の稼働状態を一元管理。
 - クラスタ追加用のワンライナー（PowerShell / Bash）を画面からワンクリックでコピー可能。
+
+### 8. ⚡ Modal サーバーレス GPU ワーカー統合 & 実測速度ルーティング
+- **Scale-to-Zero GPU 相乗り**: ユーザー / 管理者の Modal アカウントと連携し、VOICEVOX / COEIROINK / SHAREVOX（任意）を GPU Memory Snapshot 付きの単一サーバーレスコンテナへ自動デプロイ。アイドル時は `$0` 待機し、月額予算オートブレーカー（既定 `\$28`）・公式 Billing API 30 分ハイブリッド同期・無料 `/tmp` NVMe キャッシュ・RAM-Guard を標準搭載。
+- **実測速度ルーティング**: 同一文字数レンジの直近実測合成時間（中央値）で GPU ノードを自動格付けし、実測不足時はハードウェアスコアへフォールバック。
+- **COEIROINK v2.15.1 CUDA 12.8 / Python 3.15**: 最新ランタイムと CUDA 12.8 環境に対応（旧 GTX 1080 等は自動分岐で互換維持）。
 
 ### 7. 🚫 強力な NG ワード & 配信事故防止（モデレーション）
 - **リアルタイム伏字置換**: 登録された不適切語・暴言・センシティブな単語をミリ秒で検知し、`＊＊＊` へ安全に自動置換して読み上げ。

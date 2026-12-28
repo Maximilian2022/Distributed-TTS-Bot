@@ -118,12 +118,12 @@ def compress_archive_worker(
             except Exception:
                 pass
 
-        # 4. ディレクトリ容量上限チェック (1 GB 上限清掃)
+        # 4. ディレクトリ容量上限チェック (1 GB 上限清掃: サブディレクトリ logs/workers/ 配下も対象)
         try:
             total_size = sum(p.stat().st_size for p in log_dir.glob("**/*") if p.is_file())
             if total_size > dir_max_bytes:
                 all_zst = sorted(
-                    [p for p in log_dir.glob("*.zst") if p.is_file()],
+                    [p for p in log_dir.glob("**/*.zst") if p.is_file()],
                     key=lambda p: p.stat().st_mtime
                 )
                 for zf in all_zst:

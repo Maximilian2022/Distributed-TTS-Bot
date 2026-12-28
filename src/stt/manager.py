@@ -389,9 +389,13 @@ class STTManager:
             "target_user_id": target_user_id,
         })
 
-        # 全ディスパッチャおよびグローバルディスパッチャにクライアントを登録
+        # 全ディスパッチャ (マルチVCペア含む・重複除外) およびグローバルディスパッチャにクライアントを登録
         client_conns = []
-        for disp in list(self.dispatchers.values()) + [self.global_dispatcher]:
+        seen_disps = set()
+        for disp in list(self._dispatchers_by_pair.values()) + list(self.dispatchers.values()) + [self.global_dispatcher]:
+            if id(disp) in seen_disps:
+                continue
+            seen_disps.add(id(disp))
             conn = await disp.register_game_client(ws, target_user_id)
             client_conns.append((disp, conn))
 

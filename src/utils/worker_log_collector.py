@@ -227,8 +227,8 @@ class WorkerLogCollector:
                 with open(target_path, "w", encoding="utf-8") as f:
                     f.write("\n".join(recent_lines) + "\n")
 
-                # アーカイブが 100MB を超過した場合は別スレッドで zstd 圧縮を実行 (bot.log と同一)
-                if archive_path.exists() and archive_path.stat().st_size >= 100 * 1024 * 1024:
+                # Worker アーカイブが 15MB を超過した場合は別スレッドで zstd 圧縮を実行 (logs/workers 肥大化防止)
+                if archive_path.exists() and archive_path.stat().st_size >= 15 * 1024 * 1024:
                     try:
                         t = threading.Thread(
                             target=compress_archive_worker,

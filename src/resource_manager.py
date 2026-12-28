@@ -23,7 +23,7 @@ except ImportError:
 from src.utils.async_task import safe_create_task
 from src.tts.coeiroink_ram_manager import get_dynamic_pin_limit
 from src.tts.coeiroink_tts import build_coeiroink_warmup_payload
-from src.tts.node_pool import engine_start_timeout, pool_has_ready_node
+from src.tts.node_pool import engine_start_timeout, is_cold_node, is_node_accessible, pool_has_ready_node
 
 logger = logging.getLogger(__name__)
 
@@ -302,11 +302,31 @@ class LocalEngineResourceManager:
             logger.debug(f"Error querying docker container status for {provider}: {e}")
         return None
 
+    async def _resolve_container_name(self, provider: str) -> str:
+        """container_name / fallback_container のうち実在するコンテナ名を解決"""
+        meta = LOCAL_ENGINES[provider]
+        primary = meta["container_name"]
+        fallback = meta.get("fallback_container")
+        if not fallback or not self.is_docker_available:
+            return primary
+        try:
+            async with self._get_docker_session() as session:
+                for cname in (primary, fallback):
+                    try:
+                        async with session.get(f"http://localhost/containers/{cname}/json") as resp:
+                            if resp.status == 200:
+                                return cname
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        return primary
+
     async def is_engine_running(self, provider: str) -> bool:
         """Workerノードプールまたはコンテナが起動中かどうか"""
         if self.tts_manager:
             pool = getattr(self.tts_manager, f"{provider}_pool", None)
-            if pool and pool_has_ready_node(pool):
+            if pool and pool_has_ready_node(pool, engine=provider):
                 return True
         status = await self.get_container_status(provider)
         return status == "running"
@@ -315,17 +335,16 @@ class LocalEngineResourceManager:
         """Workerノードプールまたはコンテナが起動しており、かつAPIエンドポイントが応答するか"""
         if self.tts_manager:
             pool = getattr(self.tts_manager, f"{provider}_pool", None)
-            if pool and pool_has_ready_node(pool):
+            if pool and pool_has_ready_node(pool, engine=provider):
                 return True
         if provider not in LOCAL_ENGINES:
             return True
 
         health_url = LOCAL_ENGINES[provider]["health_url"]
         try:
-            timeout = aiohttp.ClientTimeout(total=2.0)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.get(health_url) as resp:
-                    return resp.status in (200, 204)
+            session = self._get_http_session()
+            async with session.get(health_url, timeout=aiohttp.ClientTimeout(total=2.0)) as resp:
+                return resp.status in (200, 204)
         except Exception:
             return False
 
@@ -336,13 +355,13 @@ class LocalEngineResourceManager:
         """
         if self.tts_manager:
             pool = getattr(self.tts_manager, f"{provider}_pool", None)
-            if pool and pool_has_ready_node(pool):
+            if pool and pool_has_ready_node(pool, engine=provider):
                 return True
 
         if not self.is_docker_available or provider not in LOCAL_ENGINES:
             return False
 
-        container_name = LOCAL_ENGINES[provider]["container_name"]
+        container_name = await self._resolve_container_name(provider)
         self._engine_last_used[provider] = time.time()
 
         # 既に起動中かつヘルスチェックOKなら即時完了 (全体ロック不要)
@@ -431,7 +450,7 @@ class LocalEngineResourceManager:
         if not self.is_docker_available or provider not in LOCAL_ENGINES:
             return False
 
-        container_name = LOCAL_ENGINES[provider]["container_name"]
+        container_name = await self._resolve_container_name(provider)
         logger.info(f"🛑 [Idle Shutdown] Stopping local engine container '{container_name}' to free system memory...")
 
         try:
@@ -455,7 +474,7 @@ class LocalEngineResourceManager:
         if not self.is_docker_available or provider not in LOCAL_ENGINES:
             return False
 
-        container_name = LOCAL_ENGINES[provider]["container_name"]
+        container_name = await self._resolve_container_name(provider)
         logger.info(f"🔄 [Restart Engine] Restarting local engine container '{container_name}'...")
 
         try:
@@ -561,7 +580,8 @@ class LocalEngineResourceManager:
             return
 
         for prov in LOCAL_ENGINES:
-            if await self.is_engine_running(prov):
+            # 外部ワーカー稼働中でも自機コンテナが停止中なら絶対に restart (実質起動) しない
+            if await self.get_container_status(prov) == "running":
                 logger.info(f"🔄 [{reason}] Restarting running engine '{prov}'...")
                 await self.restart_engine(prov)
 
@@ -650,17 +670,26 @@ class LocalEngineResourceManager:
         return None
 
     async def get_tts_containers_memory_bytes(self) -> Dict[str, int]:
-        """TTS関連コンテナ群（Bot本体および各ローカルエンジン）のメモリ使用量を取得"""
+        """TTS関連コンテナ群（Bot本体および各ローカルエンジン）のメモリ使用量を並列取得"""
         targets = [cfg["container_name"] for cfg in LOCAL_ENGINES.values()]
-        results = {}
-        for cname in BOT_CONTAINER_NAMES:
-            mem = await self.get_container_memory_bytes(cname)
-            if mem is not None:
-                results[cname] = mem
-                break
-        for cname in targets:
-            mem = await self.get_container_memory_bytes(cname)
-            if mem is not None:
+        results: Dict[str, int] = {}
+
+        async def _probe_bot():
+            for cname in BOT_CONTAINER_NAMES:
+                mem = await self.get_container_memory_bytes(cname)
+                if mem is not None:
+                    return cname, mem
+            return None
+
+        bot_res, *eng_mems = await asyncio.gather(
+            _probe_bot(),
+            *(self.get_container_memory_bytes(cname) for cname in targets),
+            return_exceptions=True,
+        )
+        if isinstance(bot_res, tuple) and bot_res[1] is not None:
+            results[bot_res[0]] = bot_res[1]
+        for cname, mem in zip(targets, eng_mems):
+            if isinstance(mem, int):
                 results[cname] = mem
         return results
 
@@ -751,19 +780,26 @@ class LocalEngineResourceManager:
                 name=f"broadcast_prewarm_guild_{guild_id}"
             )
 
-        # 4. primary_gpu モードの Modal ノードへ非同期 /ping ウォームアップ (burst_only は絶対に起こさない)
+        # 4. primary_gpu モードの Modal ノードへ非同期 /ping ウォームアップ (burst_only は絶対に起こさない、1 エンジンあたり最大 1 台)
         modal_nodes = getattr(self.tts_manager, "modal_worker_nodes", {}) if self.tts_manager else {}
         if modal_nodes and needed_providers:
-            gid_str = str(guild_id)
+            warmed_modal_engines: Set[str] = set()
             for m_node in list(modal_nodes.values()):
                 if getattr(m_node, "routing_mode", "burst_only") != "primary_gpu":
                     continue
-                if not getattr(m_node, "is_available", False):
+                if not is_node_accessible(m_node, guild_id):
                     continue
-                ex_gid = getattr(m_node, "exclusive_guild_id", None)
-                if ex_gid and str(ex_gid) != gid_str:
-                    continue
-                if any(p in getattr(m_node, "supported_engines", []) for p in needed_providers):
+                # 対象話者のモデルに実際に適合するエンジンだけ数える
+                matching_provs = []
+                for vcfg in needed_voice_configs:
+                    prov = str(getattr(vcfg, "provider", "") or "").lower()
+                    if prov not in needed_providers or prov in warmed_modal_engines:
+                        continue
+                    model_arg = getattr(vcfg, "voice_name", None) if prov == "coeiroink" else None
+                    if not hasattr(m_node, "supports_model") or m_node.supports_model(prov, model_arg):
+                        matching_provs.append(prov)
+                if matching_provs:
+                    warmed_modal_engines.update(matching_provs)
                     safe_create_task(
                         m_node.warmup_ping(),
                         name=f"modal_warmup_{getattr(m_node, 'worker_id', 'node')}"
@@ -778,7 +814,7 @@ class LocalEngineResourceManager:
         for prov in needed_providers:
             pool = getattr(self.tts_manager, f"{prov}_pool", None)
             if pool:
-                has_active_gpu = any(n.is_available and n.has_gpu for n in pool.nodes)
+                has_active_gpu = any(n.is_available and not is_cold_node(n) and n.has_gpu for n in pool.nodes)
                 for n in pool.nodes:
                     if not self._is_controllable_http_worker(n):
                         continue
@@ -873,9 +909,8 @@ class LocalEngineResourceManager:
         """単一Workerに対してモデルのRAMDisk昇格リクエストを送信"""
         try:
             url = f"http://{ip}:50030/models/ram_promote"
-            timeout = aiohttp.ClientTimeout(total=90.0)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.post(url, json={"model": model_id, "pinned": pinned}, headers=agent_auth_headers()) as resp:
+            session = self._get_http_session()
+            async with session.post(url, json={"model": model_id, "pinned": pinned}, headers=agent_auth_headers(), timeout=aiohttp.ClientTimeout(total=90.0)) as resp:
                     if resp.status == 200:
                         logger.info(f"✨ [WorkerRAM] Worker ({ip}) でのモデル昇格成功: {model_id} (pinned={pinned})")
                         return True
@@ -1144,48 +1179,34 @@ class LocalEngineResourceManager:
         base_url = node.url.rstrip("/")
 
         try:
-            timeout = aiohttp.ClientTimeout(total=15.0)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                if provider == "voicevox":
-                    style_id = getattr(voice_cfg, "style_id", 3)
-                    url = f"{base_url}/initialize_speaker?speaker={style_id}"
-                    async with session.post(url) as resp:
-                        if resp.status in (200, 204):
+            session = self._get_http_session()
+            req_to = aiohttp.ClientTimeout(total=15.0)
+            if provider == "voicevox":
+                style_id = getattr(voice_cfg, "style_id", 3)
+                url = f"{base_url}/initialize_speaker?speaker={style_id}"
+                async with session.post(url, timeout=req_to) as resp:
+                    if resp.status in (200, 204):
+                        self.mark_model_warmed(node_key, vid)
+                        logger.info(f"✨ [Worker Pre-warm] VOICEVOX speaker model loaded on {node.machine_name}: {voice_cfg.name}")
+                        return True
+            elif provider == "sharevox":
+                style_id = getattr(voice_cfg, "style_id", 14)
+                url = f"{base_url}/initialize_speaker?speaker={style_id}"
+                async with session.post(url, timeout=req_to) as resp:
+                    if resp.status in (200, 204):
+                        self.mark_model_warmed(node_key, vid)
+                        logger.info(f"✨ [Worker Pre-warm] SHAREVOX speaker model loaded on {node.machine_name}: {voice_cfg.name}")
+                        return True
+            elif provider == "coeiroink":
+                voice_name = getattr(voice_cfg, "voice_name", "")
+                payload = build_coeiroink_warmup_payload(voice_name)
+                if payload:
+                    url = f"{base_url}/v1/synthesis"
+                    async with session.post(url, json=payload, timeout=req_to) as resp:
+                        if resp.status == 200:
                             self.mark_model_warmed(node_key, vid)
-                            logger.info(f"✨ [Worker Pre-warm] VOICEVOX speaker model loaded on {node.machine_name}: {voice_cfg.name}")
+                            logger.info(f"✨ [Worker Pre-warm] COEIROINK model preloaded on {node.machine_name}: {voice_cfg.name}")
                             return True
-                elif provider == "sharevox":
-                    style_id = getattr(voice_cfg, "style_id", 14)
-                    url = f"{base_url}/initialize_speaker?speaker={style_id}"
-                    async with session.post(url) as resp:
-                        if resp.status in (200, 204):
-                            self.mark_model_warmed(node_key, vid)
-                            logger.info(f"✨ [Worker Pre-warm] SHAREVOX speaker model loaded on {node.machine_name}: {voice_cfg.name}")
-                            return True
-                elif provider == "coeiroink":
-                    voice_name = getattr(voice_cfg, "voice_name", "")
-                    parts = voice_name.split("_")
-                    if len(parts) >= 2:
-                        spk_uuid = parts[0]
-                        style_id = int(parts[1]) if parts[1].isdigit() else 0
-                        url = f"{base_url}/v1/synthesis"
-                        payload = {
-                            "speakerUuid": spk_uuid,
-                            "styleId": style_id,
-                            "text": "っ",
-                            "speedScale": 1.0,
-                            "pitchScale": 0.0,
-                            "volumeScale": 1.0,
-                            "intonationScale": 1.0,
-                            "prePhonemeLength": 0.05,
-                            "postPhonemeLength": 0.05,
-                            "outputSamplingRate": 24000
-                        }
-                        async with session.post(url, json=payload) as resp:
-                            if resp.status == 200:
-                                self.mark_model_warmed(node_key, vid)
-                                logger.info(f"✨ [Worker Pre-warm] COEIROINK model preloaded on {node.machine_name}: {voice_cfg.name}")
-                                return True
         except Exception as e:
             logger.debug(f"Worker model warmup failed on {node.machine_name}: {e}")
         return False
@@ -1224,48 +1245,54 @@ class LocalEngineResourceManager:
         if not ready:
             return False
 
+        # 自機コンテナが実際に稼働していない (外部ワーカー稼働中のみ) 場合は自機エンドポイントへの誤送信を防止
+        if await self.get_container_status(provider) != "running":
+            self.mark_model_warmed("local", vid)
+            return True
+
         try:
-            timeout = aiohttp.ClientTimeout(total=30.0)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                if provider == "voicevox":
-                    style_id = getattr(voice_cfg, "style_id", 3)
-                    url = f"http://voicevox:50021/initialize_speaker?speaker={style_id}"
-                    async with session.post(url) as resp:
-                        if resp.status in (200, 204):
-                            self.mark_model_warmed("local", vid)
-                            logger.info(f"✨ [Pre-warm] VOICEVOX speaker model loaded: {voice_cfg.name} (style_id={style_id})")
-                            return True
-                elif provider == "sharevox":
-                    style_id = getattr(voice_cfg, "style_id", 14)
-                    url = f"http://sharevox:50025/initialize_speaker?speaker={style_id}"
-                    async with session.post(url) as resp:
-                        if resp.status in (200, 204):
-                            self.mark_model_warmed("local", vid)
-                            logger.info(f"✨ [Pre-warm] SHAREVOX speaker model loaded: {voice_cfg.name} (style_id={style_id})")
-                            return True
-                elif provider == "coeiroink":
-                    # Master CPU保護: 外部GPUノードが健全に稼働している場合は、Master CPUでの重いダミー推論をスキップ
-                    has_external_gpu = False
-                    if self.tts_manager and hasattr(self.tts_manager, "coeiroink_pool"):
-                        for n in self.tts_manager.coeiroink_pool.get_nodes():
-                            if n.is_external and n.has_gpu and n.is_available:
-                                has_external_gpu = True
-                                break
-
-                    if has_external_gpu:
+            session = self._get_http_session()
+            req_to = aiohttp.ClientTimeout(total=30.0)
+            base_url = LOCAL_ENGINES[provider]["health_url"].rsplit("/", 1)[0]
+            if provider == "voicevox":
+                style_id = getattr(voice_cfg, "style_id", 3)
+                url = f"{base_url}/initialize_speaker?speaker={style_id}"
+                async with session.post(url, timeout=req_to) as resp:
+                    if resp.status in (200, 204):
                         self.mark_model_warmed("local", vid)
-                        logger.info(f"✨ [Pre-warm] COEIROINK local container ready. Skipped local CPU dummy inference because external GPU worker is available.")
+                        logger.info(f"✨ [Pre-warm] VOICEVOX speaker model loaded: {voice_cfg.name} (style_id={style_id})")
                         return True
+            elif provider == "sharevox":
+                style_id = getattr(voice_cfg, "style_id", 14)
+                url = f"{base_url}/initialize_speaker?speaker={style_id}"
+                async with session.post(url, timeout=req_to) as resp:
+                    if resp.status in (200, 204):
+                        self.mark_model_warmed("local", vid)
+                        logger.info(f"✨ [Pre-warm] SHAREVOX speaker model loaded: {voice_cfg.name} (style_id={style_id})")
+                        return True
+            elif provider == "coeiroink":
+                # Master CPU保護: 外部GPUノードが健全に稼働している場合は、Master CPUでの重いダミー推論をスキップ
+                has_external_gpu = False
+                if self.tts_manager and hasattr(self.tts_manager, "coeiroink_pool"):
+                    for n in self.tts_manager.coeiroink_pool.get_nodes():
+                        if n.is_external and n.has_gpu and n.is_available and not is_cold_node(n):
+                            has_external_gpu = True
+                            break
 
-                    voice_name = getattr(voice_cfg, "voice_name", "")
-                    payload = build_coeiroink_warmup_payload(voice_name)
-                    if payload:
-                        url = "http://coeiroink:50031/v1/synthesis"
-                        async with session.post(url, json=payload) as resp:
-                            if resp.status == 200:
-                                self.mark_model_warmed("local", vid)
-                                logger.info(f"✨ [Pre-warm] COEIROINK model & ONNX session preloaded: {voice_cfg.name} ({payload.get('speakerUuid')})")
-                                return True
+                if has_external_gpu:
+                    self.mark_model_warmed("local", vid)
+                    logger.info(f"✨ [Pre-warm] COEIROINK local container ready. Skipped local CPU dummy inference because external GPU worker is available.")
+                    return True
+
+                voice_name = getattr(voice_cfg, "voice_name", "")
+                payload = build_coeiroink_warmup_payload(voice_name)
+                if payload:
+                    url = f"{base_url}/v1/synthesis"
+                    async with session.post(url, json=payload, timeout=req_to) as resp:
+                        if resp.status == 200:
+                            self.mark_model_warmed("local", vid)
+                            logger.info(f"✨ [Pre-warm] COEIROINK model & ONNX session preloaded: {voice_cfg.name} ({payload.get('speakerUuid')})")
+                            return True
         except Exception as e:
             logger.debug(f"Pre-warm speaker model error for {getattr(voice_cfg, 'name', 'unknown')}: {e}")
 
@@ -1314,7 +1341,7 @@ class LocalEngineResourceManager:
         if self._is_standby:
             return
         bots = self._get_all_bots()
-        if not self.is_docker_available or not bots or not self.config or not self.db:
+        if not bots or not self.config or not self.db:
             return
 
         now_ts = time.time()
@@ -1500,8 +1527,7 @@ class LocalEngineResourceManager:
         if self.is_docker_available:
             try:
                 async with self._get_docker_session() as session:
-                    for key, cnames, label in targets:
-                        found_stats = False
+                    async def _fetch_target(key: str, cnames: List[str], label: str) -> Tuple[str, Dict[str, Any]]:
                         for cname in cnames:
                             url = f"http://localhost/containers/{cname}/stats?stream=false"
                             try:
@@ -1521,7 +1547,7 @@ class LocalEngineResourceManager:
                                         online_cpus = cpu.get("online_cpus", len(cpu.get("cpu_usage", {}).get("percpu_usage", [])) or 1)
                                         cpu_percent = (cpu_delta / sys_delta * online_cpus * 100.0) if (sys_delta > 0 and cpu_delta > 0) else 0.0
 
-                                        containers_stats[key] = {
+                                        return key, {
                                             "name": label,
                                             "container": cname,
                                             "status": "running",
@@ -1530,20 +1556,21 @@ class LocalEngineResourceManager:
                                             "mem_mb": round(real_mem_mb, 1),
                                             "memory_mb": round(real_mem_mb, 1)
                                         }
-                                        found_stats = True
-                                        break
                             except Exception:
                                 pass
-                        if not found_stats:
-                            containers_stats[key] = {
-                                "name": label,
-                                "container": cnames[0],
-                                "status": "stopped",
-                                "cpu": 0.0,
-                                "cpu_percent": 0.0,
-                                "mem_mb": 0.0,
-                                "memory_mb": 0.0
-                            }
+                        return key, {
+                            "name": label,
+                            "container": cnames[0],
+                            "status": "stopped",
+                            "cpu": 0.0,
+                            "cpu_percent": 0.0,
+                            "mem_mb": 0.0,
+                            "memory_mb": 0.0
+                        }
+
+                    gathered = await asyncio.gather(*(_fetch_target(k, cs, lb) for k, cs, lb in targets))
+                    for k, stat_obj in gathered:
+                        containers_stats[k] = stat_obj
             except Exception as e:
                 logger.debug(f"Docker stats collection error: {e}")
 

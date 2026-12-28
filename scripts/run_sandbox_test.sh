@@ -27,7 +27,7 @@ CYAN="\033[36m"
 RESET="\033[0m"
 
 SANDBOX_ID="ttsbot-sandbox-$(date +%s)-$RANDOM"
-IMAGE="${IMAGE:-ttsbot-app:latest}"
+IMAGE="${IMAGE:-madpiero/ttsbot:latest}"
 TEMP_DATA_DIR="$(mktemp -d -t ttsbot-sandbox-data-XXXXXX)"
 
 cleanup() {
@@ -96,6 +96,13 @@ docker run \
   -v "${PROJECT_ROOT}/scratch:/app/scratch:ro" \
   -v "${PROJECT_ROOT}/config.yaml:/app/config.yaml:ro" \
   -v "${PROJECT_ROOT}/openjtalk_voices:/app/openjtalk_voices:ro" \
+  -v "${PROJECT_ROOT}/update.sh:/app/update.sh:ro" \
+  -v "${PROJECT_ROOT}/Dockerfile:/app/Dockerfile:ro" \
+  -v "${PROJECT_ROOT}/.dockerignore:/app/.dockerignore:ro" \
+  -v "${PROJECT_ROOT}/docker-compose.yml:/app/docker-compose.yml:ro" \
+  -v "${PROJECT_ROOT}/docker-compose.slave.yml:/app/docker-compose.slave.yml:ro" \
+  -v "${PROJECT_ROOT}/requirements.txt:/app/requirements.txt:ro" \
+  -v "${PROJECT_ROOT}/requirements-optional.txt:/app/requirements-optional.txt:ro" \
   -v "${TEMP_DATA_DIR}:/app/data" \
   -w /app \
   "${IMAGE}" \

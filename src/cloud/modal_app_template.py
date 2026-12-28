@@ -14,8 +14,8 @@ import json
 import re
 from typing import Dict, List, Optional, Sequence
 
-MODAL_APP_TEMPLATE_VERSION = "2026.12.28.5"
-MODAL_APP_TEMPLATE_SUMMARY = "GPU-Snap / wav_gzip / /tmp-NVMe-Cache / RAM-Guard / Parallel-Boot"
+MODAL_APP_TEMPLATE_VERSION = "2026.12.29.1"
+MODAL_APP_TEMPLATE_SUMMARY = "GPU-Snap / wav_gzip / /tmp-NVMe-Cache / RAM-Guard / Parallel-Boot / Style-Check"
 
 VOICEVOX_IMAGE_GPU = "voicevox/voicevox_engine:nvidia-0.26.2"
 SHAREVOX_RELEASE_URL = "https://github.com/SHAREVOX/sharevox/releases/download/0.2.1/sharevox-linux-cpu-0.2.1.tar.gz"
@@ -230,6 +230,7 @@ ENGINE_BOOT_TIMEOUT_SEC = 240.0
 _nvme_lock = threading.Lock()
 _nvme_lru: dict[str, float] = {{}}
 _nvme_cached: set[str] = set()
+_nvme_in_progress: set[str] = set()
 _nvme_pinned_dirs: set[str] = set()
 
 app = modal.App(APP_NAME)
@@ -319,6 +320,9 @@ def _promote_coeiroink_model_to_nvme(model_dir_name: str) -> bool:
     cache_root = Path(CI_NVME_CACHE_DIR)
     dst_dir = cache_root / safe_name
     with _nvme_lock:
+        if safe_name in _nvme_in_progress:
+            return False
+        _nvme_in_progress.add(safe_name)
         try:
             cache_root.mkdir(parents=True, exist_ok=True)
             if dst_dir.is_dir() and link_path.is_symlink() and os.readlink(link_path) == str(dst_dir):
@@ -363,6 +367,8 @@ def _promote_coeiroink_model_to_nvme(model_dir_name: str) -> bool:
         except Exception as e:
             print(f"[COEIROINK NVMe] Failed to promote {{safe_name}}: {{e}}")
             return False
+        finally:
+            _nvme_in_progress.discard(safe_name)
 
 
 def _resolve_pinned_coeiroink_dirs(linked_models: list[str], uuid_to_dir: dict[str, str]) -> list[str]:
@@ -392,14 +398,14 @@ def _start_voicevox() -> subprocess.Popen:
     env = dict(os.environ)
     env.setdefault("LANG", "C.UTF-8")
     env.setdefault("LC_ALL", "C.UTF-8")
-    log_f = open("/tmp/voicevox.log", "w", encoding="utf-8")
-    return subprocess.Popen(
-        ["/opt/voicevox_engine/run", "--host", "127.0.0.1", "--port", "50021", "--use_gpu"],
-        cwd="/opt/voicevox_engine",
-        env=env,
-        stdout=log_f,
-        stderr=subprocess.STDOUT,
-    )
+    with open("/tmp/voicevox.log", "w", encoding="utf-8") as log_f:
+        return subprocess.Popen(
+            ["/opt/voicevox_engine/run", "--host", "127.0.0.1", "--port", "50021", "--use_gpu"],
+            cwd="/opt/voicevox_engine",
+            env=env,
+            stdout=log_f,
+            stderr=subprocess.STDOUT,
+        )
 
 
 def _start_sharevox() -> subprocess.Popen:
@@ -410,21 +416,21 @@ def _start_sharevox() -> subprocess.Popen:
     env["PYTHONPATH"] = "/opt/sharevox_pkgs"
     prev_ld = env.get("LD_LIBRARY_PATH", "")
     env["LD_LIBRARY_PATH"] = f"/opt/sharevox_libs:{{prev_ld}}" if prev_ld else "/opt/sharevox_libs"
-    log_f = open("/tmp/sharevox.log", "w", encoding="utf-8")
-    return subprocess.Popen(
-        [
-            "/opt/python/bin/python3", "./run.py",
-            "--use_gpu",
-            "--voicelib_dir", "/opt/sharevox_core/",
-            "--runtime_dir", "/opt/onnxruntime/lib",
-            "--host", "127.0.0.1",
-            "--port", "50025",
-        ],
-        cwd="/opt/sharevox_engine",
-        env=env,
-        stdout=log_f,
-        stderr=subprocess.STDOUT,
-    )
+    with open("/tmp/sharevox.log", "w", encoding="utf-8") as log_f:
+        return subprocess.Popen(
+            [
+                "/opt/python/bin/python3", "./run.py",
+                "--use_gpu",
+                "--voicelib_dir", "/opt/sharevox_core/",
+                "--runtime_dir", "/opt/onnxruntime/lib",
+                "--host", "127.0.0.1",
+                "--port", "50025",
+            ],
+            cwd="/opt/sharevox_engine",
+            env=env,
+            stdout=log_f,
+            stderr=subprocess.STDOUT,
+        )
 
 
 def _start_coeiroink() -> subprocess.Popen:
@@ -437,14 +443,14 @@ def _start_coeiroink() -> subprocess.Popen:
     )
     prev_ld = env.get("LD_LIBRARY_PATH", "")
     env["LD_LIBRARY_PATH"] = f"{{ld_extra}}:{{prev_ld}}" if prev_ld else ld_extra
-    log_f = open("/tmp/coeiroink.log", "w", encoding="utf-8")
-    return subprocess.Popen(
-        [f"{{eng_dir}}/engine"],
-        cwd=eng_dir,
-        env=env,
-        stdout=log_f,
-        stderr=subprocess.STDOUT,
-    )
+    with open("/tmp/coeiroink.log", "w", encoding="utf-8") as log_f:
+        return subprocess.Popen(
+            [f"{{eng_dir}}/engine"],
+            cwd=eng_dir,
+            env=env,
+            stdout=log_f,
+            stderr=subprocess.STDOUT,
+        )
 
 
 def _wait_http(url: str, timeout_s: float = 180.0, proc: subprocess.Popen | None = None) -> float:
@@ -507,6 +513,46 @@ def _kill_engine(proc: subprocess.Popen) -> None:
         pass
 
 
+def _warmup_coeiroink() -> None:
+    """COEIROINK の PyTorch/CUDA カーネル初期化をスナップショット前に済ませる"""
+    try:
+        with urllib.request.urlopen(f"{{CI_BASE}}/v1/speakers", timeout=30.0) as resp:
+            speakers = json.loads(resp.read().decode("utf-8"))
+        if not isinstance(speakers, list) or not speakers:
+            return
+        target = None
+        for spk in speakers:
+            styles = spk.get("styles") or []
+            if styles and spk.get("speakerUuid"):
+                target = (str(spk["speakerUuid"]), int(styles[0].get("styleId", 0)))
+                break
+        if not target:
+            return
+        payload = json.dumps({{
+            "speakerUuid": target[0],
+            "styleId": target[1],
+            "text": "あ",
+            "speedScale": 1.0,
+            "pitchScale": 0.0,
+            "volumeScale": 1.0,
+            "intonationScale": 1.0,
+            "prePhonemeLength": 0.05,
+            "postPhonemeLength": 0.05,
+            "outputSamplingRate": 24000,
+        }}).encode("utf-8")
+        req = urllib.request.Request(
+            f"{{CI_BASE}}/v1/synthesis",
+            data=payload,
+            headers={{"Content-Type": "application/json"}},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=60.0) as resp:
+            wav = resp.read()
+        print(f"[coeiroink] warmup completed ({{len(wav)}} bytes, uuid={{target[0]}})")
+    except Exception as e:
+        print(f"[coeiroink] warmup skipped: {{e}}")
+
+
 def _boot_engine(name: str) -> subprocess.Popen:
     """1 エンジンを起動して応答を確認する。失敗時はログを出して後始末する"""
     proc = _start_engine(name)
@@ -515,6 +561,8 @@ def _boot_engine(name: str) -> subprocess.Popen:
         print(f"[{{name}}] ready in {{took:.1f}}s")
         if name != "coeiroink":
             _warmup_vv_like(VV_BASE if name == "voicevox" else SV_BASE, 3 if name == "voicevox" else 14)
+        else:
+            _warmup_coeiroink()
         return proc
     except Exception:
         _print_engine_log(name)
@@ -550,12 +598,27 @@ def _parse_ci_voice(voice_name: str) -> tuple[str, int]:
 
 
 def _read_cgroup_memory_mb() -> float:
-    for p in ("/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory/memory.usage_in_bytes"):
+    """ページキャッシュ (inactive_file) を控除した実質メモリ使用量 (MB) を返す"""
+    for p, stat_p in (
+        ("/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory.stat"),
+        ("/sys/fs/cgroup/memory/memory.usage_in_bytes", "/sys/fs/cgroup/memory/memory.stat"),
+    ):
         try:
             with open(p, "r", encoding="utf-8") as f:
                 raw = f.read().strip()
-            if raw.isdigit():
-                return int(raw) / (1024.0 * 1024.0)
+            if not raw.isdigit():
+                continue
+            usage = int(raw)
+            inactive_file = 0
+            try:
+                with open(stat_p, "r", encoding="utf-8") as sf:
+                    for line in sf:
+                        parts = line.split()
+                        if len(parts) == 2 and parts[0] in ("inactive_file", "total_inactive_file") and parts[1].isdigit():
+                            inactive_file = max(inactive_file, int(parts[1]))
+            except OSError:
+                pass
+            return max(0, usage - inactive_file) / (1024.0 * 1024.0)
         except OSError:
             continue
     return 0.0
@@ -627,14 +690,30 @@ class TTSBotModalNode:
 
     @modal.asgi_app(requires_proxy_auth=True)
     def api(self):
+        from contextlib import asynccontextmanager
         import httpx
         from fastapi import FastAPI, HTTPException, Response
         from pydantic import BaseModel
 
-        web_app = FastAPI()
         client = httpx.AsyncClient(timeout=60.0)
         ci_restart_lock = asyncio.Lock()
         ci_last_restart = {{"ts": 0.0}}
+        ci_inflight = {{"count": 0}}
+        ci_idle_event = asyncio.Event()
+        ci_idle_event.set()
+        bg_tasks: set[asyncio.Task] = set()
+
+        def _spawn_bg(coro) -> None:
+            task = asyncio.create_task(coro)
+            bg_tasks.add(task)
+            task.add_done_callback(bg_tasks.discard)
+
+        @asynccontextmanager
+        async def _lifespan(_app):
+            yield
+            await client.aclose()
+
+        web_app = FastAPI(lifespan=_lifespan)
 
         async def _maybe_refresh_coeiroink_memory():
             if "coeiroink" not in ENABLED_ENGINES:
@@ -650,6 +729,13 @@ class TTSBotModalNode:
             async with ci_restart_lock:
                 if (time.monotonic() - ci_last_restart["ts"]) < CI_MEMORY_RESTART_COOLDOWN_SEC:
                     return
+                # 進行中の並列 COEIROINK リクエストを最大 15 秒待ってから安全に再起動
+                if ci_inflight["count"] > 0:
+                    try:
+                        await asyncio.wait_for(ci_idle_event.wait(), timeout=15.0)
+                    except asyncio.TimeoutError:
+                        print("[COEIROINK RAM-Guard] Deferred refresh: inflight request still active.")
+                        return
                 ci_last_restart["ts"] = time.monotonic()
                 print(f"[COEIROINK RAM-Guard] Memory {{mem_mb:.0f}}MB >= {{CI_MEMORY_GUARD_MB}}MB. Refreshing engine process.")
                 old_proc = getattr(self, "procs", {{}}).get("coeiroink")
@@ -658,17 +744,32 @@ class TTSBotModalNode:
                         old_proc.terminate()
                         await asyncio.to_thread(old_proc.wait, 10)
                     except Exception:
-                        try:
-                            old_proc.kill()
-                        except Exception:
-                            pass
+                        _kill_engine(old_proc)
                 new_proc = _start_coeiroink()
                 self.procs["coeiroink"] = new_proc
                 try:
-                    await asyncio.to_thread(_wait_http, f"{{CI_BASE}}/docs", 90.0)
+                    await asyncio.to_thread(_wait_http, f"{{CI_BASE}}/docs", 90.0, new_proc)
+                    self.failed_engines.pop("coeiroink", None)
                     print("[COEIROINK RAM-Guard] Engine process refreshed and healthy.")
                 except Exception as e:
+                    _print_engine_log("coeiroink")
+                    _kill_engine(new_proc)
+                    self.failed_engines["coeiroink"] = str(e)[:200]
                     print(f"[COEIROINK RAM-Guard] Engine refresh wait failed: {{e}}")
+
+        async def _has_vv_style(base: str, style_id: int) -> bool | None:
+            try:
+                rs = await client.get(f"{{base}}/speakers", timeout=5.0)
+                if rs.status_code != 200:
+                    return None
+                speakers = rs.json()
+                for spk in speakers:
+                    for st in (spk.get("styles") or []):
+                        if st.get("id") == style_id:
+                            return True
+                return False
+            except Exception:
+                return None
 
         class TTSRequest(BaseModel):
             engine: str = "voicevox"
@@ -684,6 +785,8 @@ class TTSBotModalNode:
 
         @web_app.get("/ping")
         async def ping():
+            with _nvme_lock:
+                nvme_list = sorted(_nvme_cached)
             return {{
                 "ok": True,
                 "template_version": TEMPLATE_VERSION,
@@ -692,7 +795,7 @@ class TTSBotModalNode:
                 "memory_spec": list(MEMORY_SPEC),
                 "memory_mb": round(_read_cgroup_memory_mb(), 1),
                 "coeiroink_models": self.coeiroink_models,
-                "coeiroink_nvme_cached": sorted(_nvme_cached),
+                "coeiroink_nvme_cached": nvme_list,
             }}
 
         @web_app.post("/tts")
@@ -709,25 +812,47 @@ class TTSBotModalNode:
             if eng in ("voicevox", "sharevox"):
                 base = VV_BASE if eng == "voicevox" else SV_BASE
                 style_id = _extract_style_id(req.voice_name, "vv_" if eng == "voicevox" else "sv_", 3 if eng == "voicevox" else 14)
-                if isinstance(req.precomputed_query, dict) and req.precomputed_query.get("accent_phrases"):
-                    qdata = dict(req.precomputed_query)
-                else:
-                    rq = await client.post(f"{{base}}/audio_query", params={{"text": req.text, "speaker": style_id}})
-                    if rq.status_code != 200:
-                        raise HTTPException(status_code=502, detail=f"{{eng}} audio_query {{rq.status_code}}")
-                    qdata = rq.json()
-                qdata["speedScale"] = max(0.5, min(2.0, float(req.speed)))
-                qdata["pitchScale"] = max(-0.15, min(0.15, float(req.pitch)))
-                qdata["outputSamplingRate"] = 24000
-                if req.pre_phoneme_length is not None:
-                    qdata["prePhonemeLength"] = float(req.pre_phoneme_length)
-                if req.post_phoneme_length is not None:
-                    qdata["postPhonemeLength"] = float(req.post_phoneme_length)
-                rs = await client.post(f"{{base}}/synthesis", params={{"speaker": style_id}}, json=qdata)
-                if rs.status_code != 200:
-                    raise HTTPException(status_code=502, detail=f"{{eng}} synthesis {{rs.status_code}}")
-                wav_bytes = rs.content
+                try:
+                    if isinstance(req.precomputed_query, dict) and req.precomputed_query.get("accent_phrases"):
+                        qdata = dict(req.precomputed_query)
+                    else:
+                        rq = await client.post(f"{{base}}/audio_query", params={{"text": req.text, "speaker": style_id}})
+                        if rq.status_code != 200:
+                            if rq.status_code in (422, 500) and await _has_vv_style(base, style_id) is False:
+                                raise HTTPException(
+                                    status_code=404,
+                                    detail=f"unsupported_style: {{eng}} style {{style_id}}",
+                                    headers={{"X-Unsupported-Style": "1"}},
+                                )
+                            raise HTTPException(status_code=502, detail=f"{{eng}} audio_query {{rq.status_code}}")
+                        qdata = rq.json()
+                    qdata["speedScale"] = max(0.5, min(2.0, float(req.speed)))
+                    qdata["pitchScale"] = max(-0.15, min(0.15, float(req.pitch)))
+                    qdata["outputSamplingRate"] = 24000
+                    if req.pre_phoneme_length is not None:
+                        qdata["prePhonemeLength"] = float(req.pre_phoneme_length)
+                    if req.post_phoneme_length is not None:
+                        qdata["postPhonemeLength"] = float(req.post_phoneme_length)
+                    rs = await client.post(f"{{base}}/synthesis", params={{"speaker": style_id}}, json=qdata)
+                    if rs.status_code != 200:
+                        if rs.status_code in (422, 500) and await _has_vv_style(base, style_id) is False:
+                            raise HTTPException(
+                                status_code=404,
+                                detail=f"unsupported_style: {{eng}} style {{style_id}}",
+                                headers={{"X-Unsupported-Style": "1"}},
+                            )
+                        raise HTTPException(status_code=502, detail=f"{{eng}} synthesis {{rs.status_code}}")
+                    wav_bytes = rs.content
+                except HTTPException:
+                    raise
+                except httpx.HTTPError as e:
+                    raise HTTPException(status_code=502, detail=f"{{eng}} connection error: {{type(e).__name__}}")
             else:
+                if ci_restart_lock.locked():
+                    async with ci_restart_lock:
+                        pass
+                if "coeiroink" in self.failed_engines:
+                    raise HTTPException(status_code=503, detail="Engine failed to start: coeiroink")
                 spk_uuid, style_id = _parse_ci_voice(req.voice_name)
                 payload = {{
                     "speakerUuid": spk_uuid,
@@ -743,18 +868,32 @@ class TTSBotModalNode:
                 }}
                 if isinstance(req.prosody_detail, list) and req.prosody_detail:
                     payload["prosodyDetail"] = req.prosody_detail
-                rs = await client.post(f"{{CI_BASE}}/v1/synthesis", json=payload)
+                ci_inflight["count"] += 1
+                ci_idle_event.clear()
+                try:
+                    rs = await client.post(f"{{CI_BASE}}/v1/synthesis", json=payload)
+                except httpx.HTTPError as e:
+                    raise HTTPException(status_code=502, detail=f"coeiroink connection error: {{type(e).__name__}}")
+                finally:
+                    ci_inflight["count"] = max(0, ci_inflight["count"] - 1)
+                    if ci_inflight["count"] == 0:
+                        ci_idle_event.set()
                 if rs.status_code != 200:
                     raise HTTPException(status_code=502, detail=f"coeiroink synthesis {{rs.status_code}}")
                 wav_bytes = rs.content
                 # 使用済みモデルをバックグラウンドで無料ローカル NVMe (/tmp) へオンデマンド昇格
                 ci_dir_name = getattr(self, "coeiroink_uuid_to_dir", {{}}).get(str(spk_uuid).strip().lower())
-                if ci_dir_name in _nvme_cached:
-                    _nvme_lru[ci_dir_name] = time.time()
-                if ci_dir_name and ci_dir_name not in _nvme_cached:
-                    asyncio.create_task(asyncio.to_thread(_promote_coeiroink_model_to_nvme, ci_dir_name))
+                if ci_dir_name:
+                    need_promote = False
+                    with _nvme_lock:
+                        if ci_dir_name in _nvme_cached:
+                            _nvme_lru[ci_dir_name] = time.time()
+                        elif ci_dir_name not in _nvme_in_progress:
+                            need_promote = True
+                    if need_promote:
+                        _spawn_bg(asyncio.to_thread(_promote_coeiroink_model_to_nvme, ci_dir_name))
                 if _read_cgroup_memory_mb() >= CI_MEMORY_GUARD_MB:
-                    asyncio.create_task(_maybe_refresh_coeiroink_memory())
+                    _spawn_bg(_maybe_refresh_coeiroink_memory())
 
             synth_ms = (time.perf_counter() - t0) * 1000.0
             if req.format == "wav_gzip":

@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 import aiohttp
 
 from src.config import TTSNodeConfig
-from src.tts.base import EngineScopedTTSError, TTSConnectionError, TTSError
+from src.tts.base import EngineScopedTTSError, TTSConnectionError, TTSError, UnsupportedStyleError
 from src.tts.node_pool import TTSNode
 from src.utils.alert_service import (
     CATEGORY_WORKER,
@@ -381,6 +381,8 @@ class ModalServerlessNode(TTSNode):
         if "label" in worker_record and worker_record["label"]:
             self.label = str(worker_record["label"]).strip()
             self.hostname = self.label
+        if "is_admin_worker" in worker_record:
+            self.is_admin_worker = bool(worker_record["is_admin_worker"])
         if "enabled" in worker_record:
             self.enabled = bool(worker_record["enabled"])
         if "engines" in worker_record and isinstance(worker_record["engines"], list):
@@ -425,6 +427,10 @@ class ModalServerlessNode(TTSNode):
         if "max_containers" in worker_record:
             self.max_containers = max(1, min(3, int(worker_record["max_containers"])))
             self.set_max_concurrent(min(4, self.max_containers * 2))
+            if len(self._billing_slots) > self.max_containers:
+                # 縮小時は課金済み終了時刻の遅いスロットを優先保持
+                self._billing_slots.sort(key=lambda s: s[1], reverse=True)
+                self._billing_slots = self._billing_slots[: self.max_containers]
 
     @property
     def effective_cost_usd(self) -> float:
@@ -470,6 +476,11 @@ class ModalServerlessNode(TTSNode):
         self.request_count = 0
         self._billing_slots.clear()
         return True
+
+    async def roll_month_locked(self, year_month: str) -> bool:
+        """_billing_lock を取得して安全に月替わりリセットを実行"""
+        async with self._billing_lock:
+            return self.roll_month(year_month)
 
     def _consume_billing_window(self, start: float, end: float) -> float:
         """要求 [start, end] で新たに課金される秒数。重なった要求は別コンテナとして数える"""
@@ -651,12 +662,19 @@ class ModalServerlessNode(TTSNode):
         return False
 
     def _apply_ping_result(self, data: Any) -> None:
-        """/ping が報告した起動失敗エンジンを外す"""
-        failed = data.get("failed_engines") if isinstance(data, dict) else None
-        if not isinstance(failed, dict):
+        """/ping が報告した正常エンジンを回復させ、起動失敗エンジンを外す"""
+        if not isinstance(data, dict):
             return
-        for eng, msg in failed.items():
-            self.mark_engine_failed(str(eng), f"コンテナ内で起動していません: {msg}", ENGINE_MISSING_COOLDOWN_SECONDS)
+        healthy_engines = data.get("engines")
+        if isinstance(healthy_engines, list):
+            for eng in healthy_engines:
+                ek = str(eng or "").strip().lower()
+                self._engine_failures.pop(ek, None)
+                self._engine_unhealthy_until.pop(ek, None)
+        failed = data.get("failed_engines")
+        if isinstance(failed, dict):
+            for eng, msg in failed.items():
+                self.mark_engine_failed(str(eng), f"コンテナ内で起動していません: {msg}", ENGINE_MISSING_COOLDOWN_SECONDS)
 
     async def synthesize(
         self,
@@ -698,7 +716,7 @@ class ModalServerlessNode(TTSNode):
         if post_phoneme_length is not None:
             payload["post_phoneme_length"] = float(post_phoneme_length)
 
-        eff_timeout = max(float(timeout_seconds), 10.0 if self.is_warm else 25.0)
+        eff_timeout = max(float(timeout_seconds), 10.0 if self.is_warm else 60.0)
         req_timeout = aiohttp.ClientTimeout(total=eff_timeout, connect=5.0)
         session = await self._get_http_session()
         target_url = f"{self.endpoint_url}/tts"
@@ -710,14 +728,28 @@ class ModalServerlessNode(TTSNode):
                 if resp.status == 200:
                     body = await resp.read()
                     req_end = time.monotonic()
-                    await self._record_billing_window(req_start, req_end, synth_ms=(req_end - req_start) * 1000.0)
                     fmt = (resp.headers.get("X-Audio-Format") or "").lower()
                     if fmt == "wav_gzip" or (len(body) >= 2 and body[0] == 0x1F and body[1] == 0x8B):
                         wav_bytes = await asyncio.to_thread(gzip.decompress, body)
                     else:
                         wav_bytes = body
                     if len(wav_bytes) < 44:
+                        # 空 WAV は失敗扱い (成功リクエスト数 +1 しない)
+                        safe_create_task(
+                            self._record_billing_window(req_start, req_end, synth_ms=0.0),
+                            name=f"modal_bill_empty_{self.worker_id}",
+                        )
                         raise EngineScopedTTSError(f"Modal worker '{self.label}' returned empty WAV ({len(wav_bytes)} bytes).")
+                    # TTFS 短縮: warm 状態とインメモリ予算を即時更新し、DB 永続化は非同期で実行
+                    self._warm_until_monotonic = max(
+                        self._warm_until_monotonic,
+                        req_end + max(5.0, float(self.scaledown_seconds) - 5.0),
+                    )
+                    self._last_synth_monotonic = max(self._last_synth_monotonic, req_end)
+                    safe_create_task(
+                        self._record_billing_window(req_start, req_end, synth_ms=(req_end - req_start) * 1000.0),
+                        name=f"modal_bill_{self.worker_id}",
+                    )
                     self.last_heartbeat = time.time()
                     self._engine_failures.pop(eng, None)
                     self._engine_unhealthy_until.pop(eng, None)
@@ -729,8 +761,16 @@ class ModalServerlessNode(TTSNode):
                 if "modal-http" in err_text.lower():
                     # アプリ停止中など、コンテナに届く前に Modal 側が返したエラー
                     raise TTSConnectionError(f"Modal endpoint HTTP {resp.status} on '{self.label}': {err_text}")
-                # ここから先はコンテナが応答している: 費用を計上し、失敗したエンジンだけを外す
-                await self._record_billing_window(req_start, time.monotonic(), synth_ms=0.0)
+                # ここから先はコンテナが応答している: 費用を計上し、未保有スタイル/失敗エンジンを適切に切り分け
+                safe_create_task(
+                    self._record_billing_window(req_start, time.monotonic(), synth_ms=0.0),
+                    name=f"modal_bill_err_{self.worker_id}",
+                )
+                if resp.status == 404 and (
+                    resp.headers.get("X-Unsupported-Style") == "1"
+                    or "unsupported_style" in err_text.lower()
+                ):
+                    raise UnsupportedStyleError(f"Modal worker '{self.label}' does not have style '{voice_name}' for {eng}.")
                 if resp.status in (400, 404, 422, 502, 503):
                     raise EngineScopedTTSError(
                         f"Modal synthesis error HTTP {resp.status} on '{self.label}': {err_text}",
@@ -776,5 +816,6 @@ class ModalServerlessNode(TTSNode):
         d["billing_source"] = self.billing_source
         d["est_gpu_seconds"] = round(self.est_gpu_seconds, 1)
         d["auto_resume_monthly"] = self.auto_resume_monthly
+        d["allow_background"] = self.allow_background
         d["exclusive_guild_id"] = self.exclusive_guild_id
         return d

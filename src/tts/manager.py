@@ -9,6 +9,7 @@ import asyncio
 import contextvars
 import logging
 import re
+from collections import OrderedDict
 import aiohttp
 from pathlib import Path
 from typing import Dict, Any, Optional, List, Tuple, Callable, Awaitable, Set
@@ -33,7 +34,14 @@ from .sharevox_tts import SharevoxTTSClient
 from .coeiroink_tts import CoeiroinkTTSClient, build_coeiroink_warmup_payload
 from .edge_tts import EdgeTTSClient
 from .openjtalk_tts import OpenJTalkTTSClient
-from .node_pool import TTSNodePool, background_synthesis, pool_has_ready_node, scan_local_coeiroink_models
+from .node_pool import (
+    TTSNodePool,
+    background_synthesis,
+    is_cold_node,
+    is_node_allowed_now,
+    pool_has_ready_node,
+    scan_local_coeiroink_models,
+)
 from src.resource_manager import HighLoadFallbackException, SynthesisTimeoutException
 
 logger = logging.getLogger(__name__)
@@ -89,7 +97,6 @@ class TTSManager:
         self.modal_worker_nodes: Dict[str, Any] = {}
         # 予算停止中の Modal ワーカーを再デプロイする処理 (WebServer が設定する)
         self.modal_resume_handler: Optional[Callable[[str], Awaitable[List[str]]]] = None
-        self._last_modal_year_month: str = ""
 
         # 各TTSクライアントの初期化
         self.azure_client = AzureTTSClient(
@@ -135,9 +142,9 @@ class TTSManager:
         self.last_synthesis_meta: Dict[str, Any] = {}
         self.last_chunk_meta: Dict[str, Any] = {}
         self._recent_chunk_meta: Dict[Tuple[str, str], Dict[str, Any]] = {}
-        # 同一パーツのローカル合成の共有 (シングルフライト): key=(provider, voice, text, pitch, speed)
-        self._inflight_local: Dict[Tuple[str, str, str, str, float], "_InflightLocal"] = {}
-        self._inflight_join_info: Dict[Tuple[str, str], Any] = {}
+        # 同一パーツのローカル合成の共有 (シングルフライト): key=(provider, voice, text, pitch, speed, prosody_sig, guild_id)
+        self._inflight_local: Dict[Tuple[Any, ...], "_InflightLocal"] = {}
+        self._inflight_join_info: "OrderedDict[Tuple[str, str], Any]" = OrderedDict()
         self.singleflight_shadow_hits = 0
 
         # Google Cloud TTS 月間文字数キャッシュ (TTL: 60秒) (PERF-4)
@@ -612,7 +619,10 @@ class TTSManager:
                 # 3. Modal: 月替わりの集計リセットと、予算停止中ワーカーの復帰
                 cur_ym = current_utc_year_month()
                 for m_node in list(self.modal_worker_nodes.values()):
-                    m_node.roll_month(cur_ym)
+                    if hasattr(m_node, "roll_month_locked"):
+                        await m_node.roll_month_locked(cur_ym)
+                    else:
+                        m_node.roll_month(cur_ym)
                 if self.modal_resume_handler is not None:
                     await self.modal_resume_handler(cur_ym)
 
@@ -958,10 +968,26 @@ class TTSManager:
 
         # 外部GPUノードが稼働している場合は、Master自機コンテナ起動とホスト排他ロックをバイパスして即時並行実行
         model_name = str(style_val) if engine_name == "coeiroink" and style_val else None
+        style_id_int: Optional[int] = None
+        if engine_name in ("voicevox", "sharevox"):
+            try:
+                raw_s = str(style_val or "")
+                for pfx in ("vv_", "sv_"):
+                    if raw_s.startswith(pfx):
+                        raw_s = raw_s[len(pfx):]
+                style_id_int = int(raw_s)
+            except (ValueError, TypeError):
+                style_id_int = None
+
         has_ready_gpu = pool.has_active_external_gpu_node(guild_id, model_name)
-        if not has_ready_gpu:
-            # 使える GPU が無いので、未起動の Modal があれば裏で起動を始めておく
-            pool.kick_cold_nodes(guild_id, model_name)
+        has_local_gpu = (
+            pool.has_active_non_modal_gpu_node(guild_id, model_name)
+            if hasattr(pool, "has_active_non_modal_gpu_node")
+            else has_ready_gpu
+        )
+        if not has_ready_gpu and not has_local_gpu:
+            # 使える GPU (Master ローカル含む) が無いので、未起動の Modal があれば裏で起動を始めておく
+            pool.kick_cold_nodes(guild_id, model_name, style_id=style_id_int)
         if has_ready_gpu:
             try:
                 return await client.synthesize(
@@ -975,11 +1001,41 @@ class TTSManager:
             except Exception as e:
                 logger.warning(f"{engine_name.upper()} external GPU chunk synthesis failed: {e}")
 
-        # 外部ノードプールに利用可能なノードが1台もいない場合、Master自機コンテナの起動を試行
-        if self.resource_manager and not pool_has_ready_node(pool, guild_id):
+        # 外部ノードプールに利用可能なノード (engine/model 対応済み) が1台もいない場合、Master自機コンテナの起動を試行
+        has_ready_any = pool_has_ready_node(pool, guild_id, engine=engine_name, model_name=model_name)
+        if self.resource_manager and not has_ready_any:
             ready = await self.resource_manager.start_engine(engine_name, wait_healthy=True, timeout=25.0)
-            if not ready and not pool_has_ready_node(pool, guild_id, include_cold=True):
+            if not ready and not pool_has_ready_node(pool, guild_id, engine=engine_name, model_name=model_name, include_cold=True):
                 return None
+
+        # 外部ノード (外部 CPU ワーカーや起動済み Modal) へ委譲できる場合は Master CPU 保護スロットを占有しない
+        has_ready_external = any(
+            getattr(n, "is_external", False)
+            and n.is_available
+            and is_node_allowed_now(n)
+            and not is_cold_node(n)
+            and n.supports_model(engine_name, model_name)
+            and (style_id_int is None or not hasattr(n, "supports_style") or n.supports_style(style_id_int))
+            and (not getattr(n, "exclusive_guild_id", None) or (guild_id is not None and str(n.exclusive_guild_id) == str(guild_id)))
+            for n in getattr(pool, "nodes", [])
+        )
+        if has_ready_external:
+            try:
+                res = await client.synthesize(
+                    text=text,
+                    voice_name=style_val,
+                    pitch=pitch,
+                    speed=speed,
+                    is_longest_chunk=is_longest_chunk,
+                    **route_kwargs
+                )
+                if res and self.resource_manager:
+                    self.resource_manager.mark_engine_used(engine_name)
+                return res
+            except Exception as e:
+                logger.warning(f"{engine_name.upper()} external chunk synthesis failed: {e}")
+                return None
+
         slot_ctx = self.resource_manager.acquire_synthesis_slot(engine_name) if self.resource_manager else self._local_synthesis_lock
         try:
             async with slot_ctx:
@@ -1331,10 +1387,14 @@ class TTSManager:
                 post_phoneme_length=post_phoneme_length,
             )
             prim_task, inflight_entry, joined = self._acquire_local_task(
-                (prim_prov, prim_param, local_task_text, str(pitch), float(speed), prosody_sig or ""),
+                (prim_prov, prim_param, local_task_text, str(pitch), float(speed), prosody_sig or "", str(guild_id or "")),
                 lambda: _call_provider(prim_prov, prim_param),
             )
-            self._inflight_join_info[(str(speaker_id), text)] = joined
+            join_key = (str(speaker_id), text)
+            self._inflight_join_info.pop(join_key, None)
+            self._inflight_join_info[join_key] = joined
+            while len(self._inflight_join_info) > 512:
+                self._inflight_join_info.pop(next(iter(self._inflight_join_info)), None)
             t_prim_start = time.time()
             cloud_task: Optional[asyncio.Task] = None
 
@@ -1427,6 +1487,11 @@ class TTSManager:
                             if prim_audio is not None:
                                 if not cloud_task.done():
                                     cloud_task.cancel()
+                                else:
+                                    try:
+                                        cloud_task.exception()
+                                    except BaseException:
+                                        pass
                                 self._store_chunk_meta(
                                     text=text,
                                     speaker_id=speaker_id,
@@ -1661,6 +1726,11 @@ class TTSManager:
     ) -> Optional[int]:
         if not hasattr(client, "fetch_audio_query_from_kana"):
             return None
+        # HTTP クエリ送信先が存在しない (Modal / WS 専用構成など) 場合は SudachiPy + Mecari 計算をスキップ
+        if hasattr(client, "_resolve_query_target_url") and getattr(getattr(client, "node_pool", None), "nodes", None):
+            style_id_opt = client._extract_style_id(voice_param) if hasattr(client, "_extract_style_id") else None
+            if not client._resolve_query_target_url(guild_id=guild_id, style_id=style_id_opt):
+                return None
         kana_res = build_voicevox_kana_from_chunks(body_local_texts, get_sudachi_tokenizer)
         if kana_res is None:
             return None
@@ -2476,8 +2546,12 @@ class TTSManager:
 
                     # エンジン更新の途中で、稼働中のどのノードもまだ持っていない声は作らない (次回の起動時か試聴時に生成される)
                     if pool and prov in ("voicevox", "sharevox"):
-                        style_id = self.voicevox_client._extract_style_id(voice_cfg.voice_name)
-                        ready_nodes = [n for n in pool.nodes if n.is_available]
+                        prov_client = self.voicevox_client if prov == "voicevox" else self.sharevox_client
+                        style_id = prov_client._extract_style_id(voice_cfg.voice_name)
+                        ready_nodes = [
+                            n for n in pool.nodes
+                            if n.is_available and is_node_allowed_now(n) and not is_cold_node(n)
+                        ]
                         if ready_nodes and not any(n.supports_style(style_id) for n in ready_nodes):
                             logger.info(f"Preview for {spk_id} skipped: no running {prov} node has style {style_id} yet.")
                             fail_cnt += 1

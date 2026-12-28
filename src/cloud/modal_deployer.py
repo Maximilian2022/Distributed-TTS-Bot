@@ -35,15 +35,19 @@ _SAFE_TOKEN_FORMAT_RE = re.compile(r"^[A-Za-z0-9_\-\.]{8,160}$")
 _MAX_LOG_BYTES = 8192
 
 
-def sanitize_modal_output(text: str, secrets_to_mask: Sequence[str] = ()) -> str:
-    """Modal CLI 出力からトークン・シークレットを完全マスクし、末尾 8KB に制限"""
+def sanitize_modal_output(
+    text: str,
+    secrets_to_mask: Sequence[str] = (),
+    max_bytes: Optional[int] = _MAX_LOG_BYTES,
+) -> str:
+    """Modal CLI 出力からトークン・シークレットを完全マスクし、必要に応じて末尾 8KB に制限"""
     cleaned = str(text or "")
     for sec in secrets_to_mask:
         if sec and len(sec) >= 4:
             cleaned = cleaned.replace(sec, "[REDACTED]")
     cleaned = _SECRET_PATTERN_RE.sub("[REDACTED]", cleaned)
-    if len(cleaned) > _MAX_LOG_BYTES:
-        cleaned = "...(先頭省略)...\n" + cleaned[-_MAX_LOG_BYTES:]
+    if max_bytes is not None and len(cleaned) > max_bytes:
+        cleaned = "...(先頭省略)...\n" + cleaned[-max_bytes:]
     return cleaned
 
 
@@ -127,8 +131,19 @@ class ModalDeployer:
                 except Exception:
                     pass
                 return 124, f"Modal CLI timed out after {timeout:.0f}s."
+            except asyncio.CancelledError:
+                try:
+                    proc.kill()
+                    await proc.wait()
+                except Exception:
+                    pass
+                raise
             raw_text = (stdout_bytes or b"").decode("utf-8", errors="replace")
-            return rc, sanitize_modal_output(raw_text, secrets_to_mask=(tid, tsec))
+            return rc, sanitize_modal_output(
+                raw_text,
+                secrets_to_mask=(tid, tsec),
+                max_bytes=None,
+            )
 
     async def verify_credentials(self, token_id: str, token_secret: str) -> Dict[str, Any]:
         """Modal API トークンの接続テストを実施"""
@@ -151,10 +166,11 @@ class ModalDeployer:
                 "workspace": workspace,
                 "message": "Modal アカウントへの接続に成功しました。",
             }
+        safe_out = sanitize_modal_output(out, secrets_to_mask=(tid, tsec))
         return {
             "ok": False,
-            "message": format_friendly_modal_error(out),
-            "detail": out[-500:],
+            "message": format_friendly_modal_error(safe_out),
+            "detail": safe_out[-500:],
         }
 
     async def ensure_proxy_token(
@@ -233,6 +249,13 @@ class ModalDeployer:
                 except Exception:
                     pass
                 raise RuntimeError("Proxy Auth トークン発行がタイムアウトしました。")
+            except asyncio.CancelledError:
+                try:
+                    proc.kill()
+                    await proc.wait()
+                except Exception:
+                    pass
+                raise
             rc = int(proc.returncode or 0)
             raw_out = (stdout_bytes or b"").decode("utf-8", errors="replace")
 
@@ -322,12 +345,21 @@ class ModalDeployer:
                     meta_uuid = str(json.loads(meta_file.read_text(encoding="utf-8")).get("speakerUuid", "")).lower()
                 except Exception:
                     pass
-            if any(
-                p == n_low
-                or p.startswith(f"{n_low}_")
-                or (meta_uuid and (p == meta_uuid or p.startswith(f"{meta_uuid}_") or p == f"ci_{meta_uuid}" or p.startswith(f"ci_{meta_uuid}_")))
-                for p in pin_set
-            ):
+            def _match_pin(p: str) -> bool:
+                if p == n_low or p.startswith(f"{n_low}_"):
+                    return True
+                if not meta_uuid:
+                    return False
+                p_clean = p[3:] if p.startswith("ci_") else p
+                p_head = p_clean.split("_", 1)[0]
+                if p_clean == meta_uuid or p_head == meta_uuid:
+                    return True
+                # ci_<uuid8>_<styleId> 形式 (短縮 UUID 8 文字) の前方一致にも対応
+                if len(p_head) >= 8 and meta_uuid.startswith(p_head):
+                    return True
+                return False
+
+            if any(_match_pin(p) for p in pin_set):
                 selected.append((name, path))
         return selected if selected else discovered[:3]
 
@@ -433,7 +465,7 @@ class ModalDeployer:
             if on_model_synced is not None:
                 await on_model_synced(sorted(synced_set))
 
-        synced_names = sorted(synced_set | existing_names)
+        synced_names = sorted(synced_set)
         await _log(f"モデル差分同期完了 (新規転送: {len(uploaded)}件 / 既存スキップ: {len(skipped)}件 / 合計: {len(synced_names)}件)")
         return {
             "synced_models": synced_names,
@@ -493,6 +525,13 @@ class ModalDeployer:
                 except Exception:
                     pass
                 return ""
+            except asyncio.CancelledError:
+                try:
+                    proc.kill()
+                    await proc.wait()
+                except Exception:
+                    pass
+                raise
         if rc != 0:
             err = sanitize_modal_output((stderr_bytes or b"").decode("utf-8", errors="replace"), secrets_to_mask=(tid, tsec))
             logger.warning(f"⚠️ [Modal] resolve_endpoint_url failed for '{safe_app}': {err[:200]}")
@@ -553,9 +592,10 @@ class ModalDeployer:
                 timeout=900.0,
             )
 
+        safe_out = sanitize_modal_output(out, secrets_to_mask=(token_id, token_secret))
         if rc != 0:
-            friendly = format_friendly_modal_error(out)
-            raise RuntimeError(f"{friendly}\n{out[-1200:]}")
+            friendly = format_friendly_modal_error(safe_out)
+            raise RuntimeError(f"{friendly}\n{safe_out[-1200:]}")
 
         endpoint_url = ""
         for match in _MODAL_URL_RE.findall(out):
@@ -567,7 +607,7 @@ class ModalDeployer:
             # Rich 出力の桁切り詰め等で CLI ログから取れなかった場合は SDK 経由で完全 URL を取得
             endpoint_url = await self.resolve_endpoint_url(token_id, token_secret, app_name)
         if not endpoint_url:
-            raise RuntimeError(f"デプロイは完了しましたが、有効な .modal.run エンドポイント URL を検出できませんでした。\n{out[-1000:]}")
+            raise RuntimeError(f"デプロイは完了しましたが、有効な .modal.run エンドポイント URL を検出できませんでした。\n{safe_out[-1000:]}")
 
         if log_cb is not None:
             await log_cb(f"Modal デプロイ成功 (template=v{MODAL_APP_TEMPLATE_VERSION}): {endpoint_url}")
@@ -575,18 +615,19 @@ class ModalDeployer:
         return {
             "endpoint_url": endpoint_url,
             "template_version": MODAL_APP_TEMPLATE_VERSION,
-            "log": out,
+            "log": safe_out,
         }
 
     async def stop_worker(self, token_id: str, token_secret: str, app_name: str) -> Tuple[bool, str]:
         """Modal アプリを停止 (非対話環境必須の --yes 付き)"""
         safe_app = validate_modal_name(app_name, "app_name")
         rc, out = await self._run_modal_cli(["app", "stop", safe_app, "--yes"], token_id, token_secret, timeout=60.0)
+        safe_out = sanitize_modal_output(out, secrets_to_mask=(token_id, token_secret))
         if rc == 0:
-            return True, out
-        if any(m in out.lower() for m in ("not found", "already stopped", "could not find", "no app with")):
-            return True, out
-        return False, format_friendly_modal_error(out)
+            return True, safe_out
+        if any(m in safe_out.lower() for m in ("not found", "already stopped", "could not find", "no app with")):
+            return True, safe_out
+        return False, format_friendly_modal_error(safe_out)
 
     async def fetch_billing_summary(
         self,

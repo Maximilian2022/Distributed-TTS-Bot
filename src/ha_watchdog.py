@@ -1431,102 +1431,126 @@ class HAWatchdog:
         if now - self.last_code_update_time < 60.0:
             return False
 
-        sync_url = f"{self.master_url}/api/ha/code_snapshot"
+        primary_url = self.direct_master_url if (self.is_direct_verified and self.direct_master_url) else self.master_url
+        candidate_urls = [primary_url]
+        if primary_url != self.master_url:
+            candidate_urls.append(self.master_url)
+
         headers = self._get_common_headers()
         if self.current_code_hash:
             headers["If-None-Match"] = f'"{self.current_code_hash}"'
 
-        req = urllib.request.Request(sync_url, headers=headers)
-        try:
-            with urllib.request.urlopen(req, timeout=30.0) as resp:
-                if resp.status == 304:
-                    self.current_code_hash = master_hash
-                    return True
+        for base_url in candidate_urls:
+            sync_url = f"{base_url}/api/ha/code_snapshot"
+            req = urllib.request.Request(sync_url, headers=headers)
+            try:
+                with urllib.request.urlopen(req, timeout=30.0) as resp:
+                    if resp.status == 304:
+                        self.current_code_hash = master_hash
+                        return True
 
-                if resp.status != 200:
-                    logger.warning(f"Code snapshot sync failed with HTTP {resp.status}")
-                    return False
-
-                compressed = resp.read()
-                code_hash = resp.headers.get("X-Code-Hash", master_hash)
-
-                # 解凍先ディレクトリの決定 (コンテナ内 /app/src またはローカル src)
-                custom_src = os.getenv("TTSBOT_SRC_DIR", "").strip()
-                if custom_src:
-                    target_src = Path(custom_src)
-                else:
-                    target_src = Path(__file__).resolve().parent
-                    if target_src.name != "src":
-                        target_src = target_src.parent / "src"
-
-                # 壊れたコードによるクラッシュループを防ぐため、まず一時ディレクトリへ安全展開
-                with tempfile.TemporaryDirectory() as tmp_dir:
-                    tmp_src = Path(tmp_dir) / "src"
-                    tmp_src.mkdir(parents=True, exist_ok=True)
-                    buf = io.BytesIO(compressed)
-                    with tarfile.open(fileobj=buf, mode="r:gz") as tar:
-                        for member in tar.getmembers():
-                            parts = Path(member.name).parts
-                            if parts and parts[0] == "src":
-                                rel_path = Path(*parts[1:])
-                            else:
-                                rel_path = Path(member.name)
-                            dest_path = tmp_src / rel_path
-                            if ".." in dest_path.parts:
-                                continue
-                            if member.isdir():
-                                dest_path.mkdir(parents=True, exist_ok=True)
-                            elif member.isfile():
-                                dest_path.parent.mkdir(parents=True, exist_ok=True)
-                                f = tar.extractfile(member)
-                                if f:
-                                    dest_path.write_bytes(f.read())
-
-                    # 展開された全Pythonファイルの構文正当性を検証 (Gate 2)
-                    syntax_ok = True
-                    for py_f in tmp_src.rglob("*.py"):
-                        try:
-                            py_compile.compile(str(py_f), doraise=True)
-                        except py_compile.PyCompileError as pe:
-                            logger.error(f"❌ [HA Watchdog] Downloaded code contains syntax error in {py_f.name}: {pe}. Aborting reload to prevent crash loop!")
-                            syntax_ok = False
-                            break
-
-                    if not syntax_ok:
+                    if resp.status == 410:
+                        self._handle_revocation()
                         return False
 
-                    # 構文検証合格: 本番ディレクトリへ配置
-                    target_src.mkdir(parents=True, exist_ok=True)
-                    for item in tmp_src.rglob("*"):
-                        if item.is_file():
-                            rel = item.relative_to(tmp_src)
-                            dest = target_src / rel
-                            dest.parent.mkdir(parents=True, exist_ok=True)
-                            dest.write_bytes(item.read_bytes())
+                    if resp.status != 200:
+                        logger.warning(f"Code snapshot sync failed with HTTP {resp.status} via {base_url}")
+                        continue
 
-                self.current_code_hash = code_hash
-                self.last_code_update_time = now
-                self._save_code_hash(code_hash)
-                self._save_last_code_update_time(now)
-                logger.info(f"✨ [HA Watchdog] Source code verified and synchronized successfully! (Hash: {code_hash[:10]}...)")
-                logger.info("🔄 [HA Watchdog] Reloading watchdog process to apply latest code...")
+                    compressed = resp.read()
+                    code_hash = resp.headers.get("X-Code-Hash", master_hash)
 
-                # プロセス自律リロード (メモリ上書き再起動)
-                os.execv(sys.executable, [sys.executable] + sys.argv)
-                return True
-        except urllib.error.HTTPError as e:
-            if e.code == 304:
-                self.current_code_hash = master_hash
-                self.last_code_update_time = now
-                self._save_code_hash(master_hash)
-                self._save_last_code_update_time(now)
-                logger.info("✓ [HA Watchdog] Source code is already up-to-date (304 Not Modified).")
-                return True
-            logger.error(f"Failed to synchronize code snapshot from Master (HTTP {e.code}): {e}")
-            return False
-        except Exception as e:
-            logger.error(f"Failed to synchronize code snapshot from Master: {e}")
-            return False
+                    # 解凍先ディレクトリの決定 (コンテナ内 /app/src またはローカル src)
+                    custom_src = os.getenv("TTSBOT_SRC_DIR", "").strip()
+                    if custom_src:
+                        target_src = Path(custom_src)
+                    else:
+                        target_src = Path(__file__).resolve().parent
+                        if target_src.name != "src":
+                            target_src = target_src.parent / "src"
+
+                    # 壊れたコードによるクラッシュループを防ぐため、まず一時ディレクトリへ安全展開
+                    with tempfile.TemporaryDirectory() as tmp_dir:
+                        tmp_src = Path(tmp_dir) / "src"
+                        tmp_src.mkdir(parents=True, exist_ok=True)
+                        buf = io.BytesIO(compressed)
+                        with tarfile.open(fileobj=buf, mode="r:gz") as tar:
+                            for member in tar.getmembers():
+                                parts = Path(member.name).parts
+                                if parts and parts[0] == "src":
+                                    rel_path = Path(*parts[1:])
+                                else:
+                                    rel_path = Path(member.name)
+                                dest_path = tmp_src / rel_path
+                                if ".." in dest_path.parts:
+                                    continue
+                                if member.isdir():
+                                    dest_path.mkdir(parents=True, exist_ok=True)
+                                elif member.isfile():
+                                    dest_path.parent.mkdir(parents=True, exist_ok=True)
+                                    f = tar.extractfile(member)
+                                    if f:
+                                        dest_path.write_bytes(f.read())
+
+                        # 展開された全Pythonファイルの構文正当性を検証 (Gate 2)
+                        syntax_ok = True
+                        for py_f in tmp_src.rglob("*.py"):
+                            try:
+                                py_compile.compile(str(py_f), doraise=True)
+                            except py_compile.PyCompileError as pe:
+                                logger.error(f"❌ [HA Watchdog] Downloaded code contains syntax error in {py_f.name}: {pe}. Aborting reload to prevent crash loop!")
+                                syntax_ok = False
+                                break
+
+                        if not syntax_ok:
+                            return False
+
+                        # 構文検証合格: 本番ディレクトリへ配置 & Master から削除された旧ファイルを安全掃除
+                        target_src.mkdir(parents=True, exist_ok=True)
+                        new_rel_files = set()
+                        for item in tmp_src.rglob("*"):
+                            if item.is_file():
+                                rel = item.relative_to(tmp_src)
+                                new_rel_files.add(rel.as_posix())
+                                dest = target_src / rel
+                                dest.parent.mkdir(parents=True, exist_ok=True)
+                                dest.write_bytes(item.read_bytes())
+
+                        for old_item in list(target_src.rglob("*")):
+                            if not old_item.is_file() or "__pycache__" in old_item.parts or old_item.suffix in (".pyc", ".pyo"):
+                                continue
+                            old_rel = old_item.relative_to(target_src).as_posix()
+                            if old_rel not in new_rel_files and old_item.suffix in (".py", ".html", ".js", ".css"):
+                                try:
+                                    old_item.unlink(missing_ok=True)
+                                except Exception:
+                                    pass
+
+                    self.current_code_hash = code_hash
+                    self.last_code_update_time = now
+                    self._save_code_hash(code_hash)
+                    self._save_last_code_update_time(now)
+                    logger.info(f"✨ [HA Watchdog] Source code verified and synchronized successfully via {base_url}! (Hash: {code_hash[:10]}...)")
+                    logger.info("🔄 [HA Watchdog] Reloading watchdog process to apply latest code...")
+
+                    # プロセス自律リロード (メモリ上書き再起動)
+                    os.execv(sys.executable, [sys.executable] + sys.argv)
+                    return True
+            except urllib.error.HTTPError as e:
+                if e.code == 304:
+                    self.current_code_hash = master_hash
+                    self.last_code_update_time = now
+                    self._save_code_hash(master_hash)
+                    self._save_last_code_update_time(now)
+                    logger.info("✓ [HA Watchdog] Source code is already up-to-date (304 Not Modified).")
+                    return True
+                if e.code == 410:
+                    self._handle_revocation()
+                    return False
+                logger.error(f"Failed to synchronize code snapshot from Master via {base_url} (HTTP {e.code}): {e}")
+            except Exception as e:
+                logger.error(f"Failed to synchronize code snapshot from Master via {base_url}: {e}")
+        return False
 
     @staticmethod
     def _compose_file_args() -> List[str]:

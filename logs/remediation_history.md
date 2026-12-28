@@ -759,3 +759,34 @@
 - **GitHub Release**: https://github.com/Maximilian2022/Distributed-TTS-Bot/releases/tag/Distributed-TTS-Bot-v2026.12.28.159
 - **CI (`docker-publish.yml`)**: Run ID `52331636977`（2m00s）成功、`madpiero/ttsbot:latest` 公開完了。
 - **本番反映**: `./update.sh --build --skip-git` 完了、`healthy`、起動エラー 0 件、マイグレーション 1 カラム適用。
+
+## 2026-12-29 08:38 全体実物監査に基づく不具合・不整合・効率化ポイント全件一括修正および本番反映
+- **背景**: 直前の全体実物監査で検出した不具合・不整合・効率化ポイント（`modal_pack_key` の `TypeError`、HA スナップショットの毎分 8.2 MB 転送、`logs/workers/` 膨張、Modal 管理・テンプレート信頼性、WebUI/セキュリティ/CSRF、プロソディ除外条件、リソース管理、Docker/ドキュメント整合性など）を一括修正し、回帰テスト追加・隔離サンドボックス検証・本番無停止反映を実施。
+- **主な修正内容 (31 ファイル修正 + `tests/test_full_audit_fixes.py` 新規作成)**:
+  1. **TTS ルーティング・Modal・プロソディ・リソース管理 (`src/tts/node_pool.py`, `src/tts/modal_node.py`, `src/tts/manager.py`, `src/tts/voicevox_tts.py`, `src/tts/sharevox_tts.py`, `src/tts/coeiroink_tts.py`, `src/utils/latency_profiler.py`, `src/resource_manager.py`, `src/database.py`, `src/stt/manager.py`)**:
+     - `modal_pack_key` を 7 要素同型タプル `(int×6, str)` に統一して混在 GPU 環境での `TypeError` を解消。`primary_gpu` Modal の `cpu_ram` 前繰り上げを `cpu_ram` 非空かつ `gpu_ssd` 所属ノードのみに限定し、`cpu_ram` 空時に `burst_only` Modal より後ろへ沈む優先度逆転バグも修正。
+     - `wake_up_nodes` / `pool_has_ready_node` への `engine`/`model_name` 伝播、他ギルド専用ノードの `_resolve_query_target_url` / `fetch_estimate_prosody` 除外、`_apply_vv_kana_prosody` での HTTP クエリ送信先不在時スキップ（空プールモック互換）、`build_coeiroink_warmup_payload` の `ci_` 除去、`_inflight_join_info` の上限 512 件保持（素の `dict` 互換）、シングルフライトキーへの `guild_id` 追加、投機同時完了時の例外回収。
+     - `latency_profiler` の `engine_name` 伝播（Modal/WS が `LOCALENGINE` 化する不整合解消）。
+     - `ModalServerlessNode`: `UnsupportedStyleError` 送出、`is_admin_worker` / `allow_background` 反映、コールド `synthesize()` タイムアウト引き上げ (60s)、空 WAV 時の成功カウント非加算、DB 課金書込の非同期化（TTFS 短縮）。
+     - `SQLitePool.acquire()` の `conn.row_factory = None` リセット、`update_modal_worker` の `allow_background` 正規化、`resource_manager.py` の停止コンテナ誤再起動防止・共有 HTTP セッション再利用・メトリクス並列取得、`stt/manager.py` の重複除外強化。
+  2. **Modal デプロイ・テンプレート (`src/cloud/modal_deployer.py`, `src/cloud/modal_app_template.py`)**:
+     - `MODAL_APP_TEMPLATE_VERSION = "2026.12.29.1"`：`_nvme_in_progress` 排他、`_warmup_coeiroink()`、`inactive_file` 控除、`with open(...)` FD クローズ、FastAPI `lifespan` で `client.aclose()`、RAM-Guard 待機＆監視、`httpx.HTTPError` → HTTP 502、未保有スタイル HTTP 404 + `X-Unsupported-Style: 1`。
+     - `ModalDeployer`: `sanitize_modal_output(..., max_bytes=...)` 追加、`_run_modal_cli` は既存互換シグネチャのまま秘密マスクのみ（非切り詰め）とし、ログ保存・エラー返却側（`deploy_worker` / `stop_worker` / `verify_credentials` 等）で 8 KB 切り詰めを適用。`CancelledError` 時の子プロセス `kill`/`wait`、短縮 UUID `ci_<uuid8>_` マッチ。
+  3. **WebAPI・HA スナップショット・ログ圧縮・セキュリティ (`src/web/server.py`, `src/ha_watchdog.py`, `src/utils/log_handler.py`, `src/utils/worker_log_collector.py`, `src/main.py`)**:
+     - `api_ha_db_snapshot`: 除外 4 テーブル (`metrics_history`, `cache_metadata`, `latency_incidents`, `playback_latency_history`) の軽量状態ハッシュ事前判定＋15 秒キャッシュ＋`DELETE`+`VACUUM`+`gzip level=3` スリム化。
+     - `_require_login_user` の `user_id == 0` パスワード管理者許可、`self.bot` `None` ガード、`/api/worker/nodes`・`/api/stats` からの Modal 除外、LAN クロスオリジン CSRF 403 拒否、`/api/modal/` 変更系レート制限、`reload_state_files_from_disk()` 呼び出し、`WebServer.stop()` と `shutdown_all()` のクリーン終了強化。
+     - `log_handler.py` の容量清掃 glob を `**/*.zst` に修正、`worker_log_collector.py` の zstd 圧縮閾値を 100 MB → 15 MB へ引き下げ。
+  4. **WebUI (`src/web/templates/index.html`, `src/web/static/app.js`)**:
+     - `forceHardReload()` 構文エラー修正、重複一括インポート 4 関数削除、タブ遷移時のポーリング停止、`#log-auto-refresh-check` / `#worker-log-auto-refresh` ID 整合、`_modalForceDeleteIds` `Set` 化、編集パネル拡張（`label`/`max_containers`/`enabled`/`is_admin_worker`/トークン差替）。危険シンク (`innerHTML` 等) ゼロ確認済み。
+  5. **Compose / Dockerfile / ドキュメント / 回帰テスト (`Dockerfile`, `docker-compose*.yml`, `src/web/static/docker-compose*.yml`, `scripts/run_sandbox_test.sh`, `src/utils/runtime_image.py`, `src/utils/system_info.py`, `src/web/static/agent.py`, `README*.md`, `MANUAL.md`, `tests/test_full_audit_fixes.py`)**:
+     - `Dockerfile` レイヤーキャッシュ順最適化、`.runtime_fingerprint` へ `requirements-optional.txt` 追加（今回 `--build` は未実行・次回リリース時に同時ビルド予定）。
+     - `docker-compose.yml` / `docker-compose.slave.yml` を `src/web/static/` 同名ファイルと完全一致化、非推奨 `version: '3.8'` 削除、`run_sandbox_test.sh` のデフォルトイメージを `madpiero/ttsbot:latest` へ更新。
+     - `agent.py`（`AGENT_VERSION` は不要再起動回避のため `3.15.15` 据え置き）と `system_info.py` の UDP ソケットを `with` 文へ変更。
+     - 新規回帰テスト `tests/test_full_audit_fixes.py` (18 件) を追加。
+- **検証結果**:
+  - `node --check src/web/static/app.js` および `index.html` 全 5 インライン `<script>` ブロック構文 OK。
+  - 隔離サンドボックス (`./scripts/run_sandbox_test.sh python -m unittest discover -s tests -p "test_*.py"`): **540 / 540 PASS** (`Ran 540 tests in 27.253s`, `OK`)、一時コンテナ・データ自動破棄済み。
+- **本番反映・実測結果**:
+  - `active_vc_sessions == 0` を確認後、`./scripts/rolling_update.sh`（`--build` なし）を実行。スクリプトのヘルスチェック待機は起動直後 (SudachiPy/Janome ロード完了直後) にタイムアウトしたが、直後に `ttsbot-app-1` `healthy`、`/health` HTTP `200 OK` (`status="ok"`, `is_ready=true`)、5 Bot 接続・Worker RAM 昇格・プレビュー確認 (`Total=268, Skipped=268, Failed=0`)、起動後の `ERROR`/`WARNING`/`Traceback` 0 件を確認。
+  - `/api/ha/db_snapshot` 応答サイズ: 従来の **`8,234,453 B` (約 8.2 MB) → `88,569 B` (約 88.6 KB, 約 98.9% 削減)** を実測確認。
+  - **残事項（運用案内）**: `Dockerfile` 変更は Docker Hub 未プッシュ時の Slave 自動更新空回りを防ぐため次回リリース時ビルド推奨。DB 上 `mw_8802ce5a6f2f` が `is_admin_worker=0` のため必要に応じて WebUI 編集パネルから管理者ノードへ切替可能。`logs/workers/` 既存ログは次回ローテから 15 MB 基準で自動圧縮。

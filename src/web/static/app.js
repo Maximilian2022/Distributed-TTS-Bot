@@ -130,8 +130,19 @@ function triggerTabDataLoad(activeSubOrTab) {
       stopWorkerNodesPolling();
     }
   }
+  if (activeSubOrTab !== "bots" && activeSubOrTab !== "volunteer") {
+    if (typeof _stopModalPolling === "function") {
+      _stopModalPolling();
+    }
+  }
   if (activeSubOrTab !== "bots" && activeSubOrTab !== "system") {
     stopSystemMetricsPolling();
+    if (typeof logInterval !== "undefined" && logInterval) {
+      clearInterval(logInterval);
+      logInterval = null;
+      const logChk = document.getElementById("log-auto-refresh-check");
+      if (logChk) logChk.checked = false;
+    }
     if (typeof workerLogInterval !== "undefined" && workerLogInterval) {
       clearInterval(workerLogInterval);
       workerLogInterval = null;
@@ -2963,155 +2974,6 @@ async function executeUserImport(scope) {
   }
 }
 
-// --- 単語辞書テキスト一括インポートモーダル ---
-let parsedBatchDictItems = [];
-
-function openDictBatchImportModal() {
-  const modal = document.getElementById("dict-batch-modal");
-  if (!modal) return;
-  const textarea = document.getElementById("dict-batch-textarea");
-  if (textarea) textarea.value = "";
-  onDictBatchInputChanged();
-  modal.style.display = "flex";
-  if (textarea) textarea.focus();
-}
-
-function closeDictBatchImportModal(e) {
-  if (e && e.target !== e.currentTarget && !e.target.classList.contains("btn")) return;
-  const modal = document.getElementById("dict-batch-modal");
-  if (modal) modal.style.display = "none";
-}
-
-function onDictBatchInputChanged() {
-  const textarea = document.getElementById("dict-batch-textarea");
-  const previewContainer = document.getElementById("dict-batch-preview-container");
-  const countSpan = document.getElementById("dict-batch-valid-count");
-  const skipSpan = document.getElementById("dict-batch-skip-info");
-  const tbody = document.getElementById("dict-batch-preview-tbody");
-  const submitBtn = document.getElementById("dict-batch-submit-btn");
-
-  if (!textarea || !previewContainer || !countSpan || !tbody || !submitBtn) return;
-
-  const rawText = textarea.value;
-  const lines = rawText.split(/\r?\n/);
-  parsedBatchDictItems = [];
-  let skippedCount = 0;
-
-  for (const rawLine of lines) {
-    const line = rawLine.trim();
-    if (!line) continue;
-
-    // 全角コロン「：」または半角コロン「:」の最初に出てくる位置を検出
-    const halfIdx = line.indexOf(":");
-    const fullIdx = line.indexOf("：");
-    let colonIdx = -1;
-    if (halfIdx !== -1 && fullIdx !== -1) {
-      colonIdx = Math.min(halfIdx, fullIdx);
-    } else if (halfIdx !== -1) {
-      colonIdx = halfIdx;
-    } else if (fullIdx !== -1) {
-      colonIdx = fullIdx;
-    }
-
-    if (colonIdx === -1) {
-      skippedCount++;
-      continue;
-    }
-
-    const word = line.slice(0, colonIdx).trim();
-    const reading = line.slice(colonIdx + 1).trim();
-
-    if (!word || !reading) {
-      skippedCount++;
-      continue;
-    }
-
-    parsedBatchDictItems.push({ word, reading });
-  }
-
-  countSpan.textContent = parsedBatchDictItems.length;
-
-  if (skippedCount > 0) {
-    skipSpan.textContent = `※ ${skippedCount}行をスキップ（コロン区切りなし・空欄）`;
-    skipSpan.style.display = "inline";
-  } else {
-    skipSpan.style.display = "none";
-  }
-
-  if (parsedBatchDictItems.length > 0) {
-    previewContainer.style.display = "block";
-    const previewRows = parsedBatchDictItems.slice(0, 100);
-    tbody.innerHTML = previewRows.map(item => `
-      <tr style="border-bottom:1px solid rgba(255,255,255,0.05);">
-        <td style="padding:4px 6px;font-weight:600;color:var(--text-main);word-break:break-all;">${escapeHtml(item.word)}</td>
-        <td style="padding:4px 6px;color:#23a55a;word-break:break-all;">${escapeHtml(item.reading)}</td>
-      </tr>
-    `).join("");
-
-    if (parsedBatchDictItems.length > 100) {
-      tbody.innerHTML += `
-        <tr>
-          <td colspan="2" style="text-align:center;padding:6px;color:var(--text-muted);font-style:italic;">
-            ... 他 ${parsedBatchDictItems.length - 100} 件
-          </td>
-        </tr>
-      `;
-    }
-
-    submitBtn.disabled = false;
-    submitBtn.textContent = `一括インポートを実行 (${parsedBatchDictItems.length}件)`;
-  } else {
-    previewContainer.style.display = "none";
-    tbody.innerHTML = "";
-    submitBtn.disabled = true;
-    submitBtn.textContent = "一括インポートを実行 (0件)";
-  }
-}
-
-async function executeDictBatchImport() {
-  if (!currentGuildId) {
-    showToast("サーバーが選択されていません", "error");
-    return;
-  }
-  if (!parsedBatchDictItems || parsedBatchDictItems.length === 0) {
-    showToast("インポート可能な単語がありません", "error");
-    return;
-  }
-
-  const submitBtn = document.getElementById("dict-batch-submit-btn");
-  if (submitBtn) {
-    submitBtn.disabled = true;
-    submitBtn.textContent = "インポート中...";
-  }
-
-  try {
-    const res = await fetch("/api/dict/import_batch", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        guild_id: currentGuildId,
-        items: parsedBatchDictItems
-      })
-    });
-
-    const data = await res.json();
-    if (res.ok) {
-      showToast(`一括インポートが完了しました！（${data.imported_count}件追加・更新、キャッシュ${data.purged_cache_count}件パージ）`, "success");
-      closeDictBatchImportModal();
-      await loadDictionary(currentGuildId);
-    } else {
-      showToast(data.error || "一括インポートに失敗しました", "error");
-    }
-  } catch (e) {
-    showToast("通信エラーが発生しました", "error");
-  } finally {
-    if (submitBtn) {
-      submitBtn.disabled = false;
-      submitBtn.textContent = `一括インポートを実行 (${parsedBatchDictItems.length}件)`;
-    }
-  }
-}
-
 // --- ギルドロール一覧 ---
 
 async function loadGuildRoles(guildId) {
@@ -5001,8 +4863,10 @@ async function fetchSystemMetrics() {
     const data = await res.json();
     latestMetricsData = data;
     renderSystemMetricsUI(data);
-    // メトリクス更新周期 (30秒) に合わせてワーカーノード一覧およびシステム統計も最新に維持
-    if (currentGuildId) loadStats(currentGuildId);
+    // システムタブ表示中のみ 30 秒ごとに /api/stats を更新 (bots タブでの二重データ上書きフリッカー・無駄通信を防止)
+    const sysTab = document.getElementById("subtab-system");
+    const sysVisible = Boolean(sysTab && sysTab.classList.contains("active"));
+    if (currentGuildId && sysVisible) loadStats(currentGuildId);
   } catch (e) {
     console.error("Failed to fetch system metrics:", e);
   }
@@ -7428,10 +7292,12 @@ async function loadLogs() {
 }
 
 function toggleLogAutoRefresh(checkbox) {
-  if (checkbox.checked) {
+  if (logInterval) {
+    clearInterval(logInterval);
+    logInterval = null;
+  }
+  if (checkbox && checkbox.checked) {
     logInterval = setInterval(loadLogs, 3000);
-  } else {
-    if (logInterval) clearInterval(logInterval);
   }
 }
 
@@ -7535,12 +7401,13 @@ function onWorkerLogNodeChanged() {
 }
 
 function toggleWorkerLogAutoRefresh(checkbox) {
-  if (checkbox.checked) {
+  if (workerLogInterval) {
+    clearInterval(workerLogInterval);
+    workerLogInterval = null;
+  }
+  if (checkbox && checkbox.checked) {
     loadWorkerLogs(false);
     workerLogInterval = setInterval(() => loadWorkerLogs(false), 5000);
-  } else {
-    if (workerLogInterval) clearInterval(workerLogInterval);
-    workerLogInterval = null;
   }
 }
 
@@ -9479,10 +9346,11 @@ let workerNodesPollTimer = null;
 function startWorkerNodesPolling() {
   if (workerNodesPollTimer) clearInterval(workerNodesPollTimer);
   loadWorkerNodes();
-  // 5秒間隔でリアルタイムポーリング (#bots タブ表示中のみ)
+  // 5秒間隔でリアルタイムポーリング (#bots タブ表示中かつフォアグラウンド時のみ)
   workerNodesPollTimer = setInterval(() => {
+    if (document.hidden) return;
     const botsTab = document.getElementById("subtab-bots");
-    if (botsTab && botsTab.style.display !== "none") {
+    if (botsTab && botsTab.classList.contains("active")) {
       loadWorkerNodes();
       if (typeof loadManagerNodes === "function") {
         loadManagerNodes();
@@ -10708,7 +10576,7 @@ document.addEventListener("visibilitychange", () => {
     if (logCheck && logCheck.checked && typeof loadLogs === "function") {
       loadLogs();
     }
-    const workerLogCheck = document.getElementById("worker-log-auto-refresh-check");
+    const workerLogCheck = document.getElementById("worker-log-auto-refresh");
     if (workerLogCheck && workerLogCheck.checked && typeof loadWorkerLogs === "function") {
       loadWorkerLogs(true);
     }
@@ -10720,6 +10588,8 @@ document.addEventListener("visibilitychange", () => {
 // ==============================================================================
 let _modalPollTimer = null;
 let _modalCurrentScope = "volunteer";
+let _modalIsAdmin = false;
+const _modalForceDeleteIds = new Set();
 
 function _modalEl(tag, opts) {
   const el = document.createElement(tag);
@@ -10768,11 +10638,13 @@ function _readModalFormPayload() {
   const guildId = (document.getElementById("modal-input-guild-id")?.value || "").trim();
   const autoResume = Boolean(document.getElementById("modal-input-auto-resume")?.checked);
   const allowBackground = Boolean(document.getElementById("modal-input-allow-background")?.checked);
+  const isAdminChk = document.getElementById("modal-input-is-admin-worker");
+  const isAdminWorker = Boolean(_modalIsAdmin && isAdminChk && isAdminChk.checked);
   const engines = [];
   if (document.getElementById("modal-eng-voicevox")?.checked) engines.push("voicevox");
   if (document.getElementById("modal-eng-coeiroink")?.checked) engines.push("coeiroink");
   if (document.getElementById("modal-eng-sharevox")?.checked) engines.push("sharevox");
-  return {
+  const payload = {
     label,
     token_id: tokenId,
     token_secret: tokenSecret,
@@ -10786,6 +10658,10 @@ function _readModalFormPayload() {
     allow_background: allowBackground,
     exclusive_guild_id: guildId || null,
   };
+  if (_modalIsAdmin) {
+    payload.is_admin_worker = isAdminWorker;
+  }
+  return payload;
 }
 
 function _stopModalPolling() {
@@ -10803,6 +10679,7 @@ function _scheduleModalPolling(scope, hasBusy) {
   }
   if (_modalPollTimer) return;
   _modalPollTimer = setInterval(() => {
+    if (document.hidden) return;
     loadModalWorkers(_modalCurrentScope, true);
   }, 5000);
 }
@@ -10985,10 +10862,12 @@ function _buildModalWorkerCard(w, scope) {
     }));
   }
   const stMeta = _modalStatusMeta(w.status);
+  // デプロイ・同期・予算停止などの非通常状態はウォーム表示より常に優先
+  const showWarm = w.status === "deployed" && Boolean(w.is_warm);
   const stBadge = _modalEl("span", {
     className: "badge",
-    text: w.is_warm ? "ウォーム稼働中" : stMeta.text,
-    style: `background:${w.is_warm ? "rgba(34,211,238,0.2)" : stMeta.bg};color:${w.is_warm ? "#22d3ee" : stMeta.color};font-size:11px;padding:3px 8px;font-weight:600;`
+    text: showWarm ? "ウォーム稼働中" : stMeta.text,
+    style: `background:${showWarm ? "rgba(34,211,238,0.2)" : stMeta.bg};color:${showWarm ? "#22d3ee" : stMeta.color};font-size:11px;padding:3px 8px;font-weight:600;`
   });
   header.appendChild(titleWrap);
   header.appendChild(stBadge);
@@ -11096,25 +10975,26 @@ function _buildModalWorkerCard(w, scope) {
   });
   actions.appendChild(stopBtn);
 
-  // インライン 2 段階確認で完全撤去 (native confirm() 不使用)
+  // インライン 2 段階確認で完全撤去 (native confirm() 不使用・強制削除状態はポーリング再描画後も維持)
+  const initialForce = _modalForceDeleteIds.has(w.worker_id);
   const delBtn = _modalEl("button", {
     type: "button",
     className: "btn btn-secondary btn-sm",
-    text: "🗑️ 完全撤去",
+    text: initialForce ? "🗑️ 登録だけ削除" : "🗑️ 完全撤去",
     style: "padding:4px 10px;font-size:11px;color:#ff6b6b;border-color:rgba(255,107,107,0.4);"
   });
   delBtn.disabled = isBusy;
-  let delForce = false;  // Modal 側の撤去に失敗した後は、登録だけの削除に切り替える
   let delArmed = false;
   let delTimer = null;
   delBtn.addEventListener("click", () => {
+    const isForce = _modalForceDeleteIds.has(w.worker_id);
     if (!delArmed) {
       delArmed = true;
       delBtn.textContent = "⚠️ もう一度押して削除";
       delBtn.style.background = "rgba(255,107,107,0.22)";
       delTimer = setTimeout(() => {
         delArmed = false;
-        delBtn.textContent = delForce ? "🗑️ 登録だけ削除" : "🗑️ 完全撤去";
+        delBtn.textContent = _modalForceDeleteIds.has(w.worker_id) ? "🗑️ 登録だけ削除" : "🗑️ 完全撤去";
         delBtn.style.background = "";
       }, 5000);
       return;
@@ -11122,11 +11002,15 @@ function _buildModalWorkerCard(w, scope) {
     if (delTimer) clearTimeout(delTimer);
     delArmed = false;
     delBtn.style.background = "";
-    const delUrl = `/api/modal/workers/${encodeURIComponent(w.worker_id)}${delForce ? "?force=1" : ""}`;
-    const okMsg = delForce ? "登録を削除しました" : "Modal ワーカーを完全撤去しました";
+    const delUrl = `/api/modal/workers/${encodeURIComponent(w.worker_id)}${isForce ? "?force=1" : ""}`;
+    const okMsg = isForce ? "登録を削除しました" : "Modal ワーカーを完全撤去しました";
     _modalPostAction(delUrl, "DELETE", okMsg, scope, delBtn).then((data) => {
-      if (data && data.can_force) delForce = true;
-      delBtn.textContent = delForce ? "🗑️ 登録だけ削除" : "🗑️ 完全撤去";
+      if (data && data.can_force) {
+        _modalForceDeleteIds.add(w.worker_id);
+      } else if (data && data.status === "ok") {
+        _modalForceDeleteIds.delete(w.worker_id);
+      }
+      delBtn.textContent = _modalForceDeleteIds.has(w.worker_id) ? "🗑️ 登録だけ削除" : "🗑️ 完全撤去";
     });
   });
   actions.appendChild(delBtn);
@@ -11234,6 +11118,27 @@ function _buildModalWorkerCard(w, scope) {
   budgetInput.disabled = isBusy;
   grid.appendChild(_makeField("月額予算上限 USD", budgetInput));
 
+  const labelInput = _modalEl("input", {
+    type: "text",
+    className: "form-input",
+    value: w.label || "",
+    style: "padding:4px 6px;font-size:11px;"
+  });
+  labelInput.setAttribute("maxlength", "80");
+  labelInput.disabled = isBusy;
+  grid.appendChild(_makeField("表示名 (ラベル)", labelInput));
+
+  const maxCInput = _modalEl("input", {
+    type: "number",
+    className: "form-input",
+    value: String(w.max_containers || 1),
+    style: "padding:4px 6px;font-size:11px;"
+  });
+  maxCInput.setAttribute("min", "1");
+  maxCInput.setAttribute("max", "3");
+  maxCInput.disabled = isBusy;
+  grid.appendChild(_makeField("最大コンテナ数 (1-3)", maxCInput));
+
   const guildInput = _modalEl("input", {
     type: "text",
     className: "form-input",
@@ -11244,12 +11149,40 @@ function _buildModalWorkerCard(w, scope) {
   guildInput.setAttribute("placeholder", "空欄=全体共有");
   guildInput.disabled = isBusy;
   grid.appendChild(_makeField("専用サーバーID", guildInput));
+
+  const tokIdInput = _modalEl("input", {
+    type: "text",
+    className: "form-input",
+    value: "",
+    style: "padding:4px 6px;font-size:11px;"
+  });
+  tokIdInput.setAttribute("autocomplete", "off");
+  tokIdInput.setAttribute("placeholder", "変更時のみ ak-...");
+  tokIdInput.disabled = isBusy;
+  grid.appendChild(_makeField("Token ID 差替 (任意)", tokIdInput));
+
+  const tokSecInput = _modalEl("input", {
+    type: "password",
+    className: "form-input",
+    value: "",
+    style: "padding:4px 6px;font-size:11px;"
+  });
+  tokSecInput.setAttribute("autocomplete", "new-password");
+  tokSecInput.setAttribute("placeholder", "変更時のみ as-...");
+  tokSecInput.disabled = isBusy;
+  grid.appendChild(_makeField("Token Secret 差替 (任意)", tokSecInput));
   editBody.appendChild(grid);
 
   // 自動復帰チェック + 保存ボタン行
   const footRow = _modalEl("div", {
     style: "display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-top:2px;"
   });
+  const enLbl = _modalEl("label", { style: "display:inline-flex;align-items:center;gap:5px;cursor:pointer;" });
+  const enChk = _modalEl("input", { type: "checkbox" });
+  enChk.checked = w.enabled !== false;
+  enChk.disabled = isBusy;
+  enLbl.appendChild(enChk);
+  enLbl.appendChild(_modalEl("span", { text: "このノードを有効にする" }));
   const arLbl = _modalEl("label", { style: "display:inline-flex;align-items:center;gap:5px;cursor:pointer;" });
   const arChk = _modalEl("input", { type: "checkbox" });
   arChk.checked = Boolean(w.auto_resume_monthly);
@@ -11263,8 +11196,19 @@ function _buildModalWorkerCard(w, scope) {
   bgLbl.appendChild(bgChk);
   bgLbl.appendChild(_modalEl("span", { text: "試聴・事前生成にも使う (課金が増えます)" }));
   const checkCol = _modalEl("div", { style: "display:flex;flex-direction:column;gap:4px;" });
+  checkCol.appendChild(enLbl);
   checkCol.appendChild(arLbl);
   checkCol.appendChild(bgLbl);
+  let adminChk = null;
+  if (_modalIsAdmin) {
+    const admLbl = _modalEl("label", { style: "display:inline-flex;align-items:center;gap:5px;cursor:pointer;" });
+    adminChk = _modalEl("input", { type: "checkbox" });
+    adminChk.checked = Boolean(w.is_admin_worker);
+    adminChk.disabled = isBusy;
+    admLbl.appendChild(adminChk);
+    admLbl.appendChild(_modalEl("span", { text: "管理者ノードとして扱う" }));
+    checkCol.appendChild(admLbl);
+  }
   footRow.appendChild(checkCol);
 
   const btnGroup = _modalEl("div", { style: "display:flex;gap:6px;flex-wrap:wrap;" });
@@ -11280,6 +11224,11 @@ function _buildModalWorkerCard(w, scope) {
       showToast("アイドル待機秒は 20〜300 の範囲で指定してください", "error");
       return null;
     }
+    const mc = parseInt(maxCInput.value, 10);
+    if (Number.isNaN(mc) || mc < 1 || mc > 3) {
+      showToast("最大コンテナ数は 1〜3 の範囲で指定してください", "error");
+      return null;
+    }
     const mb = parseFloat(budgetInput.value);
     if (Number.isNaN(mb) || mb < 1 || mb > 500) {
       showToast("予算上限は 1.0〜500.0 の範囲で指定してください", "error");
@@ -11290,17 +11239,39 @@ function _buildModalWorkerCard(w, scope) {
       showToast("専用サーバーIDは 15〜22 桁の数字で指定してください", "error");
       return null;
     }
-    return {
+    const lbl = labelInput.value.trim();
+    if (!lbl) {
+      showToast("表示名を入力してください", "error");
+      return null;
+    }
+    const patch = {
+      label: lbl,
       engines,
       gpu_type: gpuSel.value,
       coeiroink_sync_mode: syncSel.value,
       scaledown_seconds: sd,
+      max_containers: mc,
       routing_mode: routeSel.value,
       monthly_budget_usd: mb,
       exclusive_guild_id: gid || null,
+      enabled: enChk.checked,
       auto_resume_monthly: arChk.checked,
       allow_background: bgChk.checked,
     };
+    const newTid = tokIdInput.value.trim();
+    const newTsec = tokSecInput.value.trim();
+    if (newTid || newTsec) {
+      if (!newTid || !newTsec) {
+        showToast("トークン差し替え時は Token ID と Secret の両方を入力してください", "error");
+        return null;
+      }
+      patch.token_id = newTid;
+      patch.token_secret = newTsec;
+    }
+    if (adminChk) {
+      patch.is_admin_worker = adminChk.checked;
+    }
+    return patch;
   }
 
   const saveBtn = _modalEl("button", {
@@ -11407,6 +11378,7 @@ async function loadModalWorkers(scope, silent) {
     const query = effScope === "admin" ? "?all=1" : "";
     const resp = await fetch(`/api/modal/workers${query}`);
     if (!resp.ok) {
+      _stopModalPolling();
       if (!silent) {
         box.replaceChildren(_modalEl("div", {
           text: `Modal ワーカー一覧の取得に失敗しました (HTTP ${resp.status})`,
@@ -11416,6 +11388,9 @@ async function loadModalWorkers(scope, silent) {
       return;
     }
     const data = await resp.json();
+    _modalIsAdmin = Boolean(data.is_admin);
+    const adminWrap = document.getElementById("modal-input-admin-wrap");
+    if (adminWrap) adminWrap.hidden = !_modalIsAdmin;
     const workers = data.workers || [];
     renderModalWorkersList(box, workers, effScope, Boolean(silent));
     const hasBusy = workers.some(_isModalBusy);

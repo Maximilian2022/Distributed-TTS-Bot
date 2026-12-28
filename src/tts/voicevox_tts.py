@@ -122,6 +122,7 @@ class VoicevoxTTSClient(BaseTTSClient):
     def _resolve_query_target_url(self, guild_id: Optional[Any] = None, style_id: Optional[int] = None) -> Optional[str]:
         """全体プロソディ解析用の HTTP ノード URL (ギルド専用 -> GPU -> priority 順) を解決する。"""
         if self.node_pool:
+            gid_str = str(guild_id) if guild_id is not None else None
             candidates = [
                 n for n in getattr(self.node_pool, "nodes", [])
                 if getattr(n, "is_available", False)
@@ -129,13 +130,16 @@ class VoicevoxTTSClient(BaseTTSClient):
                 and not getattr(n, "is_modal", False)
                 and getattr(n, "url", "")
                 and (style_id is None or not hasattr(n, "supports_style") or n.supports_style(style_id))
+                and (
+                    not getattr(n, "exclusive_guild_id", None)
+                    or (gid_str is not None and str(getattr(n, "exclusive_guild_id")) == gid_str)
+                )
             ]
             if not candidates:
                 return None
-            gid_str = str(guild_id) if guild_id is not None else None
             candidates.sort(
                 key=lambda n: (
-                    0 if (gid_str and getattr(n, "exclusive_guild_id", None) == gid_str) else 1,
+                    0 if (gid_str and str(getattr(n, "exclusive_guild_id", "") or "") == gid_str) else 1,
                     0 if getattr(n, "has_gpu", False) else 1,
                     getattr(n, "priority", 50),
                 )

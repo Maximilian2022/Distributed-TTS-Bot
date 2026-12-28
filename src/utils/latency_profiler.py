@@ -399,7 +399,7 @@ class EngineLatencyProfiler:
         if candidate_nodes:
             for n in candidate_nodes:
                 if getattr(n, "is_available", True):
-                    p = self.get_or_create(n)
+                    p = self.get_or_create(n, engine_name=eng_upper)
                     if p.engine_name == eng_upper:
                         matched_profiles.append(p)
         else:
@@ -484,13 +484,13 @@ class EngineLatencyProfiler:
             ranks[node_id] = rank
         return ranks
 
-    def rank_nodes_by_power(self, nodes: List[Any]) -> List[Any]:
+    def rank_nodes_by_power(self, nodes: List[Any], engine_name: Optional[str] = None) -> List[Any]:
         """
         ノード一覧をGPU性能スコアの降順でソート (最強GPUが先頭)
         同点の場合はアクティブ実行数の少なさ・優先度で整列。
         """
         def _score_key(n: Any):
-            prof = self.get_or_create(n)
+            prof = self.get_or_create(n, engine_name=engine_name)
             power = prof.gpu_power_score
             active = getattr(n, "active_count", 0)
             prio = getattr(n, "priority", 1)
@@ -499,12 +499,12 @@ class EngineLatencyProfiler:
 
         return sorted(nodes, key=_score_key)
 
-    def get_strongest_gpu_node(self, nodes: List[Any]) -> Optional[Any]:
+    def get_strongest_gpu_node(self, nodes: List[Any], engine_name: Optional[str] = None) -> Optional[Any]:
         """健全で利用可能なGPUノードの中で最も強力なノードを取得"""
         available_gpus = [n for n in nodes if getattr(n, "is_available", True) and getattr(n, "has_gpu", False)]
         if not available_gpus:
             return None
-        ranked = self.rank_nodes_by_power(available_gpus)
+        ranked = self.rank_nodes_by_power(available_gpus, engine_name=engine_name)
         return ranked[0] if ranked else None
 
     def get_dynamic_max_chars(
@@ -544,7 +544,7 @@ class EngineLatencyProfiler:
         matched_profiles: List[NodeLatencyProfile] = []
         if candidate_nodes:
             for n in candidate_nodes:
-                p = self.get_or_create(n)
+                p = self.get_or_create(n, engine_name=eng_upper)
                 if p.engine_name == eng_upper:
                     matched_profiles.append(p)
         else:
