@@ -753,3 +753,9 @@
   - `tests/test_performance_tuning.py` を新設。
 - **見送り**: Modal コンテナ側の 2 件同時処理。2 件同時送信時の遅延の増加は、現状で約 50〜80ms、`@modal.concurrent(max_inputs=2)` で約 40ms と差が小さい。
 - **検証**: ネットワーク遮断コンテナで全ユニットテスト **522 / 522 PASS**。
+
+## 2026-12-29 01:02 リリース `Distributed-TTS-Bot-v2026.12.28.159` 公開・本番反映完了
+- **コミット / タグ**: `e464274` / `Distributed-TTS-Bot-v2026.12.28.159`（`BUILD_VERSION = v2026.12.29-0058`、Agent `v3.15.15`）
+- **GitHub Release**: https://github.com/Maximilian2022/Distributed-TTS-Bot/releases/tag/Distributed-TTS-Bot-v2026.12.28.159
+- **CI (`docker-publish.yml`)**: Run ID `52331636977`（2m00s）成功、`madpiero/ttsbot:latest` 公開完了。
+- **本番反映**: `./update.sh --build --skip-git` 完了、`healthy`、起動エラー 0 件、マイグレーション 1 カラム適用。
