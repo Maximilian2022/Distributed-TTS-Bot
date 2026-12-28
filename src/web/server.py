@@ -154,7 +154,7 @@ class WebServer:
         self.workers_metrics_history: Dict[str, deque] = {}
         self.workers_latest_resources: Dict[str, Dict[str, Any]] = {}
         # Phase 4: ピギーバック自動更新 調停状態管理 (1台ずつドレイン・更新)
-        self.TARGET_MANIFEST_VERSION = "2026.12.28.2"
+        self.TARGET_MANIFEST_VERSION = "2026.12.28.3"
         self.PIGGYBACK_UPDATE_TIMEOUT = 900.0  # 15分タイムアウト
         self.PIGGYBACK_MIN_AGENT_VERSION = "3.12.0"  # update_available に対応した最初の Agent バージョン
         # これより古い Agent は構成再適用 (エンジン削除→再ビルド) 中も Watchdog が止まらず、旧イメージから
@@ -6354,7 +6354,7 @@ class WebServer:
 
         update_available = False
         target_agent_ver = AGENT_VERSION
-        target_manifest_ver = getattr(self, "TARGET_MANIFEST_VERSION", "2026.12.28.2")
+        target_manifest_ver = getattr(self, "TARGET_MANIFEST_VERSION", "2026.12.28.3")
         client_manifest = str(data.get("manifest_version") or "").strip()
         runtime_pending = bool(data.get("python_upgrade_pending"))
         need_agent = self._agent_needs_update(agent_version, data)
@@ -7075,7 +7075,7 @@ class WebServer:
                         "ENV DEBIAN_FRONTEND=noninteractive\n"
                         "RUN apt-get update && apt-get install -y curl unzip ca-certificates libgomp1 libsndfile1 socat && \\\n"
                         "    if [ -d /usr/local/cuda-12.8 ]; then \\\n"
-                        "      apt-get install -y libcusparselt0-cuda-12 cuda-cupti-12-8 libnvshmem3-cuda-12 libtbb12 && \\\n"
+                        "      apt-get install -y --allow-change-held-packages libcusparselt0-cuda-12 cuda-cupti-12-8 libnvshmem3-cuda-12 libtbb12 libnccl2=2.28.9-1+cuda12.9 && \\\n"
                         "      echo /usr/lib/x86_64-linux-gnu/libcusparseLt/12 > /etc/ld.so.conf.d/coeiroink-cuda12.conf && \\\n"
                         "      echo /usr/lib/x86_64-linux-gnu/nvshmem/12 >> /etc/ld.so.conf.d/coeiroink-cuda12.conf && \\\n"
                         "      ldconfig; \\\n"

@@ -14,7 +14,7 @@ STATIC = REPO / "src/web/static"
 
 def _manifest() -> dict:
     srv = server_mod.WebServer.__new__(server_mod.WebServer)
-    srv.TARGET_MANIFEST_VERSION = "2026.12.28.2"
+    srv.TARGET_MANIFEST_VERSION = "2026.12.28.3"
     return srv._build_worker_manifest()
 
 
@@ -32,7 +32,7 @@ class TestCoeiroinkGpuEditionBranching(unittest.TestCase):
         self.assertEqual(st["coeiroink_edition"], "modern")
         self.assertEqual(st["coeiroink_dir"], "COEIROINK_LINUX_GPU_v.2.15.1")
         self.assertIn("FROM nvidia/cuda:12.8.0-cudnn-runtime-ubuntu24.04", st["coeiroink_dockerfile"])
-        for pkg in ("libcusparselt0-cuda-12", "cuda-cupti-12-8", "libnvshmem3-cuda-12", "libtbb12"):
+        for pkg in ("libcusparselt0-cuda-12", "cuda-cupti-12-8", "libnvshmem3-cuda-12", "libtbb12", "libnccl2=2.28.9-1+cuda12.9"):
             self.assertIn(pkg, st["coeiroink_dockerfile"])
         self.assertIn("COEIROINK_LINUX_GPU_v.2.15.1.zip", st["coeiroink_dockerfile"])
         self.assertIn("/opt/coeiroink/COEIROINK_LINUX_GPU_v.2.15.1/speaker_info", st["compose"])
@@ -87,7 +87,7 @@ class TestSharevoxUbuntu2404AndSetupScripts(unittest.TestCase):
                 self.assertIn("COEIROINK_LINUX_GPU_v.2.15.1", text)
                 self.assertIn("COEIROINK_LINUX_GPU_v.2025.4.1", text)
                 self.assertIn("nvidia/cuda:12.8.0-cudnn-runtime-ubuntu24.04", text)
-                for pkg in ("libcusparselt0-cuda-12", "cuda-cupti-12-8", "libnvshmem3-cuda-12", "libtbb12"):
+                for pkg in ("libcusparselt0-cuda-12", "cuda-cupti-12-8", "libnvshmem3-cuda-12", "libtbb12", "libnccl2=2.28.9-1+cuda12.9"):
                     self.assertIn(pkg, text)
                 self.assertIn("nvidia/cuda:11.8.0-base-ubuntu22.04", text)
                 self.assertIn("COEIROINK_LINUX_CPU_v.2.15.1", text)

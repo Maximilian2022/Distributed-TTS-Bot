@@ -623,3 +623,18 @@
   - `src/web/static/agent.py`, `src/web/static/setup-worker.sh`, `src/web/static/setup-worker.ps1`, `tests/test_worker_engine_upgrades.py`, `RELEASE_NOTES.md` を同期。
 - **Mecari 先行公開**: 一時ブランチ `ci/mecari-20261227` から `build-mecari.yml`（Run ID `52196586044`）を実行し 16m02s で成功、`madpiero/ttsbot-mecari:20261227` を Docker Hub へ公開完了（一時ブランチ・worktree 削除済み）。
 - **本番反映**: 構文チェック＆一時コンテナ全テスト（454 tests OK）通過後、`./update.sh --build --skip-git` 完了（バックアップ: `data_backup/20261228_101015`）。`ttsbot-app-1` `healthy`、起動後 `ERROR`/`Traceback` 0 件、Worker への `Manifest 2026.12.28.2` ピギーバック適用開始を確認。
+
+## 2026-12-28 11:20 COEIROINK `v.2.15.1` GPU `ncclCommShrink` 修正 (Manifest 2026.12.28.3) & RTX 3090 実機復旧 & Modal PoC Phase 1 完了
+- **事象**: `Manifest 2026.12.28.2` 適用後の RTX 3090（`worker_MASTERSOMEN2022`）で、`COEIROINK_LINUX_GPU_v.2.15.1` の `.so not found` はすべて解消された一方、`undefined symbol: ncclCommShrink`（`libtorch_cuda.so`）が発生した。
+- **原因**: `nvidia/cuda:12.8.0-cudnn-runtime-ubuntu24.04` 既定の `libnccl2` が PyTorch `2.10.0+cu128` 要求の NCCL 2.27+ より古かったため。
+- **修正**: `src/web/server.py`（`TARGET_MANIFEST_VERSION = "2026.12.28.3"`）、`src/web/static/setup-worker.sh`、`src/web/static/setup-worker.ps1`、`tests/test_worker_engine_upgrades.py`、`RELEASE_NOTES.md` に `apt-get install -y --allow-change-held-packages ... libnccl2=2.28.9-1+cuda12.9` を追加。
+- **検証・本番反映**: `bash -n setup-worker.sh` OK、一時コンテナ対象テスト（32 tests）OK、`./update.sh --build --skip-git` 完了（バックアップ: `data_backup/20261228_104914`）。
+- **RTX 3090 実機疎通確認**: `worker_MASTERSOMEN2022` が `Manifest 2026.12.28.3` 完了（`11:19:23`）後、新 `COEIROINK_LINUX_GPU_v.2.15.1` が正常起動（`/docs` 200 OK、`/v1/speakers` 200 OK）。`/v1/synthesis` 実機推論で **RUN#1: HTTP 200 / 122,216 bytes (`RIFF`) / 513.4ms、RUN#2: HTTP 200 / 122,216 bytes (`RIFF`) / 136.9ms** を確認。
+- **その他 Worker 状況**: `worker_MasterDebian`（CPU）は `Manifest 2026.12.28.3` 完了・全 3 エンジン稼働、`worker_MASTEROMEN2017`（GTX 1080 Ti / `legacy`）は全 3 エンジン稼働、`worker_MasterUbuntu`（CPU）は `Manifest 2026.12.28.3` 適用中。
+- **副次的気づき（将来改善候補）**: `apply_manifest()` のビルド完了直後に Master のアイドル自動停止 `[Remote Stop]` が割り込むと、停止中 3 エンジンの直列ヘルス待機で十数分ロックする（`_update_lock` 中の `[Remote Stop]` スキップ＆ヘルス待機並列化が有効）。
+- **GitHub Release (先行分)**: `Distributed-TTS-Bot-v2026.12.28.154`（`dec2c78`）公開済み。
+- **Modal サーバーレス GPU PoC (Phase 1, `scratch/modal_poc/` / 本番コード無変更)**:
+  - `voicevox/voicevox_engine:nvidia-0.26.2` を Modal T4 へデプロイ（`.entrypoint([])` 必須、`snap=True` 時は `gosu` 除去で `warmup=2.14s` 込みスナップショット成功）。
+  - コールドスタート: 通常初回 42.94s（`/version` 38.55s）、通常 2 回目 8.69s（`/version` 5.02s）、**GPU Memory Snapshot 復元 `/version` 0.54〜0.61s（コンテナ内部復元 0.01s）・初回 WAV 5.50〜5.79s**。
+  - ウォーム時中央値（`short` / `medium` / `long`）: ローカル RTX 3090 = 115 / 125 / 493 ms (RTT 3.4ms)、Modal T4 サーバー内部 = *148〜185 / 317〜332 / 1,100〜1,200 ms*、Modal T4 Snap クライアント実測 = 1,765 / 2,243 / 8,522 ms (RTT 551ms)、ローカル CPU (Debian) = 911 / 2,342 / 6,934 ms (RTT 5.6ms)、ローカル CPU (Ubuntu) = 1,111 / 3,157 / 11,227 ms (RTT 3.6ms)。
+  - 計測完了後、`ttsbot-voicevox-poc` 停止・一時 Proxy Auth トークン 2 件削除・`.env.poc` 削除済み（認証情報非記載）。

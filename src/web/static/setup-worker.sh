@@ -458,7 +458,7 @@ FROM ${COEIROINK_BASE_IMAGE}
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y curl unzip ca-certificates libgomp1 libsndfile1 socat && \\
     if [ -d /usr/local/cuda-12.8 ]; then \\
-      apt-get install -y libcusparselt0-cuda-12 cuda-cupti-12-8 libnvshmem3-cuda-12 libtbb12 && \\
+      apt-get install -y --allow-change-held-packages libcusparselt0-cuda-12 cuda-cupti-12-8 libnvshmem3-cuda-12 libtbb12 libnccl2=2.28.9-1+cuda12.9 && \\
       echo /usr/lib/x86_64-linux-gnu/libcusparseLt/12 > /etc/ld.so.conf.d/coeiroink-cuda12.conf && \\
       echo /usr/lib/x86_64-linux-gnu/nvshmem/12 >> /etc/ld.so.conf.d/coeiroink-cuda12.conf && \\
       ldconfig; \\
