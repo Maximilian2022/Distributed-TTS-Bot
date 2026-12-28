@@ -693,7 +693,7 @@ class TestAuditRemediation11To19(unittest.IsolatedAsyncioTestCase):
 
         # 2. handle_model_download の動作検証
         app = web.Application()
-        app["agent"] = None
+        app[agent_module.AGENT_APP_KEY] = None
 
         with patch.object(agent_module, "resolve_work_dir", return_value=str(self.temp_dir)):
             models_root = Path(self.temp_dir) / "coeiroink_models"

@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from aiohttp import web
-from aiohttp.test_utils import AioHTTPTestCase, unittest_run_loop
+from aiohttp.test_utils import AioHTTPTestCase
 
 from src.config import AppConfig
 from src.database import Database
@@ -38,7 +38,6 @@ class TestIdlePolicySettings(AioHTTPTestCase):
     def _cookie(self, user_id, admin=False):
         return {"ttsbot_session": self.web_server.auth.create_session_token({"id": user_id, "username": f"u{user_id}"}, is_admin=admin)}
 
-    @unittest_run_loop
     async def test_payload_mapping(self):
         ws = self.web_server
         self.assertIsNone(await ws._idle_policy_payload("worker_A"))
@@ -50,7 +49,6 @@ class TestIdlePolicySettings(AioHTTPTestCase):
         self.assertEqual(await ws._idle_policy_payload("worker_B"), {"enabled": True, "timeout_sec": 3600})
         self.assertIsNone(await ws._idle_policy_payload("worker_C"))
 
-    @unittest_run_loop
     async def test_permissions_and_validation(self):
         await self.db.upsert_volunteer_device("volunteer_000111_abcd1234", "tok1", 111, "alice", "PC")
         url = "/api/node_settings/{}"
@@ -72,7 +70,6 @@ class TestIdlePolicySettings(AioHTTPTestCase):
         self.assertEqual(list(listing["settings"].keys()), ["volunteer_000111_abcd1234"])
         self.assertEqual(await self.web_server._idle_policy_payload("worker_A"), {"enabled": True, "timeout_sec": 1800})
 
-    @unittest_run_loop
     async def test_volunteer_receives_policy_in_acks(self):
         _, token = await self.db.create_volunteer_token(111222333444, "alice")
         await self.db.upsert_worker_settings("volunteer_333444_abcdef01", "never", 15, 111222333444)
@@ -122,7 +119,6 @@ class _AgentAppBase(AioHTTPTestCase):
 
 
 class TestAgentAuthMiddleware(_AgentAppBase):
-    @unittest_run_loop
     async def test_rules(self):
         self.assertEqual((await self.client.get("/health")).status, 200)
         self.assertEqual((await self.client.post("/engine/start")).status, 401)
@@ -134,7 +130,6 @@ class TestAgentAuthMiddleware(_AgentAppBase):
 class TestAgentAuthDisabledWithoutToken(_AgentAppBase):
     TOKEN = ""
 
-    @unittest_run_loop
     async def test_no_token_configured_allows_lan_calls(self):
         self.assertEqual((await self.client.post("/engine/start")).status, 200)
 

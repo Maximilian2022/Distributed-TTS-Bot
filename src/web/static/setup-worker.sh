@@ -175,9 +175,23 @@ if command -v nvidia-smi > /dev/null 2>&1 && nvidia-smi --query-gpu=name --forma
     GPU_VRAM_MB=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d '\r' | awk '{print $1}')
     echo -e "${C_GREEN}  ✅ GPU 検出: ${GPU_NAME} (${GPU_VRAM_MB}MB VRAM)${C_RESET}"
     VOICEVOX_IMAGE="voicevox/voicevox_engine:nvidia-0.26.2"
-    COEIROINK_DIR="COEIROINK_LINUX_GPU_v.2025.4.1"
-    COEIROINK_ZIP_URL="https://www.dropbox.com/scl/fi/pisvh3pwlinz6hdep2fcr/COEIROINK_LINUX_GPU_v.2025.4.1.zip?rlkey=4dg1368zzdbplahcjdbqoj2tg&st=3k7yonjs&dl=1"
-    COEIROINK_BASE_IMAGE="nvidia/cuda:11.8.0-base-ubuntu22.04"
+    GPU_CC=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -1 | tr -d ' \r' || true)
+    GPU_DRV=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -1 | tr -d ' \r' || true)
+    USE_MODERN_CI="false"
+    if [ -n "${GPU_CC}" ] && [ -n "${GPU_DRV}" ]; then
+        if python3 -c "import sys; cc=tuple(int(x) for x in sys.argv[1].split('.')[:2]); drv=tuple(int(x) for x in sys.argv[2].split('.')[:2]); sys.exit(0 if cc >= (7,5) and drv >= (570,0) else 1)" "${GPU_CC}" "${GPU_DRV}" 2>/dev/null; then
+            USE_MODERN_CI="true"
+        fi
+    fi
+    if [ "${USE_MODERN_CI}" = "true" ]; then
+        COEIROINK_DIR="COEIROINK_LINUX_GPU_v.2.15.1"
+        COEIROINK_ZIP_URL="https://www.dropbox.com/scl/fi/vzzvemgkcw6o02cjb77d4/COEIROINK_LINUX_GPU_v.2.15.1.zip?rlkey=jqzgn96id57dc1tb6fhc25kw3&st=o1z0n1en&dl=1"
+        COEIROINK_BASE_IMAGE="nvidia/cuda:12.8.0-cudnn-runtime-ubuntu24.04"
+    else
+        COEIROINK_DIR="COEIROINK_LINUX_GPU_v.2025.4.1"
+        COEIROINK_ZIP_URL="https://www.dropbox.com/scl/fi/pisvh3pwlinz6hdep2fcr/COEIROINK_LINUX_GPU_v.2025.4.1.zip?rlkey=4dg1368zzdbplahcjdbqoj2tg&st=3k7yonjs&dl=1"
+        COEIROINK_BASE_IMAGE="nvidia/cuda:11.8.0-base-ubuntu22.04"
+    fi
     VV_DEPLOY=$(cat << EOF
     deploy:
       resources:
@@ -217,9 +231,9 @@ EOF
 else
     VOICEVOX_IMAGE="voicevox/voicevox_engine:cpu-0.26.2"
     echo -e "${C_BLUE}  ℹ️  CPU モードで実行します${C_RESET}"
-    COEIROINK_DIR="COEIROINK_LINUX_CPU_v.2025.4.1"
-    COEIROINK_ZIP_URL="https://www.dropbox.com/scl/fi/o7xnjfo0jw81otgn2jxar/COEIROINK_LINUX_CPU_v.2025.4.1.zip?rlkey=dt1z2bxrbo3ikm2iiioxh9wx7&st=tso7516f&dl=1"
-    COEIROINK_BASE_IMAGE="ubuntu:22.04"
+    COEIROINK_DIR="COEIROINK_LINUX_CPU_v.2.15.1"
+    COEIROINK_ZIP_URL="https://www.dropbox.com/scl/fi/1q432ji6mx14dwg2pmv5i/COEIROINK_LINUX_CPU_v.2.15.1.zip?rlkey=b6l7sds89sowcw45kj65npgag&st=zqvyt0zq&dl=1"
+    COEIROINK_BASE_IMAGE="ubuntu:24.04"
     VV_DEPLOY=$(cat << EOF
     deploy:
       resources:
@@ -410,7 +424,7 @@ AGENT_EOF
 # SHAREVOX Dockerfile (GPUあり時は公式GPUイメージ+モデル注入、CPU時は軽量CPUバイナリ)
 if [ "${HAS_GPU}" = "true" ]; then
 cat > "${WORK_DIR}/docker/sharevox/Dockerfile" << 'EOF'
-FROM ubuntu:20.04 AS downloader
+FROM ubuntu:24.04 AS downloader
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y curl tar ca-certificates && rm -rf /var/lib/apt/lists/*
 WORKDIR /tmp/sv
@@ -427,7 +441,7 @@ CMD ["gosu", "user", "/opt/python/bin/python3", "./run.py", "--use_gpu", "--voic
 EOF
 else
 cat > "${WORK_DIR}/docker/sharevox/Dockerfile" << EOF
-FROM ubuntu:20.04
+FROM ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y curl tar ca-certificates libgomp1 libsndfile1 && rm -rf /var/lib/apt/lists/*
 WORKDIR /opt/sharevox
@@ -442,7 +456,14 @@ fi
 cat > "${WORK_DIR}/docker/coeiroink/Dockerfile" << EOF
 FROM ${COEIROINK_BASE_IMAGE}
 ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update && apt-get install -y curl unzip ca-certificates libgomp1 libsndfile1 socat && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y curl unzip ca-certificates libgomp1 libsndfile1 socat && \\
+    if [ -d /usr/local/cuda-12.8 ]; then \\
+      apt-get install -y libcusparselt0-cuda-12 cuda-cupti-12-8 libnvshmem3-cuda-12 libtbb12 && \\
+      echo /usr/lib/x86_64-linux-gnu/libcusparseLt/12 > /etc/ld.so.conf.d/coeiroink-cuda12.conf && \\
+      echo /usr/lib/x86_64-linux-gnu/nvshmem/12 >> /etc/ld.so.conf.d/coeiroink-cuda12.conf && \\
+      ldconfig; \\
+    fi && \\
+    rm -rf /var/lib/apt/lists/*
 WORKDIR /opt/coeiroink
 RUN curl -L -o /tmp/coeiroink.zip "${COEIROINK_ZIP_URL}" && \\
     unzip -q /tmp/coeiroink.zip -d /opt/coeiroink && \\
@@ -459,7 +480,7 @@ cat > "${WORK_DIR}/docker/coeiroink/entrypoint.sh" << EOF
 set -e
 DIR=\$(ls -d /opt/coeiroink/COEIROINK_LINUX_* | head -n 1)
 cd "\$DIR/engine"
-export LD_LIBRARY_PATH="\$DIR/engine:\$DIR/engine/torch/lib:/usr/local/cuda/lib64:\$LD_LIBRARY_PATH"
+export LD_LIBRARY_PATH="\$DIR/engine:\$DIR/engine/_internal:\$DIR/engine/_internal/torch/lib:\$DIR/engine/torch/lib:/usr/local/cuda/lib64:/usr/lib/x86_64-linux-gnu/libcusparseLt/12:/usr/lib/x86_64-linux-gnu/nvshmem/12:\$LD_LIBRARY_PATH"
 # WSL2 の一部 GPU ドライバーは libcuda.so.1 しか公開せず cuDNN が初回推論で異常終了するため互換リンクを用意する
 if ! ldconfig -p 2>/dev/null | grep -q "libcuda\\.so "; then
   CUDA_SO1=\$(ldconfig -p 2>/dev/null | grep -m1 "libcuda\\.so\\.1 " | sed "s/.*=> //")

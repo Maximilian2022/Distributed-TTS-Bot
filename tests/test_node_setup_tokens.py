@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import MagicMock
 
 import aiosqlite
-from aiohttp.test_utils import AioHTTPTestCase, unittest_run_loop
+from aiohttp.test_utils import AioHTTPTestCase
 
 from src.config import AppConfig
 from src.database import Database, CLUSTER_WORKER_TOKEN_PREFIX, STANDBY_HA_TOKEN_PREFIX
@@ -96,7 +96,6 @@ class TestNodeSetupTokenWeb(AioHTTPTestCase):
         )
         return {"ttsbot_session": token}
 
-    @unittest_run_loop
     async def test_admin_setup_tokens_api(self):
         # 1. 未ログイン: 401
         res = await self.client.get("/api/admin/setup_tokens")
@@ -127,7 +126,6 @@ class TestNodeSetupTokenWeb(AioHTTPTestCase):
         # 旧トークンは失効している
         self.assertIsNone(await self.db.resolve_node_setup_token(old_worker_tok, "worker"))
 
-    @unittest_run_loop
     async def test_worker_register_with_setup_token(self):
         # 管理者 Charlie が Setup Token を発行
         charlie_id = 333444555
@@ -164,7 +162,6 @@ class TestNodeSetupTokenWeb(AioHTTPTestCase):
         self.assertEqual(settings["worker_gpu_charlie"]["owner_user_id"], charlie_id)
         self.assertEqual(settings["worker_gpu_charlie"]["owner_name"], "Charlie")
 
-    @unittest_run_loop
     async def test_ha_slave_status_with_setup_token(self):
         # 管理者 Dave が Standby Setup Token を発行
         dave_id = 777888999
@@ -186,7 +183,6 @@ class TestNodeSetupTokenWeb(AioHTTPTestCase):
         self.assertEqual(slave["owner_name"], "Dave")
         self.assertEqual(slave["owner_user_id"], dave_id)
 
-    @unittest_run_loop
     async def test_protection_against_host_env_overwrite(self):
         # 状況:
         # Dave さんが自分の Setup Token で登録したクラスタワーカーがある

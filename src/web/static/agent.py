@@ -268,7 +268,7 @@ AUTO_UPDATE_CHECK_INTERVAL = int(os.getenv("AUTO_UPDATE_CHECK_INTERVAL", "60"))
 try:
     from src.version import AGENT_VERSION
 except ImportError:
-    AGENT_VERSION = "3.15.12"
+    AGENT_VERSION = "3.15.14"
 # Agent コンテナの目標 Python ランタイム。これより古い Python で動いている場合は
 # docker-compose.agent.yml のイメージを書き換えてコンテナを再作成する。
 # 注意: 本ファイルは自己更新時に「旧ランタイム」で実行されるため、目標バージョン専用の構文・API は使わないこと。
@@ -361,8 +361,93 @@ def read_local_manifest_version() -> str:
         return ""
 
 
-def render_worker_stack(manifest: dict, has_gpu: bool, *, thread_num: int, alloc_cpus: int,
-                        ram_vv: int, ram_sv: int, ram_ci: int) -> dict:
+LEGACY_GPU_NAME_PATTERNS = (
+    "GTX 10", "GTX 9", "GTX 8", "GTX 7",
+    "P100", "P40", "P4", "TITAN X", "TITAN V",
+    "QUADRO P", "QUADRO M", "TESLA P", "TESLA V", "TESLA K", "TESLA M", "GT 10",
+)
+
+MODERN_GPU_NAME_PATTERNS = (
+    "RTX ", "RTX-", "L4", "L40",
+    "A10", "A30", "A40", "A100",
+    "H100", "H200", "B100", "B200",
+    "T4", "GTX 16",
+)
+
+
+def _parse_numeric_version(val: str) -> Tuple[int, ...]:
+    """'7.5' や '570.86.15' のようなバージョン文字列を整数タプルへ変換 (不正値は空タプル)"""
+    raw = str(val or "").strip()
+    if not raw:
+        return ()
+    m = re.match(r"^(\d+(?:\.\d+)*)", raw)
+    if not m:
+        return ()
+    try:
+        return tuple(int(x) for x in m.group(1).split("."))
+    except ValueError:
+        return ()
+
+
+def select_coeiroink_gpu_edition(
+    ci_meta: dict,
+    *,
+    gpu_compute_cap: str = "",
+    gpu_driver_version: str = "",
+    gpu_name: str = "",
+) -> Tuple[str, str, str, str]:
+    """GPU 世代 (compute_cap) とホスト NVIDIA ドライバ版数から COEIROINK GPU エディションを選定する
+
+    戻り値: (edition_label, base_image, zip_url, ci_dir)
+      - edition_label: "modern" (CUDA 12.8 / v.2.15.1) または "legacy" (CUDA 11.8 / v.2025.4.1)
+    """
+    modern = (
+        "modern",
+        ci_meta.get("base_image_gpu", "nvidia/cuda:12.8.0-cudnn-runtime-ubuntu24.04"),
+        ci_meta.get("url_gpu", ""),
+        ci_meta.get("dir_gpu", "COEIROINK_LINUX_GPU_v.2.15.1"),
+    )
+    if not ci_meta.get("url_gpu_legacy"):
+        return modern
+
+    legacy = (
+        "legacy",
+        ci_meta.get("base_image_gpu_legacy", "nvidia/cuda:11.8.0-base-ubuntu22.04"),
+        ci_meta.get("url_gpu_legacy", ""),
+        ci_meta.get("dir_gpu_legacy", "COEIROINK_LINUX_GPU_v.2025.4.1"),
+    )
+
+    min_cc = _parse_numeric_version(str(ci_meta.get("min_compute_cap_gpu") or "7.5"))
+    min_drv = _parse_numeric_version(str(ci_meta.get("min_driver_gpu") or "570.0"))
+    cc = _parse_numeric_version(gpu_compute_cap)
+    drv = _parse_numeric_version(gpu_driver_version)
+    gname = (gpu_name or "").upper()
+
+    if cc and min_cc and cc < min_cc:
+        return legacy
+    if drv and min_drv and drv < min_drv:
+        return legacy
+    if not cc:
+        if any(pat in gname for pat in LEGACY_GPU_NAME_PATTERNS):
+            return legacy
+        if gname and not any(pat in gname for pat in MODERN_GPU_NAME_PATTERNS):
+            return legacy
+    return modern
+
+
+def render_worker_stack(
+    manifest: dict,
+    has_gpu: bool,
+    *,
+    thread_num: int,
+    alloc_cpus: int,
+    ram_vv: int,
+    ram_sv: int,
+    ram_ci: int,
+    gpu_compute_cap: str = "",
+    gpu_driver_version: str = "",
+    gpu_name: str = "",
+) -> dict:
     """マニフェストから各エンジンの Dockerfile / Compose を描画する (ファイル書き込みはしない)
 
     GPU ノードでは 3 エンジンとも GPU 版 (NVIDIA デバイス予約 + GPU ビルド) になること。
@@ -377,16 +462,24 @@ def render_worker_stack(manifest: dict, has_gpu: bool, *, thread_num: int, alloc
 
     ci_meta = engines.get("coeiroink", {})
     if has_gpu:
+        ci_edition, ci_base, ci_url, ci_folder = select_coeiroink_gpu_edition(
+            ci_meta,
+            gpu_compute_cap=gpu_compute_cap,
+            gpu_driver_version=gpu_driver_version,
+            gpu_name=gpu_name,
+        )
         ci_dockerfile = ci_meta.get("dockerfile_template", "").format(
-            BASE_IMAGE=ci_meta.get("base_image_gpu", "nvidia/cuda:11.8.0-base-ubuntu22.04"),
-            COEIROINK_ZIP_URL=ci_meta.get("url_gpu", ""),
-            COEIROINK_DIR=ci_meta.get("dir_gpu", "COEIROINK_LINUX_GPU_v.2025.4.1")
+            BASE_IMAGE=ci_base,
+            COEIROINK_ZIP_URL=ci_url,
+            COEIROINK_DIR=ci_folder,
         )
     else:
+        ci_edition = "cpu"
+        ci_folder = ci_meta.get("dir_cpu", "COEIROINK_LINUX_CPU_v.2.15.1")
         ci_dockerfile = ci_meta.get("dockerfile_template", "").format(
-            BASE_IMAGE=ci_meta.get("base_image_cpu", "ubuntu:22.04"),
+            BASE_IMAGE=ci_meta.get("base_image_cpu", "ubuntu:24.04"),
             COEIROINK_ZIP_URL=ci_meta.get("url_cpu", ""),
-            COEIROINK_DIR=ci_meta.get("dir_cpu", "COEIROINK_LINUX_CPU_v.2025.4.1")
+            COEIROINK_DIR=ci_folder,
         )
 
     if has_gpu:
@@ -424,7 +517,6 @@ def render_worker_stack(manifest: dict, has_gpu: bool, *, thread_num: int, alloc
             f"        limits:\n"
             f"          memory: {ram_ci}G"
         )
-        ci_folder = ci_meta.get("dir_gpu", "COEIROINK_LINUX_GPU_v.2025.4.1")
     else:
         vv_image = engines.get("voicevox", {}).get("image_cpu", "voicevox/voicevox_engine:cpu-0.26.2")
         vv_deploy = (
@@ -448,7 +540,6 @@ def render_worker_stack(manifest: dict, has_gpu: bool, *, thread_num: int, alloc
             f"          cpus: \"{alloc_cpus}.0\"\n"
             f"          memory: {ram_ci}G"
         )
-        ci_folder = ci_meta.get("dir_cpu", "COEIROINK_LINUX_CPU_v.2025.4.1")
 
     compose_content = manifest.get("compose_template", "").format(
         VOICEVOX_IMAGE=vv_image,
@@ -461,6 +552,7 @@ def render_worker_stack(manifest: dict, has_gpu: bool, *, thread_num: int, alloc
     return {
         "vv_image": vv_image,
         "coeiroink_dir": ci_folder,
+        "coeiroink_edition": ci_edition,
         "sharevox_dockerfile": sv_dockerfile,
         "coeiroink_dockerfile": ci_dockerfile,
         "coeiroink_entrypoint": ci_meta.get("entrypoint_sh", ""),
@@ -517,6 +609,54 @@ def remove_superseded_engine_image(image_ref: str) -> Tuple[bool, str]:
     else:
         return False, "docker unavailable"
     logger.info(f"ℹ️ 旧エンジンイメージ {image_ref} は削除しませんでした: {str(detail)[:200]}")
+    return False, str(detail)[:200]
+
+
+def get_local_image_id(image_ref: str) -> str:
+    """ローカル Docker イメージの ID を取得 (未存在・取得不可時は空文字)"""
+    if docker_api.is_available():
+        status, body = docker_api.request("GET", f"/images/{urllib.parse.quote(image_ref, safe='/:@')}/json", timeout=15)
+        if status == 200 and isinstance(body, dict):
+            return str(body.get("Id") or "")
+        return ""
+    if shutil.which("docker"):
+        try:
+            proc = subprocess.run(
+                ["docker", "image", "inspect", "--format", "{{.Id}}", image_ref],
+                capture_output=True, text=True, timeout=15
+            )
+            if proc.returncode == 0:
+                return proc.stdout.strip()
+        except Exception:
+            pass
+    return ""
+
+
+def remove_superseded_built_image(old_id: str, new_id: str, label: str = "") -> Tuple[bool, str]:
+    """再ビルド後に古いイメージ ID のみを安全に削除する (強制削除なし・同一ID/空IDはスキップ)"""
+    if not old_id or (new_id and old_id == new_id):
+        return False, "unchanged or absent"
+    target_desc = f"{label} ({old_id[:19]})" if label else old_id[:19]
+    if docker_api.is_available():
+        status, body = docker_api.request("DELETE", f"/images/{urllib.parse.quote(old_id, safe='/:@')}", timeout=120)
+        if status == 200:
+            logger.info(f"🧹 旧ビルド済みエンジンイメージ {target_desc} を削除しました。")
+            return True, "removed"
+        if status == 404:
+            return True, "already absent"
+        detail = body.get("message") if isinstance(body, dict) else str(body)
+    elif shutil.which("docker"):
+        try:
+            proc = subprocess.run(["docker", "image", "rm", old_id], capture_output=True, text=True, timeout=120)
+        except Exception as e:
+            return False, str(e)
+        if proc.returncode == 0:
+            logger.info(f"🧹 旧ビルド済みエンジンイメージ {target_desc} を削除しました。")
+            return True, "removed"
+        detail = (proc.stderr or proc.stdout).strip()
+    else:
+        return False, "docker unavailable"
+    logger.info(f"ℹ️ 旧ビルド済みエンジンイメージ {target_desc} は削除しませんでした: {str(detail)[:200]}")
     return False, str(detail)[:200]
 
 
@@ -1385,6 +1525,8 @@ def detect_hardware_specs() -> Dict[str, Any]:
         "gpu": False,
         "gpu_name": "",
         "gpu_vram_mb": 0,
+        "gpu_compute_cap": "",
+        "gpu_driver_version": "",
         "recommended_max_concurrent": 1,
         "recommended_priority": 2,
         "owner_name": env_owner,
@@ -1422,18 +1564,39 @@ def detect_hardware_specs() -> Dict[str, Any]:
         specs["gpu"] = True
         specs["gpu_name"] = env_gpu_name
         specs["gpu_vram_mb"] = env_gpu_vram
+    env_cc = os.getenv("GPU_COMPUTE_CAP", "").strip()
+    env_drv = os.getenv("GPU_DRIVER_VERSION", "").strip()
+    if env_cc:
+        specs["gpu_compute_cap"] = env_cc
+    if env_drv:
+        specs["gpu_driver_version"] = env_drv
 
     try:
         result = subprocess.run(
-            ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+            ["nvidia-smi", "--query-gpu=name,memory.total,compute_cap,driver_version", "--format=csv,noheader,nounits"],
             capture_output=True, text=True, timeout=8
         )
         if result.returncode == 0 and result.stdout.strip():
-            parts = result.stdout.strip().split(",")
+            parts = [p.strip() for p in result.stdout.strip().splitlines()[0].split(",")]
             if len(parts) >= 2:
                 specs["gpu"] = True
-                specs["gpu_name"] = parts[0].strip()
-                specs["gpu_vram_mb"] = int(parts[1].strip())
+                specs["gpu_name"] = parts[0]
+                specs["gpu_vram_mb"] = int(parts[1])
+            if len(parts) >= 4:
+                specs["gpu_compute_cap"] = parts[2]
+                specs["gpu_driver_version"] = parts[3]
+        else:
+            # 古いドライバで compute_cap クエリに非対応な場合のフォールバック
+            result_fb = subprocess.run(
+                ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=8
+            )
+            if result_fb.returncode == 0 and result_fb.stdout.strip():
+                parts = [p.strip() for p in result_fb.stdout.strip().splitlines()[0].split(",")]
+                if len(parts) >= 2:
+                    specs["gpu"] = True
+                    specs["gpu_name"] = parts[0]
+                    specs["gpu_vram_mb"] = int(parts[1])
     except Exception as e:
         logger.debug(f"GPU 直接検出スキップ (nvidia-smi): {e}")
 
@@ -3694,6 +3857,14 @@ hosts allow = *
         stack = render_worker_stack(
             manifest, has_gpu, thread_num=thread_num, alloc_cpus=alloc_cpus,
             ram_vv=ram_vv, ram_sv=ram_sv, ram_ci=ram_ci,
+            gpu_compute_cap=str(self.specs.get("gpu_compute_cap") or ""),
+            gpu_driver_version=str(self.specs.get("gpu_driver_version") or ""),
+            gpu_name=str(self.specs.get("gpu_name") or ""),
+        )
+        logger.info(
+            f"🎯 [Reconfigure] COEIROINK 選定: edition={stack.get('coeiroink_edition')}, "
+            f"dir={stack.get('coeiroink_dir')} (gpu={self.specs.get('gpu_name') or 'none'}, "
+            f"cc={self.specs.get('gpu_compute_cap') or '?'}, driver={self.specs.get('gpu_driver_version') or '?'})"
         )
         vv_image = stack["vv_image"]
         compose_content = stack["compose"]
@@ -3736,8 +3907,12 @@ hosts allow = *
         compose_content = normalize_coeiroink_compose_volumes(compose_content, hybrid_mount_src, ssd_mount_src, ram_mount_src)
 
         compose_path = os.path.join(work_dir, "docker-compose.worker.yml")
-        # 再構成前の VOICEVOX イメージ (版を上げた場合、成功後にこのイメージだけを片付ける)
+        # 再構成前のイメージ情報 (版上げ・再ビルド成功後に旧イメージだけを削除する)
         prev_vv_image = read_compose_service_image(compose_path, "worker-voicevox")
+        prev_built_ids = {
+            "sharevox": get_local_image_id("ttsbot-worker-engines-worker-sharevox:latest"),
+            "coeiroink": get_local_image_id("ttsbot-worker-engines-worker-coeiroink:latest"),
+        }
         with open(compose_path, "w", encoding="utf-8", newline="\n") as f:
             f.write(compose_content)
         result["steps"].append({"step": "compose_generate", "success": True, "path": compose_path, "hybrid_mount_src": hybrid_mount_src, "ssd_mount_src": ssd_mount_src, "ram_mount_src": ram_mount_src})
@@ -3775,7 +3950,7 @@ hosts allow = *
                     cwd=work_dir,
                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
                 )
-                stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=600)
+                stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=1200)
                 if proc.returncode != 0:
                     err_msg = stderr.decode(errors="replace")[-1000:]
                     logger.error(f"❌ docker compose 実行エラー (rc={proc.returncode}): {err_msg}")
@@ -3797,7 +3972,7 @@ hosts allow = *
                     compose_fname,
                     ["up", "-d", "--build"],
                     False,
-                    600
+                    1200
                 )
                 if code != 0:
                     logger.error(f"❌ ヘルパー経由 docker compose 実行エラー (rc={code}): {out[-1000:]}")
@@ -3829,7 +4004,7 @@ hosts allow = *
                     pass
                 await asyncio.sleep(1.0)
 
-        # 6.5 VOICEVOX の版を上げた場合、新エンジンの起動を確認できたら旧イメージだけを削除 (GPU 版は 10GB 超)
+        # 6.5 版を上げた・再ビルドした旧エンジンイメージを安全に削除 (新エンジンの起動確認後のみ・強制なし)
         if prev_vv_image and prev_vv_image != vv_image:
             if "voicevox" in healthy_engines:
                 removed, detail = await asyncio.to_thread(remove_superseded_engine_image, prev_vv_image)
@@ -3837,6 +4012,23 @@ hosts allow = *
             else:
                 logger.warning(f"⚠️ 新しい VOICEVOX ({vv_image}) の起動を確認できないため、旧イメージ {prev_vv_image} は残します。")
                 result["steps"].append({"step": "old_voicevox_image_cleanup", "image": prev_vv_image, "skipped": True, "reason": "new engine not healthy"})
+
+        for eng_key, img_ref in (
+            ("sharevox", "ttsbot-worker-engines-worker-sharevox:latest"),
+            ("coeiroink", "ttsbot-worker-engines-worker-coeiroink:latest"),
+        ):
+            old_id = prev_built_ids.get(eng_key, "")
+            if not old_id:
+                continue
+            new_id = await asyncio.to_thread(get_local_image_id, img_ref)
+            if old_id == new_id:
+                continue
+            if eng_key in healthy_engines:
+                removed, detail = await asyncio.to_thread(remove_superseded_built_image, old_id, new_id, img_ref)
+                result["steps"].append({"step": f"old_{eng_key}_image_cleanup", "image_id": old_id, "success": removed, "detail": detail})
+            else:
+                logger.warning(f"⚠️ 新しい {eng_key.upper()} の起動を確認できないため、旧イメージ {old_id[:19]} は残します。")
+                result["steps"].append({"step": f"old_{eng_key}_image_cleanup", "image_id": old_id, "skipped": True, "reason": "new engine not healthy"})
 
         # 7. Master へ再登録
         await self.register_to_master()
@@ -4211,8 +4403,10 @@ hosts allow = *
 
 # --- Web API ハンドラー ---
 
+AGENT_APP_KEY = web.AppKey("agent", WorkerAgent)
+
 async def handle_engine_start(request: web.Request) -> web.Response:
-    agent: WorkerAgent = request.app["agent"]
+    agent: WorkerAgent = request.app[AGENT_APP_KEY]
     eng = request.query.get("engine", "").lower()
     if not eng:
         try:
@@ -4230,7 +4424,7 @@ async def handle_engine_start(request: web.Request) -> web.Response:
 
 
 async def handle_engine_stop(request: web.Request) -> web.Response:
-    agent: WorkerAgent = request.app["agent"]
+    agent: WorkerAgent = request.app[AGENT_APP_KEY]
     eng = request.query.get("engine", "").lower()
     if not eng:
         try:
@@ -4252,7 +4446,7 @@ async def handle_engine_stop(request: web.Request) -> web.Response:
 
 
 async def handle_status(request: web.Request) -> web.Response:
-    agent: WorkerAgent = request.app["agent"]
+    agent: WorkerAgent = request.app[AGENT_APP_KEY]
     now = time.time()
 
     # リソース情報は最大 5秒キャッシュ (頻繁な nvidia-smi 呼び出しを防ぐ)
@@ -4293,7 +4487,7 @@ async def handle_status(request: web.Request) -> web.Response:
 
 async def handle_update(request: web.Request) -> web.Response:
     """Master または管理者からの自己アップデート・完全再構成トリガー"""
-    agent: WorkerAgent = request.app["agent"]
+    agent: WorkerAgent = request.app[AGENT_APP_KEY]
     if agent._update_lock.locked():
         return web.json_response({"success": False, "message": "アップデートが既に実行中です。"}, status=409)
     try:
@@ -4384,7 +4578,7 @@ async def handle_logs(request: web.Request) -> web.Response:
 
 async def handle_health(request: web.Request) -> web.Response:
     """シンプルな生存確認エンドポイント (updating: 更新処理中か / Master のローリング更新完了判定に使用)"""
-    agent: WorkerAgent = request.app["agent"]
+    agent: WorkerAgent = request.app[AGENT_APP_KEY]
     return web.json_response({
         "status": "ok",
         "node_id": NODE_ID,
@@ -4397,7 +4591,7 @@ async def handle_health(request: web.Request) -> web.Response:
 
 async def handle_restart(request: web.Request) -> web.Response:
     """稼働中の TTS エンジンコンテナと Agent コンテナ自身を再起動する (レスポンス返却後に実行)"""
-    agent: WorkerAgent = request.app["agent"]
+    agent: WorkerAgent = request.app[AGENT_APP_KEY]
     if agent._update_lock.locked():
         return web.json_response({"success": False, "message": "アップデート実行中のため再起動できません。"}, status=409)
     running = [meta["container_name"] for meta in ENGINES.values() if is_container_running(meta["container_name"])]
@@ -4422,7 +4616,7 @@ async def handle_restart(request: web.Request) -> web.Response:
 
 async def handle_diagnostics(request: web.Request) -> web.Response:
     """ノード内の詳細診断情報（コンテナマウント、モデルディレクトリ、コンテナ内ファイル）を返却"""
-    agent: WorkerAgent = request.app["agent"]
+    agent: WorkerAgent = request.app[AGENT_APP_KEY]
     work_dir = resolve_work_dir()
     models_dir = resolve_agent_data_dir(work_dir, "coeiroink_models")
 
@@ -4475,7 +4669,7 @@ async def handle_diagnostics(request: web.Request) -> web.Response:
 
 async def handle_sync_models(request: web.Request) -> web.Response:
     """手動またはMasterからモデル同期のみを即座に実行"""
-    agent: WorkerAgent = request.app["agent"]
+    agent: WorkerAgent = request.app[AGENT_APP_KEY]
     work_dir = resolve_work_dir()
     clean_model = request.query.get("clean_model")
     if clean_model:
@@ -4495,14 +4689,14 @@ async def handle_sync_models(request: web.Request) -> web.Response:
 
 async def handle_fix_coeiroink(request: web.Request) -> web.Response:
     """COEIROINK のバインドマウント元を即時修復して再作成"""
-    agent: WorkerAgent = request.app["agent"]
+    agent: WorkerAgent = request.app[AGENT_APP_KEY]
     res = await agent.fix_coeiroink_mount()
     return web.json_response(res)
 
 
 async def handle_ram_promote(request: web.Request) -> web.Response:
     """指定モデルをRAMDiskへ昇格 (Pre-warm / ピン留め)"""
-    agent: WorkerAgent = request.app["agent"]
+    agent: WorkerAgent = request.app[AGENT_APP_KEY]
     if not agent.ram_manager:
         return web.json_response({"success": False, "error": "RamManager not initialized"}, status=500)
     try:
@@ -4521,7 +4715,7 @@ async def handle_ram_promote(request: web.Request) -> web.Response:
 
 async def handle_ram_status(request: web.Request) -> web.Response:
     """RAMDisk状態サマリーの取得"""
-    agent: WorkerAgent = request.app["agent"]
+    agent: WorkerAgent = request.app[AGENT_APP_KEY]
     if not agent.ram_manager:
         return web.json_response({"success": False, "error": "RamManager not initialized"}, status=500)
     status = agent.ram_manager.get_status()
@@ -4530,7 +4724,7 @@ async def handle_ram_status(request: web.Request) -> web.Response:
 
 async def handle_ram_demote(request: web.Request) -> web.Response:
     """指定モデルのRAMDisk解放"""
-    agent: WorkerAgent = request.app["agent"]
+    agent: WorkerAgent = request.app[AGENT_APP_KEY]
     if not agent.ram_manager:
         return web.json_response({"success": False, "error": "RamManager not initialized"}, status=500)
     try:
@@ -4547,7 +4741,7 @@ async def handle_ram_demote(request: web.Request) -> web.Response:
 
 async def handle_ram_flush(request: web.Request) -> web.Response:
     """緊急全解放のトリガー"""
-    agent: WorkerAgent = request.app["agent"]
+    agent: WorkerAgent = request.app[AGENT_APP_KEY]
     if not agent.ram_manager:
         return web.json_response({"success": False, "error": "RamManager not initialized"}, status=500)
     await agent.ram_manager.emergency_flush()
@@ -4682,7 +4876,7 @@ async def main():
     agent.start_rsync_daemon()
 
     app = web.Application(middlewares=[agent_auth_middleware])
-    app["agent"] = agent
+    app[AGENT_APP_KEY] = agent
     app.router.add_post("/engine/start", handle_engine_start)
     app.router.add_post("/engine/stop", handle_engine_stop)
     app.router.add_get("/status", handle_status)

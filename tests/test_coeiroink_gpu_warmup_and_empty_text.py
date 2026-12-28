@@ -211,7 +211,7 @@ class TestEngineControlDuringUpdate(unittest.IsolatedAsyncioTestCase):
         agent._update_lock = asyncio.Lock()
         agent.start_engine = AsyncMock(return_value=True)
         app = web.Application()
-        app["agent"] = agent
+        app[agent_mod.AGENT_APP_KEY] = agent
         req = make_mocked_request("POST", "/engine/start?engine=coeiroink", app=app)
         async with agent._update_lock:
             resp = await agent_mod.handle_engine_start(req)

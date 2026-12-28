@@ -572,3 +572,54 @@
 - **検証**: 新規回帰テスト `tests/test_routing_and_name_precache.py`（10 件）を追加。一時コンテナ (`madpiero/ttsbot:latest`, `--rm`) で新規テスト **10 tests OK**、続けて全テストスイート **444 tests OK (34.006s)**。
 - **本番反映**: 2026-12-25 22:25 完了（`./update.sh --build --skip-git`、バックアップ: `data_backup/20261225_222215`）。新コンテナ `ttsbot-app-1` `/health` 200 OK、`bot.is_ready=true`、`database=connected`、`workers=12`（VOICEVOX 4 台 online）、`data/.ha_updating` 解除済み、HA Standby Slave 2 台（`192.168.11.244` / `192.168.11.248`）へ最新コードスナップショット配信完了、起動後の `ERROR` / `Traceback` 0 件。
 
+## 2026-12-28 00:15 アップデートメンテナンス（プラン 2 + `agent.py` v3.15.13）およびプラン 3 検証
+- **実施内容**:
+  1. **依存パッケージ更新 (`requirements.txt`)**: `janome>=0.6.0`, `edge-tts>=7.4.3`, `azure-cognitiveservices-speech>=1.53.2`, `PyYAML>=6.0.5`, `cryptography>=51.0.1` へ最新化（`PyNaCl` は `discord.py 2.7.1` の `PyNaCl<1.6` 制約のため `1.5.0` 据え置き）。
+  2. **Deprecation / 警告解消**:
+     - `tests/` 8 ファイルから aiohttp 非推奨の `@unittest_run_loop` 計 49 箇所と未使用インポートを削除。
+     - `src/web/static/agent.py`（v3.15.12 → **v3.15.13**, `src/version.py` 同期）: `AGENT_APP_KEY = web.AppKey("agent", WorkerAgent)` を導入し、`request.app["agent"]` / `app["agent"]` 計 14 箇所を移行（`tests/test_audit_remediation_11_to_19.py`, `tests/test_coeiroink_gpu_warmup_and_empty_text.py` も同期）。
+     - `Dockerfile`: `ARG MECARI_PLATFORM=linux/amd64` 経由の `FROM --platform=${MECARI_PLATFORM}` に変更し BuildKit の `FromPlatformFlagConstDisallowed` 警告を解消。
+     - `.github/workflows/build-mecari.yml`: `docker/login-action@v3` → `@v4` に更新、デフォルトタグ/コミットを `20261227` / `b5e9c9445617e23acef3c295ce03df6b96ac4de4` に更新。
+  3. **Mecari 最新化 (`Dockerfile.mecari`, `Dockerfile`)**:
+     - コミット `b5e9c9445617e23acef3c295ce03df6b96ac4de4`＋`models-20261226`（非圧縮 `.bin`）へ更新し、`.xz`/`.bin` 両対応に改修。
+     - `madpiero/ttsbot-mecari:20261227`（44.1MB）をローカルビルド成功（15m28s）。旧比で `libmecari_bridge.so` 13M → 12M、ロード時最大 RSS **94.5MB → 59.22MB（約 37% 削減）**。
+     - 新モデルの助数詞・英数字読み変更（`"5s"`: `ゴエス` → `ファイブエス`）を確認（他の主要 14 サンプルは完全一致）。`tests/test_kanji_and_common_dict.py:115` の期待値を本質契約（英数字を残さずカタカナ化＋「エス」含む）へ更新。
+- **検証**:
+  - テスト用イメージ `ttsbot-maint-test:latest`: Python 3.15.3 / `janome 0.6.0` / `edge-tts 7.4.3` / `pip check` 問題なし / `FromPlatformFlagConstDisallowed` 警告 0 件。
+  - ホスト Python 3.14.4 で `agent.py` 等の構文チェック OK。
+  - `-W default`（Deprecation / PendingDeprecation / Future / `NotAppKeyWarning` 有効）で全 **444 tests OK (23.298s)**。残る警告は上流由来の 2 件（`PyNaCl` / `discord.py`）のみで自前コード・テスト由来は **0 件**。
+  - 使い捨てイメージ `ttsbot-maint-test:latest` および検証用一時コンテナは削除済み（`madpiero/ttsbot-mecari:20261227` は残置）。
+- **プラン 3 検証（コード未変更）**:
+  - **SHAREVOX `ubuntu:24.04` 化**: CPU 版・GPU downloader ステージともにビルド成功。CPU 版一時コンテナで `/version` (`200 "0.2.1"`), `/speakers` (`200`, 9 話者), `/audio_query` (`200`), `/synthesis` (`200`, `RIFF` WAV 162KB) 完全動作を確認（一時資産削除済み）。※GPU 版最終ランタイムは公式 `sharevox/sharevox_engine:nvidia-ubuntu20.04-latest` のまま維持。
+  - **COEIROINK 最新版 (`v.2.15.1` 系)**: Linux GPU 版は CUDA 12.8 推奨であり、CUDA 12.8 で Pascal 世代（GTX 1080 Ti）が非推奨・実行時トラブルリスク高のため現状 `v.2025.4.1` 据え置き推奨。
+- **本番反映 / Docker Hub push**: 本番反映は 2026-12-28 00:45 完了（`./update.sh --build --skip-git`、バックアップ: `data_backup/20261228_004434`）。
+  - `ttsbot-app-1`: `Up 9 hours (healthy)`、`/health` `ok`（`bot_ready=True`, `guilds=2`, `db=connected`, `workers=12`）。
+  - 実稼働バージョン: Python `3.15.3` / `janome 0.6.0` / `edge-tts 7.4.3` / `AGENT_VERSION 3.15.13` / 新 Mecari（`libmecari_bridge.so` 12M, `mecari_prons_pitch.bin` 29M）。
+  - 反映後ログ（00:44〜09:25）: `bot.log` / `web.log` ともに `ERROR` / `CRITICAL` / `Traceback` **0 件**。
+  - HA / Worker: HA Standby Slave 2 台（`slave_f960592ba045_00af7ef3`, `slave_92db75a83282_e7fcf41e`）へスナップショット配信済み、Worker 全 4 台（`.245`, `.248`, `.207`, `.200`）がピギーバック自動更新で `v3.15.12 → v3.15.13` 完了・ドレイン解除済み。`data/.ha_updating` 解除済み・一時コンテナ残骸なし。
+  - Docker Hub への `madpiero/ttsbot-mecari:20261227` 公開および Git push は未実施。
+
+## 2026-12-28 09:37 SHAREVOX `ubuntu:24.04` 化 & COEIROINK `v.2.15.1` GPU 世代/ドライバ自動分岐 (Agent v3.15.14 / Manifest 2026.12.28.1)
+- **経緯**: SHAREVOX の `ubuntu:20.04` EOL 解消と、COEIROINK `v.2.15.1`（PyTorch `2.10.0+cu128` 同梱・`engine/_internal/torch/lib` 構成）を GTX 1080 Ti（`sm_61`）非互換を回避しつつ RTX 3090 / CPU へ安全に展開するための自動分岐および既存 Worker の 2 段階更新対応を実施。
+- **事前検証**:
+  - COEIROINK `v.2.15.1` GPU ZIP（1.5GB）内の `engine/_internal/torch/version.py` が `__version__ = '2.10.0+cu128'` であることを確認。
+  - COEIROINK `v.2.15.1` CPU ZIP（843MB）を `ubuntu:24.04` 一時コンテナで起動し、`/v1/speakers` (`200`, count=1), `/v1/estimate_prosody` (`200`), `/v1/synthesis` (`200`, `RIFF` WAV 80KB) を確認。
+- **実施内容**:
+  1. **`src/version.py` / `src/web/server.py`**: `AGENT_VERSION = "3.15.14"`, `TARGET_MANIFEST_VERSION = "2026.12.28.1"`, `FULL_RECONFIG_MIN_AGENT_VERSION = "3.15.14"`。SHAREVOX CPU/GPU downloader を `ubuntu:24.04` へ更新（GPU ランタイムは公式 `nvidia-ubuntu20.04-latest` 維持）。COEIROINK マニフェストへ `modern` (`v.2.15.1`, `nvidia/cuda:12.8.0-base-ubuntu24.04`, `cc>=7.5` & `driver>=570.0`) / `legacy` (`v.2025.4.1`, `nvidia/cuda:11.8.0-base-ubuntu22.04`) / `cpu` (`v.2.15.1`, `ubuntu:24.04`) および `_internal/torch/lib` 両対応 `entrypoint_sh` を追加。
+  2. **`src/web/static/agent.py` (v3.15.14)**: `select_coeiroink_gpu_edition()` / `get_local_image_id()` / `remove_superseded_built_image()` を追加。`get_system_specs()` で `nvidia-smi` から `compute_cap`・`driver_version` を取得（旧ドライバ向けフォールバック付き）。`apply_manifest()` の `compose up --build` タイムアウトを `600s → 1200s` へ延長し、再ビルド後の旧 SHAREVOX/COEIROINK イメージ ID は新エンジン起動確認後のみ強制なしで自動削除。
+  3. **`src/web/static/setup-worker.sh` / `setup-worker.ps1`**: SHAREVOX `ubuntu:24.04`、COEIROINK GPU 世代／ドライバ分岐＋CPU `v.2.15.1`、`LD_LIBRARY_PATH` の `_internal/torch/lib` 対応を同期。
+  4. **`tests/test_worker_engine_upgrades.py`**: 10 件の回帰テストを追加。
+- **検証**: Python 3.14 `py_compile` OK、`bash -n setup-worker.sh` OK。一時コンテナ（`-W default`）で全 **454 tests OK (26.788s)**、自前コード・テスト由来の Deprecation / `NotAppKeyWarning` **0 件**（上流 `PyNaCl` / `discord.py` の 2 件のみ）。
+- **本番反映**: 2026-12-28 09:37 完了（`./update.sh --build --skip-git`、バックアップ: `data_backup/20261228_093557`）。`ttsbot-app-1` `healthy`（`AGENT_VERSION=3.15.14`, `health=ok`, `bot_ready=True`, `db=connected`, `workers=12`）、起動エラー **0 件**、HA Standby Slave 2 台へスナップショット配信済み、`192.168.11.200` へ 2 段階ピギーバック更新（`3.15.13 → 3.15.14`, `Manifest 2026.12.17.1 → 2026.12.28.1`）開始を確認。
+- **Git / Docker Hub / Release**: 未実施（次のフェーズで実施予定）。
+
+
+## 2026-12-28 10:10 COEIROINK `v.2.15.1` GPU (CUDA 12.8) 依存ライブラリ不足の修正 (Manifest 2026.12.28.2) & Mecari `20261227` 公開
+- **事象**: `Manifest 2026.12.28.1` の実機展開で、`worker_MasterDebian` / `worker_MasterUbuntu`（CPU）は全 3 エンジン正常稼働＆旧イメージ削除まで完了した一方、RTX 3090（`worker_MASTERSOMEN2022`）の `COEIROINK_LINUX_GPU_v.2.15.1` 起動時に `ImportError: libcudnn.so.9: cannot open shared object file` が発生。
+- **原因**: `COEIROINK_LINUX_GPU_v.2.15.1` ZIP（PyTorch `2.10.0+cu128`）は `nvidia/*/lib` を同梱しておらず、`nvidia/cuda:12.8.0-base-ubuntu24.04` 上で `libcudnn.so.9`, `libcusparseLt.so.0`, `libcupti.so.12`, `libnvshmem_host.so.3`, `libtbb.so.12` が不足していた。
+- **検証・修正**:
+  - `nvidia/cuda:12.8.0-cudnn-runtime-ubuntu24.04` 一時コンテナで `ldd` 全件検証し、必要 apt パッケージ（`libcusparselt0-cuda-12 cuda-cupti-12-8 libnvshmem3-cuda-12 libtbb12`）と非既定ライブラリパス（`/usr/lib/x86_64-linux-gnu/libcusparseLt/12`, `/usr/lib/x86_64-linux-gnu/nvshmem/12`）を特定（検証後イメージ削除済み）。
+  - `src/web/server.py` (`TARGET_MANIFEST_VERSION = "2026.12.28.2"`, `base_image_gpu = "nvidia/cuda:12.8.0-cudnn-runtime-ubuntu24.04"`, `/usr/local/cuda-12.8` 存在時のみ追加 apt + `/etc/ld.so.conf.d/coeiroink-cuda12.conf` + `ldconfig`, `LD_LIBRARY_PATH` 更新)。`dockerfile_template` の `.format()` 衝突を避けるため波括弧なし `echo` 2 行記述へ統一。
+  - `src/web/static/agent.py`, `src/web/static/setup-worker.sh`, `src/web/static/setup-worker.ps1`, `tests/test_worker_engine_upgrades.py`, `RELEASE_NOTES.md` を同期。
+- **Mecari 先行公開**: 一時ブランチ `ci/mecari-20261227` から `build-mecari.yml`（Run ID `52196586044`）を実行し 16m02s で成功、`madpiero/ttsbot-mecari:20261227` を Docker Hub へ公開完了（一時ブランチ・worktree 削除済み）。
+- **本番反映**: 構文チェック＆一時コンテナ全テスト（454 tests OK）通過後、`./update.sh --build --skip-git` 完了（バックアップ: `data_backup/20261228_101015`）。`ttsbot-app-1` `healthy`、起動後 `ERROR`/`Traceback` 0 件、Worker への `Manifest 2026.12.28.2` ピギーバック適用開始を確認。

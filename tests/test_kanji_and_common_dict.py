@@ -111,8 +111,11 @@ class TestLocalTtsKanjiReadingMecari(unittest.TestCase):
         self.assertTrue(out_plain.startswith("こんにちは、"))
         self.assertIn("カタカナ123", out_plain)
 
-        # 数字＋英字の連結 (5s) はまとめて読む
-        self.assertIn("ゴエス", TextCleaner.convert_kanji_for_local_tts("5sでリスポーンする"))
+        # 数字＋英字の連結 (5s) は英数字を残さずまとめてカタカナ読みへ補助する (モデル世代により ゴエス / ファイブエス)
+        out_5s = TextCleaner.convert_kanji_for_local_tts("5sでリスポーンする")
+        self.assertNotRegex(out_5s, r"[0-9A-Za-z]")
+        self.assertTrue(out_5s.endswith("でリスポーンする"))
+        self.assertIn("エス", out_5s)
 
     def test_beep_tag_is_preserved(self):
         out = TextCleaner.convert_kanji_for_local_tts("今日は<<__BEEP:1__>>でAPIを見る")

@@ -6,9 +6,10 @@
 # ==============================================================================
 
 ARG ENABLE_MECARI=1
-ARG MECARI_IMAGE=madpiero/ttsbot-mecari:20261214
+ARG MECARI_IMAGE=madpiero/ttsbot-mecari:20261227
+ARG MECARI_PLATFORM=linux/amd64
 
-FROM --platform=linux/amd64 ${MECARI_IMAGE} AS mecari-mode-1
+FROM --platform=${MECARI_PLATFORM} ${MECARI_IMAGE} AS mecari-mode-1
 
 FROM python:3.15-slim AS mecari-mode-0
 RUN mkdir -p /mecari

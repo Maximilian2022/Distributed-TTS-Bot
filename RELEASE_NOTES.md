@@ -1,23 +1,22 @@
-## 🚀 アップデート内容 (Master / Worker Agent v3.15.12)
+## 🚀 アップデート内容 (Master / Worker Agent v3.15.14 / Manifest 2026.12.28.2)
 
-### 🩹 Worker の誤った障害判定・ログ・起動待ちの修正
-- **エンジン更新中に正常な Worker が外される不具合を修正:** VOICEVOX を 1 台ずつ更新している間、先に更新された Worker で増えた声を、まだ更新されていない Worker にも合成させていました。Master はその失敗を故障とみなし、正常な Worker を一時的に外して障害 DM を送っていました。今後は「その声を持っていない」だけの場合は故障扱いせず、声を持つ別の Worker で合成します (SHAREVOX も同様)。本当の故障は従来どおり隔離・通知します。
-- **Worker ログの重複保存を修正:** Master が集約する Worker ログ (`logs/workers/`) で、同じ行が 1 分ごとに繰り返し書き足され、エラーが実際より多く見えていました。すでに保存済みの重複行は残ります。
-- **COEIROINK の起動待ちを延長:** 起動に 1 分前後かかる環境で、Master (12 秒) と Agent (60 秒) が先に待つのをやめ、起動失敗の警告を出していました。Agent は最大 120 秒、Master は最大 130 秒待つようにしました。待っている間も、ほかのエンジンの準備は止まりません。
-- **更新方法:** Worker は Agent v3.15.12 へ 1 台ずつ自動で更新されます。エンジンの再構成はありません。
+### 🔊 Worker エンジンの刷新（SHAREVOX `ubuntu:24.04` 化 / COEIROINK `v.2.15.1` GPU 世代・ドライバ自動分岐）
+- **SHAREVOX の `ubuntu:24.04` 移行:** CPU ランタイムおよび GPU ビルダーステージを `ubuntu:24.04` へ更新しました（GPU 最終ランタイムは公式 CUDA イメージを維持しています）。
+- **COEIROINK `v.2.15.1` への更新と GPU 世代・ドライバ自動分岐:** GPU の Compute Capability (`>= 7.5`) および NVIDIA ドライバ (`>= 570.0`) を自動判定します。
+  - **対応 GPU (`modern`):** `v.2.15.1`（PyTorch 2.10 + CUDA 12.8 + cuDNN 9 ランタイム / `ubuntu:24.04`）を使用します。不足共有ライブラリ（`libcusparseLt.so.0` / `libcupti.so.12` / `libnvshmem_host.so.3` / `libtbb.so.12`）も自動で導入・登録します。
+  - **旧世代 GPU・旧ドライバ (`legacy`):** Pascal 世代などの非対応 GPU やドライバ未満の環境では `v.2025.4.1`（CUDA 11.8 / `ubuntu:22.04`）を安全に維持します。
+  - **CPU 環境 (`cpu`):** `v.2.15.1`（`ubuntu:24.04`）へ更新します。
+- **PyInstaller 6 両対応と安全な後片付け:** 新旧ディレクトリ構造（`_internal/torch/lib`）のどちらでもライブラリを解決できるようにし、再構成時のビルドタイムアウトを延長（600秒 → 1200秒）しました。新しいエンジンの起動を確認できた後、置き換え前の旧 SHAREVOX / COEIROINK イメージだけを安全に削除します（強制削除や prune は行いません）。
+- **既存 Worker の 2 段階自動更新:** 各 Worker は `Agent v3.15.14` へ更新された後、`Manifest 2026.12.28.2` の構成再適用へ自動で進みます。手動セットアップスクリプト（`setup-worker.sh` / `setup-worker.ps1`）も同じ仕様に揃えました。
 
-### 🔊 Worker の VOICEVOX ENGINE を 0.23.0 → 0.26.2 に更新
-Worker が使う VOICEVOX ENGINE の Docker タグ (`cpu/nvidia-ubuntu20.04-latest`) は、公式側で 2025 年 5 月 (0.23.0) を最後に更新が止まっており、それ以降の新キャラクターや修正が入っていませんでした。
+### 🧠 Mecari 読み解析エンジンの最新化 (`20261227`)
+- `google/mecari`（`b5e9c94`）および最新モデル（`models-20261226`）へ更新しました（`madpiero/ttsbot-mecari:20261227`）。
+- ロード時の最大 RSS を約 37% 削減しました（94.5MB → 59.2MB）。
 
-- **版の固定:** イメージを `voicevox/voicevox_engine:cpu-0.26.2` / `nvidia-0.26.2` に固定しました。今後は `src/web/server.py` の `VOICEVOX_ENGINE_VERSION` を変更し、マニフェストの版を上げるだけで、全 Worker が 1 台ずつ自動で再構成されます。
-- **新キャラクター:** 11 キャラクター・29 スタイルが追加されます。既存の 99 スタイルは ID・名前とも変わりません。
-- **GPU Worker の高速化:** これまでの Compose 設定は起動コマンドを上書きしており、GPU を割り当てた Worker でも VOICEVOX が CPU で合成していました。新しい設定ではイメージ既定の GPU 利用が有効になり、GPU Worker での合成時間が 5〜10 倍短くなります (計測例: 約 1.5 秒 → 約 0.17 秒)。VRAM の追加使用量は約 0.7GB です。CPU Worker の速度は従来と同等です。
-- **旧イメージの片付け:** 再構成後に新しい VOICEVOX の起動を確認できたら、更新前の VOICEVOX イメージだけを削除します (GPU 版は 10GB 超)。強制削除や prune は行わず、利用者が差し替えたイメージには触れません。
-- **段階更新:** 片付け処理を持つ Agent v3.15.11 を先に配り、その Agent で構成を再適用します。各 Worker は「Agent 更新 → 構成再適用」の順に自動で進みます。
-- **手動セットアップ:** `setup-worker.sh` / `setup-worker.ps1` も同じイメージと起動設定に揃えました。
-- **SHAREVOX / COEIROINK:** SHAREVOX は 2023 年の 0.2.1 が最新のため据え置き、COEIROINK も現行版のままです。どちらも以前から GPU Worker では GPU で合成していることを実機で確認しました。
-- **GPU 指定の退行防止:** GPU Worker 向けの構成で 3 エンジンの GPU 指定 (デバイス予約・GPU 版ビルド・起動オプション) が外れていないかをテストで検査します。エンジンが返す対応デバイス情報は「CUDA が使える」ことしか示さないため、構成の段階で検出します。
-
-### 🛠️ Worker 自動更新の修正
-- **トンネル経由の Worker でも構成更新できるように:** Agent がマニフェスト (`/api/worker/manifest`) を取得するとき Worker トークンを付けていなかったため、Cloudflare Tunnel など WAN 経由で接続している Worker では 403 となり、構成の更新に失敗していました。
-- **接続経路が変わっても更新が途切れないように:** Master は自動更新中の Worker を接続元 IP で識別していたため、Agent の再起動で LAN 直結 ↔ トンネル経由が切り替わると、更新中のノードを見失って次の段階へ進めず、タイムアウトまで待っていました。ノードに登録されたホストで識別するようにしました (ドレインの判定とも一致します)。
+### 📦 依存パッケージ最新化と Deprecation / ビルド警告の解消
+- **依存パッケージ更新:** `janome>=0.6.0`、`edge-tts>=7.4.3`、`azure-cognitiveservices-speech>=1.53.2`、`PyYAML>=6.0.5`、`cryptography>=51.0.1` へ更新しました（`PyNaCl` は `discord.py 2.7.1` の制約のため `1.5.0` を維持）。
+- **非推奨 API / 警告の解消:**
+  - `src/web/static/agent.py` に `aiohttp.web.AppKey` を導入しました。
+  - テストコードの非推奨デコレータ `@unittest_run_loop` を 49 箇所削除しました。
+  - `Dockerfile` の `FromPlatformFlagConstDisallowed` 警告を解消しました。
+  - `.github/workflows/build-mecari.yml` の `docker/login-action` を `v4` へ更新しました。

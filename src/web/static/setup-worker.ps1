@@ -68,17 +68,33 @@ $RamSv = [Math]::Max(1, [int]($AllocRamGb * 0.30))
 $RamCi = [Math]::Max(1, [int]($AllocRamGb * 0.35))
 
 # GPU 検出 (nvidia-smi)
-$HasGpu    = $false
-$GpuName   = ""
-$GpuVramMb = 0
+$HasGpu           = $false
+$GpuName          = ""
+$GpuVramMb        = 0
+$GpuComputeCap    = ""
+$GpuDriverVersion = ""
 try {
-    $NvidiaSmiOut = nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits 2>$null
+    $NvidiaSmiOut = nvidia-smi --query-gpu=name,memory.total,compute_cap,driver_version --format=csv,noheader,nounits 2>$null
     if ($LASTEXITCODE -eq 0 -and $NvidiaSmiOut) {
-        $Parts     = $NvidiaSmiOut -split ","
+        $FirstLine = ($NvidiaSmiOut -split "`n")[0]
+        $Parts     = $FirstLine -split ","
         $HasGpu    = $true
         $GpuName   = $Parts[0].Trim()
         $GpuVramMb = [int]$Parts[1].Trim()
-        Write-Host "  ✅ GPU 検出: $GpuName ($GpuVramMb MB VRAM)" -ForegroundColor Green
+        if ($Parts.Count -ge 4) {
+            $GpuComputeCap    = $Parts[2].Trim()
+            $GpuDriverVersion = $Parts[3].Trim()
+        }
+        Write-Host "  ✅ GPU 検出: $GpuName ($GpuVramMb MB VRAM, cc=$GpuComputeCap, driver=$GpuDriverVersion)" -ForegroundColor Green
+    } else {
+        $NvidiaSmiFb = nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits 2>$null
+        if ($LASTEXITCODE -eq 0 -and $NvidiaSmiFb) {
+            $Parts     = (($NvidiaSmiFb -split "`n")[0]) -split ","
+            $HasGpu    = $true
+            $GpuName   = $Parts[0].Trim()
+            $GpuVramMb = [int]$Parts[1].Trim()
+            Write-Host "  ✅ GPU 検出: $GpuName ($GpuVramMb MB VRAM)" -ForegroundColor Green
+        }
     }
 } catch { }
 
@@ -103,15 +119,32 @@ if ($HasGpu -and $GpuVramMb -ge 8000) {
 # VOICEVOX イメージ選択
 $VoicevoxImage = if ($HasGpu) { "voicevox/voicevox_engine:nvidia-0.26.2" } else { "voicevox/voicevox_engine:cpu-0.26.2" }
 
-# COEIROINK 設定 (GPU / CPU 動的切り替え)
+# COEIROINK 設定 (GPU世代 / ドライバ / CPU 動的切り替え)
 if ($HasGpu) {
-    $CoeiroinkDir       = "COEIROINK_LINUX_GPU_v.2025.4.1"
-    $CoeiroinkZipUrl   = "https://www.dropbox.com/scl/fi/pisvh3pwlinz6hdep2fcr/COEIROINK_LINUX_GPU_v.2025.4.1.zip?rlkey=4dg1368zzdbplahcjdbqoj2tg&st=3k7yonjs&dl=1"
-    $CoeiroinkBaseImage = "nvidia/cuda:11.8.0-base-ubuntu22.04"
+    $UseModernCi = $false
+    try {
+        if ($GpuComputeCap -and $GpuDriverVersion) {
+            $CcParts  = $GpuComputeCap -split "\."
+            $DrvParts = $GpuDriverVersion -split "\."
+            $CcOk  = ([int]$CcParts[0] -gt 7) -or (([int]$CcParts[0] -eq 7) -and ([int]($CcParts[1] -as [int]) -ge 5))
+            $DrvOk = ([int]$DrvParts[0] -ge 570)
+            if ($CcOk -and $DrvOk) { $UseModernCi = $true }
+        }
+    } catch { $UseModernCi = $false }
+
+    if ($UseModernCi) {
+        $CoeiroinkDir       = "COEIROINK_LINUX_GPU_v.2.15.1"
+        $CoeiroinkZipUrl   = "https://www.dropbox.com/scl/fi/vzzvemgkcw6o02cjb77d4/COEIROINK_LINUX_GPU_v.2.15.1.zip?rlkey=jqzgn96id57dc1tb6fhc25kw3&st=o1z0n1en&dl=1"
+        $CoeiroinkBaseImage = "nvidia/cuda:12.8.0-cudnn-runtime-ubuntu24.04"
+    } else {
+        $CoeiroinkDir       = "COEIROINK_LINUX_GPU_v.2025.4.1"
+        $CoeiroinkZipUrl   = "https://www.dropbox.com/scl/fi/pisvh3pwlinz6hdep2fcr/COEIROINK_LINUX_GPU_v.2025.4.1.zip?rlkey=4dg1368zzdbplahcjdbqoj2tg&st=3k7yonjs&dl=1"
+        $CoeiroinkBaseImage = "nvidia/cuda:11.8.0-base-ubuntu22.04"
+    }
 } else {
-    $CoeiroinkDir       = "COEIROINK_LINUX_CPU_v.2025.4.1"
-    $CoeiroinkZipUrl   = "https://www.dropbox.com/scl/fi/o7xnjfo0jw81otgn2jxar/COEIROINK_LINUX_CPU_v.2025.4.1.zip?rlkey=dt1z2bxrbo3ikm2iiioxh9wx7&st=tso7516f&dl=1"
-    $CoeiroinkBaseImage = "ubuntu:22.04"
+    $CoeiroinkDir       = "COEIROINK_LINUX_CPU_v.2.15.1"
+    $CoeiroinkZipUrl   = "https://www.dropbox.com/scl/fi/1q432ji6mx14dwg2pmv5i/COEIROINK_LINUX_CPU_v.2.15.1.zip?rlkey=b6l7sds89sowcw45kj65npgag&st=zqvyt0zq&dl=1"
+    $CoeiroinkBaseImage = "ubuntu:24.04"
 }
 
 Write-Host "  CPU: $TotalCpus コア → 割り当て: $AllocCpus コア / $ThreadNum スレッド" -ForegroundColor Blue
@@ -179,7 +212,7 @@ $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 # SHAREVOX Dockerfile (GPUあり時は公式GPUイメージ+モデル注入、CPU時は軽量CPUバイナリ)
 $SharevoxDockerfile = if ($HasGpu) {
 @"
-FROM ubuntu:20.04 AS downloader
+FROM ubuntu:24.04 AS downloader
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y curl tar ca-certificates && rm -rf /var/lib/apt/lists/*
 WORKDIR /tmp/sv
@@ -196,7 +229,7 @@ CMD ["gosu", "user", "/opt/python/bin/python3", "./run.py", "--use_gpu", "--voic
 "@ -replace "`r`n", "`n"
 } else {
 @"
-FROM ubuntu:20.04
+FROM ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y curl tar ca-certificates libgomp1 libsndfile1 && rm -rf /var/lib/apt/lists/*
 WORKDIR /opt/sharevox
@@ -212,7 +245,14 @@ CMD ["--host", "0.0.0.0", "--port", "50025", "--cpu_num_threads", "$ThreadNum"]
 $CoeiroinkDockerfile = @"
 FROM $CoeiroinkBaseImage
 ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update && apt-get install -y curl unzip ca-certificates libgomp1 libsndfile1 socat && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y curl unzip ca-certificates libgomp1 libsndfile1 socat && \
+    if [ -d /usr/local/cuda-12.8 ]; then \
+      apt-get install -y libcusparselt0-cuda-12 cuda-cupti-12-8 libnvshmem3-cuda-12 libtbb12 && \
+      echo /usr/lib/x86_64-linux-gnu/libcusparseLt/12 > /etc/ld.so.conf.d/coeiroink-cuda12.conf && \
+      echo /usr/lib/x86_64-linux-gnu/nvshmem/12 >> /etc/ld.so.conf.d/coeiroink-cuda12.conf && \
+      ldconfig; \
+    fi && \
+    rm -rf /var/lib/apt/lists/*
 WORKDIR /opt/coeiroink
 RUN curl -L -o /tmp/coeiroink.zip "$CoeiroinkZipUrl" && \
     unzip -q /tmp/coeiroink.zip -d /opt/coeiroink && \
@@ -230,7 +270,7 @@ $CoeiroinkEntrypoint = @"
 set -e
 DIR=`$(ls -d /opt/coeiroink/COEIROINK_LINUX_* | head -n 1)
 cd "`$DIR/engine"
-export LD_LIBRARY_PATH="`$DIR/engine:`$DIR/engine/torch/lib:/usr/local/cuda/lib64:`$LD_LIBRARY_PATH"
+export LD_LIBRARY_PATH="`$DIR/engine:`$DIR/engine/_internal:`$DIR/engine/_internal/torch/lib:`$DIR/engine/torch/lib:/usr/local/cuda/lib64:/usr/lib/x86_64-linux-gnu/libcusparseLt/12:/usr/lib/x86_64-linux-gnu/nvshmem/12:`$LD_LIBRARY_PATH"
 # WSL2 の一部 GPU ドライバーは libcuda.so.1 しか公開せず cuDNN が初回推論で異常終了するため互換リンクを用意する
 if ! ldconfig -p 2>/dev/null | grep -q "libcuda\.so "; then
   CUDA_SO1=`$(ldconfig -p 2>/dev/null | grep -m1 "libcuda\.so\.1 " | sed "s/.*=> //")

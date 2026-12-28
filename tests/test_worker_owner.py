@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import MagicMock
 
 import aiosqlite
-from aiohttp.test_utils import AioHTTPTestCase, unittest_run_loop
+from aiohttp.test_utils import AioHTTPTestCase
 
 from src.config import AppConfig
 from src.database import Database
@@ -52,7 +52,6 @@ class _Base(AioHTTPTestCase):
 
 
 class TestWorkerOwnerStorage(_Base):
-    @unittest_run_loop
     async def test_owner_name_in_worker_settings(self):
         # 1. 初期upsertでowner_nameとowner_user_idを保存
         await self.db.upsert_worker_settings("worker_OMEN", "never", 15, 111, owner_name="Maximilian", owner_user_id=999888777666555444)
@@ -78,7 +77,6 @@ class TestWorkerOwnerStorage(_Base):
 
 
 class TestWorkerOwnerApi(_Base):
-    @unittest_run_loop
     async def test_admin_can_update_cluster_worker_owner(self):
         admin_cookie = self._cookie(1, "admin_user", admin=True)
         resp = await self.client.put(
@@ -95,7 +93,6 @@ class TestWorkerOwnerApi(_Base):
         settings = await self.db.get_all_worker_settings()
         self.assertEqual(settings["worker_MASTEROMEN"]["owner_name"], "Maximilian")
 
-    @unittest_run_loop
     async def test_non_admin_cannot_update_cluster_worker_owner(self):
         user_cookie = self._cookie(2, "normal_user", admin=False)
         resp = await self.client.put(
@@ -105,7 +102,6 @@ class TestWorkerOwnerApi(_Base):
         )
         self.assertEqual(resp.status, 403)
 
-    @unittest_run_loop
     async def test_volunteer_owner_can_update_own_device(self):
         # ボランティア端末を作成
         token_id, _ = await self.db.create_volunteer_token(12345, "bob")
@@ -131,7 +127,6 @@ class TestWorkerOwnerApi(_Base):
         )
         self.assertEqual(resp.status, 403)
 
-    @unittest_run_loop
     async def test_api_worker_nodes_returns_owner_name(self):
         # DBに所有者情報をセット
         await self.db.update_worker_owner("worker_OMEN", "Maximilian", 1)
@@ -153,7 +148,6 @@ class TestWorkerOwnerApi(_Base):
 
 
 class TestManagerNodeOwnerApi(_Base):
-    @unittest_run_loop
     async def test_admin_can_update_master_and_slave_owner(self):
         admin_cookie = self._cookie(1, "admin_user", admin=True)
 
@@ -196,7 +190,6 @@ class TestManagerNodeOwnerApi(_Base):
         self.assertEqual(len(mn_data["slaves"]), 1)
         self.assertEqual(mn_data["slaves"][0]["owner_name"], "DebianSubAdmin")
 
-    @unittest_run_loop
     async def test_non_admin_cannot_update_manager_node_owner(self):
         user_cookie = self._cookie(2, "normal_user", admin=False)
         resp = await self.client.post(
@@ -208,7 +201,6 @@ class TestManagerNodeOwnerApi(_Base):
 
 
 class TestAutoOwnerBind(_Base):
-    @unittest_run_loop
     async def test_first_admin_login_auto_binds_master_owner(self):
         # 1. 初期状態: master_primary は未設定
         settings = await self.db.get_all_worker_settings()
@@ -224,7 +216,6 @@ class TestAutoOwnerBind(_Base):
         self.assertEqual(settings["master_primary"]["owner_user_id"], 123456789)
         self.assertEqual(settings["master_primary"]["owner_name"], "ボス")
 
-    @unittest_run_loop
     async def test_env_owner_id_takes_precedence_over_login(self):
         # 1. .env にオーナーIDが指定されている場合
         self.web_server.config.discord_owner_user_id = 999888777

@@ -154,14 +154,14 @@ class WebServer:
         self.workers_metrics_history: Dict[str, deque] = {}
         self.workers_latest_resources: Dict[str, Dict[str, Any]] = {}
         # Phase 4: ピギーバック自動更新 調停状態管理 (1台ずつドレイン・更新)
-        self.TARGET_MANIFEST_VERSION = "2026.12.17.1"
+        self.TARGET_MANIFEST_VERSION = "2026.12.28.2"
         self.PIGGYBACK_UPDATE_TIMEOUT = 900.0  # 15分タイムアウト
         self.PIGGYBACK_MIN_AGENT_VERSION = "3.12.0"  # update_available に対応した最初の Agent バージョン
         # これより古い Agent は構成再適用 (エンジン削除→再ビルド) 中も Watchdog が止まらず、旧イメージから
         # エンジンを復元してしまう。古い Agent にはまず Agent のみを更新させ、新 Agent で構成を再適用させる
         # (3.15.10: VOICEVOX ENGINE の版上げ後に旧イメージを片付ける処理を、構成再適用より先に配る)
         # (3.15.11: トンネル / WAN 経由でもマニフェストを取得できるよう Worker トークンを付ける)
-        self.FULL_RECONFIG_MIN_AGENT_VERSION = "3.15.11"
+        self.FULL_RECONFIG_MIN_AGENT_VERSION = "3.15.14"
         self._piggyback_stage = None
         self._piggyback_cooldown_until: Dict[str, float] = {}  # ホストIP -> 再許可可能になる時刻
         self._piggyback_updating_host: Optional[str] = None
@@ -6354,7 +6354,7 @@ class WebServer:
 
         update_available = False
         target_agent_ver = AGENT_VERSION
-        target_manifest_ver = getattr(self, "TARGET_MANIFEST_VERSION", "2026.12.17.1")
+        target_manifest_ver = getattr(self, "TARGET_MANIFEST_VERSION", "2026.12.28.2")
         client_manifest = str(data.get("manifest_version") or "").strip()
         runtime_pending = bool(data.get("python_upgrade_pending"))
         need_agent = self._agent_needs_update(agent_version, data)
@@ -7031,7 +7031,7 @@ class WebServer:
                     "port": 50025,
                     "health_path": "/version",
                     "dockerfile_gpu": (
-                        "FROM ubuntu:20.04 AS downloader\n"
+                        "FROM ubuntu:24.04 AS downloader\n"
                         "ENV DEBIAN_FRONTEND=noninteractive\n"
                         "RUN apt-get update && apt-get install -y curl tar ca-certificates && rm -rf /var/lib/apt/lists/*\n"
                         "WORKDIR /tmp/sv\n"
@@ -7046,7 +7046,7 @@ class WebServer:
                         "CMD [\"gosu\", \"user\", \"/opt/python/bin/python3\", \"./run.py\", \"--use_gpu\", \"--voicelib_dir\", \"/opt/sharevox_core/\", \"--runtime_dir\", \"/opt/onnxruntime/lib\", \"--host\", \"0.0.0.0\", \"--port\", \"50025\"]\n"
                     ),
                     "dockerfile_cpu": (
-                        "FROM ubuntu:20.04\n"
+                        "FROM ubuntu:24.04\n"
                         "ENV DEBIAN_FRONTEND=noninteractive\n"
                         "RUN apt-get update && apt-get install -y curl tar ca-certificates libgomp1 libsndfile1 && rm -rf /var/lib/apt/lists/*\n"
                         "WORKDIR /opt/sharevox\n"
@@ -7059,16 +7059,28 @@ class WebServer:
                 "coeiroink": {
                     "port": 50031,
                     "health_path": "/docs",
-                    "url_gpu": "https://www.dropbox.com/scl/fi/pisvh3pwlinz6hdep2fcr/COEIROINK_LINUX_GPU_v.2025.4.1.zip?rlkey=4dg1368zzdbplahcjdbqoj2tg&st=3k7yonjs&dl=1",
-                    "url_cpu": "https://www.dropbox.com/scl/fi/o7xnjfo0jw81otgn2jxar/COEIROINK_LINUX_CPU_v.2025.4.1.zip?rlkey=dt1z2bxrbo3ikm2iiioxh9wx7&st=tso7516f&dl=1",
-                    "dir_gpu": "COEIROINK_LINUX_GPU_v.2025.4.1",
-                    "dir_cpu": "COEIROINK_LINUX_CPU_v.2025.4.1",
-                    "base_image_gpu": "nvidia/cuda:11.8.0-base-ubuntu22.04",
-                    "base_image_cpu": "ubuntu:22.04",
+                    "url_gpu": "https://www.dropbox.com/scl/fi/vzzvemgkcw6o02cjb77d4/COEIROINK_LINUX_GPU_v.2.15.1.zip?rlkey=jqzgn96id57dc1tb6fhc25kw3&st=o1z0n1en&dl=1",
+                    "url_cpu": "https://www.dropbox.com/scl/fi/1q432ji6mx14dwg2pmv5i/COEIROINK_LINUX_CPU_v.2.15.1.zip?rlkey=b6l7sds89sowcw45kj65npgag&st=zqvyt0zq&dl=1",
+                    "dir_gpu": "COEIROINK_LINUX_GPU_v.2.15.1",
+                    "dir_cpu": "COEIROINK_LINUX_CPU_v.2.15.1",
+                    "base_image_gpu": "nvidia/cuda:12.8.0-cudnn-runtime-ubuntu24.04",
+                    "base_image_cpu": "ubuntu:24.04",
+                    "min_compute_cap_gpu": "7.5",
+                    "min_driver_gpu": "570.0",
+                    "url_gpu_legacy": "https://www.dropbox.com/scl/fi/pisvh3pwlinz6hdep2fcr/COEIROINK_LINUX_GPU_v.2025.4.1.zip?rlkey=4dg1368zzdbplahcjdbqoj2tg&st=3k7yonjs&dl=1",
+                    "dir_gpu_legacy": "COEIROINK_LINUX_GPU_v.2025.4.1",
+                    "base_image_gpu_legacy": "nvidia/cuda:11.8.0-base-ubuntu22.04",
                     "dockerfile_template": (
                         "FROM {BASE_IMAGE}\n"
                         "ENV DEBIAN_FRONTEND=noninteractive\n"
-                        "RUN apt-get update && apt-get install -y curl unzip ca-certificates libgomp1 libsndfile1 socat && rm -rf /var/lib/apt/lists/*\n"
+                        "RUN apt-get update && apt-get install -y curl unzip ca-certificates libgomp1 libsndfile1 socat && \\\n"
+                        "    if [ -d /usr/local/cuda-12.8 ]; then \\\n"
+                        "      apt-get install -y libcusparselt0-cuda-12 cuda-cupti-12-8 libnvshmem3-cuda-12 libtbb12 && \\\n"
+                        "      echo /usr/lib/x86_64-linux-gnu/libcusparseLt/12 > /etc/ld.so.conf.d/coeiroink-cuda12.conf && \\\n"
+                        "      echo /usr/lib/x86_64-linux-gnu/nvshmem/12 >> /etc/ld.so.conf.d/coeiroink-cuda12.conf && \\\n"
+                        "      ldconfig; \\\n"
+                        "    fi && \\\n"
+                        "    rm -rf /var/lib/apt/lists/*\n"
                         "WORKDIR /opt/coeiroink\n"
                         "RUN curl -L -o /tmp/coeiroink.zip \"{COEIROINK_ZIP_URL}\" && \\\n"
                         "    unzip -q /tmp/coeiroink.zip -d /opt/coeiroink && \\\n"
@@ -7085,7 +7097,7 @@ class WebServer:
                         "DIR=$(ls -d /opt/coeiroink/COEIROINK_LINUX_* | head -n 1)\n"
                         "echo \"Found COEIROINK directory: $DIR\"\n"
                         "cd \"$DIR/engine\"\n"
-                        "export LD_LIBRARY_PATH=\"$DIR/engine:$DIR/engine/torch/lib:/usr/local/cuda/lib64:$LD_LIBRARY_PATH\"\n"
+                        "export LD_LIBRARY_PATH=\"$DIR/engine:$DIR/engine/_internal:$DIR/engine/_internal/torch/lib:$DIR/engine/torch/lib:/usr/local/cuda/lib64:/usr/lib/x86_64-linux-gnu/libcusparseLt/12:/usr/lib/x86_64-linux-gnu/nvshmem/12:$LD_LIBRARY_PATH\"\n"
                         "# WSL2 (Docker Desktop for Windows) の一部 GPU ドライバーは libcuda.so.1 しか公開せず、\n"
                         "# cuDNN が無印の libcuda.so を開けずに初回推論で異常終了するため互換リンクを用意する\n"
                         "if ! ldconfig -p 2>/dev/null | grep -q \"libcuda\\.so \"; then\n"

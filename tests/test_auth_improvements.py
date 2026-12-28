@@ -6,7 +6,7 @@ import hmac
 import hashlib
 from unittest.mock import MagicMock, AsyncMock, patch
 from aiohttp import web
-from aiohttp.test_utils import AioHTTPTestCase, unittest_run_loop
+from aiohttp.test_utils import AioHTTPTestCase
 
 from src.web.auth import DiscordAuth
 
@@ -200,7 +200,6 @@ class TestWebServerAuthHandlers(AioHTTPTestCase):
         )
         return self.web_server.app
 
-    @unittest_run_loop
     async def test_callback_consent_fallback(self):
         # prompt=none の失敗時 (error=interaction_required) に prompt=consent へ自動フォールバックすること
         resp = await self.client.get("/callback?error=interaction_required", allow_redirects=False)
@@ -209,7 +208,6 @@ class TestWebServerAuthHandlers(AioHTTPTestCase):
         self.assertIn("prompt=consent", location)
         self.assertIn("client_id=test_id", location)
 
-    @unittest_run_loop
     async def test_magic_login_endpoint(self):
         # 有効なマジックリンクトークンで /magic を開いた場合
         token = self.web_server.auth.create_magic_login_token(
@@ -230,7 +228,6 @@ class TestWebServerAuthHandlers(AioHTTPTestCase):
         self.assertEqual(user["user_id"], 12345)
         self.assertTrue(user["is_admin"])
 
-    @unittest_run_loop
     async def test_auth_config_endpoint(self):
         resp = await self.client.get("/api/auth/config")
         self.assertEqual(resp.status, 200)
@@ -239,7 +236,6 @@ class TestWebServerAuthHandlers(AioHTTPTestCase):
         self.assertEqual(data["client_id"], "test_id")
         self.assertIn("/callback", data["dynamic_redirect_uri"])
 
-    @unittest_run_loop
     async def test_magic_login_open_redirect_prevention(self):
         # 悪意あるオープンリダイレクトURL (//attacker.com, https://...) を遮断し安全な / へ遷移すること
         malicious_paths = [

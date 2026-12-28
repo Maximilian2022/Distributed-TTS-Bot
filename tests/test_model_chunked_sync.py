@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import aiohttp
-from aiohttp.test_utils import AioHTTPTestCase, unittest_run_loop
+from aiohttp.test_utils import AioHTTPTestCase
 
 from src.config import AppConfig
 from src.web.server import WebServer
@@ -68,7 +68,6 @@ class TestChunkedUploadApi(_Base):
                                    json={"total_size": len(data), "sha256": hashlib.sha256(data).hexdigest(), "chunk_size": chunk})
         return r.status, await r.json()
 
-    @unittest_run_loop
     async def test_full_flow_with_resume(self):
         data = _model_tar("m_test", 300_000)
         chunk = 100_000
@@ -95,7 +94,6 @@ class TestChunkedUploadApi(_Base):
         _, ex = await self._init(data, chunk)
         self.assertEqual(ex["status"], "already_exists")
 
-    @unittest_run_loop
     async def test_rejections(self):
         data = _model_tar("m_bad", 50_000)
         _, init = await self._init(data, 40_000, model="m_bad")
@@ -119,7 +117,6 @@ class TestChunkedUploadApi(_Base):
                                    json={"total_size": 10, "sha256": "a" * 64})
         self.assertEqual(r.status, 403)
 
-    @unittest_run_loop
     async def test_archive_checksum_mismatch(self):
         data = _model_tar("m_sum", 20_000)
         r = await self.client.post("/api/worker/models/chunked/m_sum/init", headers=self.H,
@@ -144,7 +141,6 @@ class _FakeAgent:
 
 
 class TestAgentChunkedTransfer(_Base):
-    @unittest_run_loop
     async def test_agent_chunked_upload_installs_model(self):
         agent = _load_agent()
         tar_bytes = _model_tar("m_agent", 250_000)
@@ -156,7 +152,6 @@ class TestAgentChunkedTransfer(_Base):
         self.assertTrue(ok)
         self.assertTrue((self.model_dir / "m_agent" / "metas.json").exists())
 
-    @unittest_run_loop
     async def test_agent_range_download_in_small_parts(self):
         agent = _load_agent()
         d = self.model_dir / "m_range"

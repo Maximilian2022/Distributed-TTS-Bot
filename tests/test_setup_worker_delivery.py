@@ -2,7 +2,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock
 from aiohttp import web
-from aiohttp.test_utils import AioHTTPTestCase, unittest_run_loop
+from aiohttp.test_utils import AioHTTPTestCase
 
 from src.web.server import WebServer
 from src.config import AppConfig
@@ -32,7 +32,6 @@ class TestSetupWorkerDelivery(AioHTTPTestCase):
         )
         return self.web_server.app
 
-    @unittest_run_loop
     async def test_setup_worker_sh_delivery_wan(self):
         """WAN経由アクセス時 (CF-Connecting-IPあり): web_dashboard_url が注入されるか"""
         headers = {
@@ -50,7 +49,6 @@ class TestSetupWorkerDelivery(AioHTTPTestCase):
         self.assertNotIn("test_secret_12345", text)
         self.assertIn('WORKER_SECRET="${TTSBOT_WORKER_SECRET:-}"', text)
 
-    @unittest_run_loop
     async def test_setup_worker_sh_delivery_lan(self):
         """宅内LANアクセス時 (プライベートIP直接): リクエスト先Hostヘッダーが優先注入されるか"""
         headers = {
@@ -66,7 +64,6 @@ class TestSetupWorkerDelivery(AioHTTPTestCase):
         self.assertNotIn("test_secret_12345", text)
         self.assertIn('WORKER_SECRET="${TTSBOT_WORKER_SECRET:-}"', text)
 
-    @unittest_run_loop
     async def test_setup_worker_sh_static_alias_route(self):
         """/static/setup-worker.sh でも動的注入が行われるか"""
         headers = {
@@ -78,7 +75,6 @@ class TestSetupWorkerDelivery(AioHTTPTestCase):
         text = await resp.text()
         self.assertIn('MASTER_URL="${TTSBOT_MASTER_URL:-https://ttsbot.example.com}"', text)
 
-    @unittest_run_loop
     async def test_setup_worker_ps1_delivery_wan_and_lan(self):
         """Windows用 setup-worker.ps1 で WAN/LAN に応じたURLが注入され、シークレットは埋め込まれないか"""
         # WAN
@@ -95,7 +91,6 @@ class TestSetupWorkerDelivery(AioHTTPTestCase):
         self.assertIn('"http://192.168.1.248:8088"', lan_text)
         self.assertNotIn("test_secret_12345", lan_text)
 
-    @unittest_run_loop
     async def test_public_endpoints_do_not_embed_secrets(self):
         """未ログインで取得できるページ・スクリプトに共有トークン / HA シークレットが含まれないか"""
         self.web_server.config.ha_secret = "test_ha_secret_67890"
@@ -106,7 +101,6 @@ class TestSetupWorkerDelivery(AioHTTPTestCase):
             self.assertNotIn("test_secret_12345", text, path)
             self.assertNotIn("test_ha_secret_67890", text, path)
 
-    @unittest_run_loop
     async def test_static_agent_py_delivery(self):
         """/static/agent.py が正常に配信されるか"""
         resp = await self.client.get("/static/agent.py")
@@ -115,7 +109,6 @@ class TestSetupWorkerDelivery(AioHTTPTestCase):
         self.assertIn("AGENT_VERSION", text)
         self.assertIn("class BufferLogHandler", text)
 
-    @unittest_run_loop
     async def test_ws_duplicate_registration_skipped_when_http_node_active(self):
         """常設HTTPクラスタノードが存在する場合、WSボランティアノードとしての二重登録が抑止されるか"""
         # 既存のHTTPノードをモックプールに配備
@@ -173,7 +166,6 @@ class TestWorkerSecretRotationGrace(AioHTTPTestCase):
         transport.get_extra_info.return_value = ("192.168.1.207", 50000)
         return make_mocked_request("POST", "/api/worker/heartbeat", headers=headers, transport=transport)
 
-    @unittest_run_loop
     async def test_grace_rules(self):
         v = self.web_server._verify_worker_auth
         self.assertTrue(v(self._req("new_secret_aaaa", wan=False)))

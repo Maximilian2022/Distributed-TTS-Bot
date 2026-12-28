@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import MagicMock
 
 import aiosqlite
-from aiohttp.test_utils import AioHTTPTestCase, unittest_run_loop
+from aiohttp.test_utils import AioHTTPTestCase
 
 from src.config import AppConfig
 from src.database import Database
@@ -38,7 +38,6 @@ class _Base(AioHTTPTestCase):
 
 
 class TestVolunteerTokenStore(_Base):
-    @unittest_run_loop
     async def test_issue_resolve_revoke(self):
         token_id, token = await self.db.create_volunteer_token(111222333444, "alice", "PC1")
         self.assertTrue(token.startswith("vt_"))
@@ -63,7 +62,6 @@ class TestVolunteerWsClassification(_Base):
         ack = await ws.receive_json()
         return ws, ack
 
-    @unittest_run_loop
     async def test_personal_token_is_volunteer_with_owner(self):
         _, token = await self.db.create_volunteer_token(111222333444, "alice", "PC1")
         ws, ack = await self._register(token, {"node_id": "volunteer_random_1234", "node_name": "GamingPC",
@@ -79,7 +77,6 @@ class TestVolunteerWsClassification(_Base):
         self.assertEqual([x["node_id"] for x in devices], ["volunteer_333444_abcdef01"])
         await ws.close()
 
-    @unittest_run_loop
     async def test_cluster_tunnel_is_not_volunteer(self):
         ws, ack = await self._register("shared_secret_x", {"node_id": "worker_ubuntu", "node_name": "Worker (UbuntuNode)"})
         node = self.web_server.tts_manager.register_ws_worker_node.call_args[0][0]
@@ -88,7 +85,6 @@ class TestVolunteerWsClassification(_Base):
         self.assertNotIn("Volunteer-", node.machine_name)
         await ws.close()
 
-    @unittest_run_loop
     async def test_revoked_or_unknown_token_rejected(self):
         token_id, token = await self.db.create_volunteer_token(1, "bob")
         await self.db.revoke_volunteer_token(token_id)
@@ -98,7 +94,6 @@ class TestVolunteerWsClassification(_Base):
 
 
 class TestVolunteerTokenApi(_Base):
-    @unittest_run_loop
     async def test_issue_list_revoke_via_api(self):
         resp = await self.client.post("/api/volunteer/tokens", json={"label": "PC1"})
         self.assertEqual(resp.status, 401)  # 未ログイン

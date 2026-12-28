@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
-from aiohttp.test_utils import AioHTTPTestCase, unittest_run_loop
+from aiohttp.test_utils import AioHTTPTestCase
 
 from src.cogs.vc_handler import VCHandlerCog
 from src.config import AppConfig
@@ -133,7 +133,6 @@ class TestWebhookReceive(_WebhookWebBase):
             kwargs["data"] = data
         return self.client.post(f"/api/webhook/{wid}", **kwargs)
 
-    @unittest_run_loop
     async def test_auth_failures_are_indistinguishable(self):
         hook, token = await self._hook()
         self._install_bot()
@@ -142,7 +141,6 @@ class TestWebhookReceive(_WebhookWebBase):
             self.assertEqual(res.status, 401)
             self.assertEqual(await res.json(), {"error": "Unauthorized"})
 
-    @unittest_run_loop
     async def test_body_validation(self):
         hook, token = await self._hook()
         cog, _ = self._install_bot()
@@ -155,7 +153,6 @@ class TestWebhookReceive(_WebhookWebBase):
         self.assertEqual((await self._post(wid, token, data=b'{"text":"' + b"a" * 5000 + b'"}')).status, 413)
         cog.enqueue_webhook_message.assert_not_called()
 
-    @unittest_run_loop
     async def test_delivered_and_priority(self):
         hook, token = await self._hook(name="速報", speaker="sp1")
         cog, guild = self._install_bot()
@@ -172,7 +169,6 @@ class TestWebhookReceive(_WebhookWebBase):
         res = await self._post(hook["webhook_id"], token, json={"text": "緊急", "priority": "true"})
         self.assertEqual((await res.json())["priority"], False)
 
-    @unittest_run_loop
     async def test_not_delivered_reasons(self):
         hook, token = await self._hook()
         wid = hook["webhook_id"]
@@ -191,7 +187,6 @@ class TestWebhookReceive(_WebhookWebBase):
         body = await (await self._post(wid, token, json={"text": "a"})).json()
         self.assertEqual(body, {"delivered": False, "reason": "nothing_to_speak"})
 
-    @unittest_run_loop
     async def test_rate_limit_per_webhook(self):
         hook, token = await self._hook()
         hook2, token2 = await self._hook(name="other")
@@ -204,7 +199,6 @@ class TestWebhookReceive(_WebhookWebBase):
         # 別の Webhook は影響を受けない
         self.assertEqual((await self._post(hook2["webhook_id"], token2, json={"text": "a"})).status, 200)
 
-    @unittest_run_loop
     async def test_csrf_exempt_only_with_authorization_header(self):
         hook, token = await self._hook()
         self._install_bot()
@@ -241,7 +235,6 @@ class TestWebhookManagementAPI(_WebhookWebBase):
         )
         return guild
 
-    @unittest_run_loop
     async def test_requires_admin_or_role(self):
         self._fake_guild(is_admin=False, has_role=False)
         res = await self.client.get(f"/api/webhooks?guild_id={GUILD_ID}", cookies=self._cookie())
@@ -252,7 +245,6 @@ class TestWebhookManagementAPI(_WebhookWebBase):
         self.assertEqual(res.status, 403)
         self.assertEqual(await self.db.list_guild_webhooks(GUILD_ID), [])
 
-    @unittest_run_loop
     async def test_crud_flow(self):
         self._fake_guild(is_admin=False, has_role=True)
         cookies = self._cookie()
@@ -307,7 +299,6 @@ class TestWebhookManagementAPI(_WebhookWebBase):
         res = await self.client.delete(f"/api/webhooks/{wid}?guild_id={GUILD_ID}", cookies=cookies)
         self.assertEqual(res.status, 404)
 
-    @unittest_run_loop
     async def test_per_guild_limit(self):
         self._fake_guild()
         for i in range(WebServer.WEBHOOK_MAX_PER_GUILD):
