@@ -75,7 +75,7 @@ class AppConfig:
     voicevox_cache_dir: str = "/app/cache_voicevox"
     voicevox_cache_max_size_bytes: int = 21474836480  # 20GB (VOICEVOX/SHAREVOX/COEIROINK専用)
     voicevox_cache_target_size_bytes: int = 18253611008  # 17GB
-    cache_cleanup_interval_seconds: int = 300
+    cache_cleanup_interval_seconds: int = 1800
 
     @property
     def data_dir(self) -> str:

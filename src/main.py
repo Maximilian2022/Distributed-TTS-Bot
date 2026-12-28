@@ -294,6 +294,9 @@ class TTSBot(commands.Bot):
                 await self.cache_manager.enforce_capacity_limit()
                 if hasattr(self, "db") and self.db:
                     await self.db.maintenance()
+                # 再起動しないまま長く動き続けた場合も、週1回の全件検査を行う
+                if self.cache_manager.is_full_integrity_scan_due():
+                    await self._run_cache_integrity_scan()
             except asyncio.CancelledError:
                 break
             except Exception as e:
@@ -302,11 +305,15 @@ class TTSBot(commands.Bot):
     async def _startup_cache_integrity_scan(self) -> None:
         """起動後にバックグラウンドでキャッシュ健全性スキャン（破損・無音検出＆自己修復）を実行"""
         await asyncio.sleep(5)  # 起動直後のCPU負荷分散
+        await self._run_cache_integrity_scan()
+
+    async def _run_cache_integrity_scan(self) -> None:
+        """前回の検査以降に変わったファイルだけを調べる (全件検査は週1回)"""
         try:
             logging.info("Starting background cache integrity check (corrupted & silent files)...")
-            res = await self.cache_manager.scan_and_cleanup_corrupted()
+            res = await self.cache_manager.scan_if_due()
             logging.info(
-                f"Cache integrity check completed: {res['total_scanned']} scanned, "
+                f"Cache integrity check completed ({res['mode']}): {res['total_scanned']} scanned, {res['unchanged']} unchanged, "
                 f"{res['healthy']} healthy, {res['corrupted']} corrupted, {res['silent']} silent, {res['removed']} removed."
             )
         except Exception as e:
@@ -349,6 +356,8 @@ class TTSBot(commands.Bot):
 async def main():
     config = load_config()
     setup_logger(config.log_file, config.web_log_file)
+    # 別スレッドの文章分割が、計算中のほかのスレッドに順番を譲ってもらうまでの待ちを短くする (既定 5ms)
+    sys.setswitchinterval(0.001)
 
     logging.info(f"Starting Discord TTS Bot Pool (Python {sys.version_info.major}.{sys.version_info.minor})...")
 

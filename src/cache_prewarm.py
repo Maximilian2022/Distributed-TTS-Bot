@@ -6,7 +6,7 @@ import logging
 from datetime import datetime, timezone, timedelta
 from typing import Optional, List, Dict, Any, Tuple
 from src.cache_manager import CacheManager
-from src.tts.node_pool import pool_has_ready_node
+from src.tts.node_pool import background_synthesis, pool_has_ready_node
 
 logger = logging.getLogger(__name__)
 
@@ -84,7 +84,8 @@ class IntelligentPrewarmService:
         if self._running:
             return
         self._running = True
-        self._task = asyncio.create_task(self._prewarm_loop(), name="intelligent_prewarm_loop")
+        with background_synthesis():  # タスク全体に引き継がれる
+            self._task = asyncio.create_task(self._prewarm_loop(), name="intelligent_prewarm_loop")
         logger.info("🚀 Intelligent Prewarm Service started (Background Cache Warm-up & Daily Speculative Prewarm)")
 
     async def stop(self) -> None:
@@ -207,6 +208,10 @@ class IntelligentPrewarmService:
         直近 days 日間で min_hits 回以上使われた頻出単語・相槌・名前プレフィックス等を
         DBから動的に抽出し、未キャッシュのものを先行合成（投機的生成）する。
         """
+        with background_synthesis():
+            return await self._run_speculative_prewarm(days, min_hits, max_candidates)
+
+    async def _run_speculative_prewarm(self, days: int, min_hits: int, max_candidates: int) -> Dict[str, Any]:
         if self._speculative_running:
             logger.info("ℹ️ [Speculative Prewarm] Already running, skipping request.")
             return {"status": "already_running", "generated": 0, "skipped": 0}

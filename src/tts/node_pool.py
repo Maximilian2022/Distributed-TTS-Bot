@@ -7,6 +7,7 @@
 
 import os
 import re
+import contextvars
 import functools
 import json
 import asyncio
@@ -14,7 +15,8 @@ import time
 import logging
 from urllib.parse import urlparse
 from pathlib import Path
-from typing import List, Optional, Dict, Any, Tuple, Set
+from contextlib import contextmanager
+from typing import List, Optional, Dict, Any, Tuple, Set, Iterator
 import aiohttp
 from src.config import TTSNodeConfig
 from src.tts.base import TTSConnectionError, TTSError, UnsupportedStyleError
@@ -286,6 +288,27 @@ class ResizableSemaphore(asyncio.Semaphore):
         super().release()
 
 
+# 試聴や事前生成など、急がない合成の途中か (費用のかかるノードを既定で使わないため)
+_background_synthesis: contextvars.ContextVar[bool] = contextvars.ContextVar("background_synthesis", default=False)
+
+
+@contextmanager
+def background_synthesis() -> Iterator[None]:
+    """この中で始めた合成を「急がない合成」として扱う (途中で作ったタスクにも引き継がれる)"""
+    token = _background_synthesis.set(True)
+    try:
+        yield
+    finally:
+        _background_synthesis.reset(token)
+
+
+def is_node_allowed_now(node: Any) -> bool:
+    """今の合成でこのノードを使ってよいか (試聴・事前生成では、許可していない Modal を使わない)"""
+    if not _background_synthesis.get() or not getattr(node, "is_modal", False):
+        return True
+    return getattr(node, "allow_background", False) is True
+
+
 def is_cold_node(node: Any) -> bool:
     """起動していないサーバーレスノードか (最初の 1 件が起動待ちになる)"""
     return bool(getattr(node, "is_modal", False)) and not bool(getattr(node, "is_warm", False))
@@ -293,7 +316,7 @@ def is_cold_node(node: Any) -> bool:
 
 def is_node_accessible(node: Any, guild_id: Optional[Any] = None) -> bool:
     """このギルドから利用できるノードか (guild_id 省略時は全体共有ノードのみ)"""
-    if not node.is_available:
+    if not node.is_available or not is_node_allowed_now(node):
         return False
     ex_gid = getattr(node, "exclusive_guild_id", None)
     # テスト用モック等の文字列以外は専用設定なしとみなす
@@ -1174,11 +1197,18 @@ class TTSNodePool:
                 return 1
             return 0
 
-        def modal_pack_key(node: TTSNode) -> Tuple[int, int, int, int, int, str]:
+        # 使える GPU すべてに同じ長さの文の実測がそろっていれば、性能スコアより実際の速さを優先する
+        measured_ranks = latency_profiler.measured_speed_ranks(
+            [n for n in available if n.has_gpu and not getattr(n, "is_modal", False)],
+            text_len,
+            engine_name=self.engine_name,
+        ) or {}
+
+        def modal_pack_key(node: TTSNode) -> Tuple[Any, ...]:
             """
             GPU バケット整列キー:
             1. burst_only Modal は自宅GPU / primary_gpu Modal の空きを使い切ってから
-            2. 非 Modal GPU は既存通り avoid_nodes・負荷・パワースコア優先
+            2. 非 Modal GPU は avoid_nodes・負荷・実測の速さ (実測がそろわないか差が小さければパワースコア) の順
             3. 複数 Modal 間はパッキング割り当て (ウォーム中優先 -> 空き枠あり -> 少ない方へ詰める)
             """
             if getattr(node, "is_modal", False):
@@ -1188,7 +1218,7 @@ class TTSNodePool:
                 return (burst_rank, warm_rank, has_free_slot, node.active_count, node.priority, node.id)
             score = latency_profiler.get_or_create(node, engine_name=self.engine_name).gpu_power_score
             score_key = int(-score * 100) if (is_longest_chunk or text_len >= long_threshold) else int(score * 100)
-            return (0, is_avoided(node), node.active_count, score_key, node.priority, f"{node.last_latency_ms:012.2f}_{node.id}")
+            return (0, is_avoided(node), node.active_count, measured_ranks.get(str(node.id), 0), score_key, node.priority, f"{node.last_latency_ms:012.2f}_{node.id}")
 
         gpu_sort_key = modal_pack_key
 
@@ -1224,9 +1254,12 @@ class TTSNodePool:
         return ordered_nodes
 
     def estimate_node_ms(self, node: TTSNode, text_len: int) -> float:
-        """ノード×エンジンの実測プロファイルから単発合成時間 (ms) を推定"""
+        """ノード×エンジンの単発合成時間 (ms) を推定 (同じ長さの文の実測があればその中央値、なければ推定式)"""
         try:
-            return float(latency_profiler.get_or_create(node, engine_name=self.engine_name).estimate(max(1, int(text_len))))
+            profile = latency_profiler.get_or_create(node, engine_name=self.engine_name)
+            chars = max(1, int(text_len))
+            measured = profile.measured_ms(chars)
+            return float(measured if measured is not None else profile.estimate(chars))
         except Exception:
             return 0.0
 
@@ -1323,7 +1356,7 @@ class TTSNodePool:
         target_gid_str = str(guild_id).strip() if guild_id is not None else None
         available: List[TTSNode] = []
         for n in self.nodes:
-            if not n.is_available:
+            if not n.is_available or not is_node_allowed_now(n):
                 continue
             if not n.supports_model(self.engine_name, model_name):
                 continue
@@ -1345,7 +1378,7 @@ class TTSNodePool:
         target_gid_str = str(guild_id).strip() if guild_id is not None else None
         available: List[TTSNode] = []
         for n in self.nodes:
-            if not n.is_available:
+            if not n.is_available or not is_node_allowed_now(n):
                 continue
             if not n.supports_model(self.engine_name, model_name):
                 continue
@@ -1387,6 +1420,7 @@ class TTSNodePool:
         target_gid_check = str(guild_id).strip() if guild_id is not None else None
         has_idle_gpu_node = any(
             n.is_available
+            and is_node_allowed_now(n)
             and n.has_gpu
             and not n.semaphore.locked()
             and n.supports_model(self.engine_name, model_name)
@@ -1396,6 +1430,7 @@ class TTSNodePool:
         )
         has_any_available_node = any(
             n.is_available
+            and is_node_allowed_now(n)
             and n.supports_model(self.engine_name, model_name)
             and n.supports_style(style_id)
             and (not getattr(n, "exclusive_guild_id", None) or (target_gid_check and target_gid_check == str(n.exclusive_guild_id)))
@@ -1443,7 +1478,7 @@ class TTSNodePool:
             filtered_nodes = []
             target_gid_str = str(guild_id).strip() if guild_id is not None else None
             for n in self.nodes:
-                if not n.is_available:
+                if not n.is_available or not is_node_allowed_now(n):
                     continue
                 # モデル保有判定（ボランティア機等の未保有モデルへのリクエスト送出を完全防止）
                 if not (n.supports_model(self.engine_name, model_name) and n.supports_style(style_id)):
@@ -1468,7 +1503,7 @@ class TTSNodePool:
                 deadline_ts = start + timeout
                 can_recover = False
                 for n in self.nodes:
-                    if not n.enabled or n.draining:
+                    if not n.enabled or n.draining or not is_node_allowed_now(n):
                         continue
                     if not (n.supports_model(self.engine_name, model_name) and n.supports_style(style_id)):
                         continue

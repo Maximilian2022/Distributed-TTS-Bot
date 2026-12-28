@@ -813,10 +813,16 @@
                   </div>
 
                   <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
-                    <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;">
-                      <input type="checkbox" id="modal-input-auto-resume" checked>
-                      翌月 1 日 (UTC 0:00) に予算停止から自動復帰する
-                    </label>
+                    <div style="display:flex;flex-direction:column;gap:6px;">
+                      <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;">
+                        <input type="checkbox" id="modal-input-auto-resume" checked>
+                        翌月 1 日 (UTC 0:00) に予算停止から自動復帰する
+                      </label>
+                      <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;">
+                        <input type="checkbox" id="modal-input-allow-background">
+                        試聴・事前生成にも使う (課金が増えます・既定はオフ)
+                      </label>
+                    </div>
                     <div style="display:flex;gap:8px;flex-wrap:wrap;">
                       <button type="button" id="modal-btn-verify" class="btn btn-secondary btn-sm">🔍 接続テスト</button>
                       <button type="button" id="modal-btn-create" class="btn btn-primary btn-sm">💾 登録する</button>

@@ -99,6 +99,8 @@ services:
       - ./.env:/app/.env
     profiles:
       - active
+    # メモリ上限と同じ値にして Bot をスワップへ追い出させない (戻すときに読み上げが遅れるため)
+    memswap_limit: 2048M
     deploy:
       resources:
         limits:

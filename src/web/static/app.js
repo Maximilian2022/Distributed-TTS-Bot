@@ -10767,6 +10767,7 @@ function _readModalFormPayload() {
   const budget = parseFloat(document.getElementById("modal-input-budget")?.value || "28");
   const guildId = (document.getElementById("modal-input-guild-id")?.value || "").trim();
   const autoResume = Boolean(document.getElementById("modal-input-auto-resume")?.checked);
+  const allowBackground = Boolean(document.getElementById("modal-input-allow-background")?.checked);
   const engines = [];
   if (document.getElementById("modal-eng-voicevox")?.checked) engines.push("voicevox");
   if (document.getElementById("modal-eng-coeiroink")?.checked) engines.push("coeiroink");
@@ -10782,6 +10783,7 @@ function _readModalFormPayload() {
     routing_mode: routingMode,
     monthly_budget_usd: Number.isNaN(budget) ? 28.0 : budget,
     auto_resume_monthly: autoResume,
+    allow_background: allowBackground,
     exclusive_guild_id: guildId || null,
   };
 }
@@ -11254,7 +11256,16 @@ function _buildModalWorkerCard(w, scope) {
   arChk.disabled = isBusy;
   arLbl.appendChild(arChk);
   arLbl.appendChild(_modalEl("span", { text: "翌月1日 (UTC 0:00) に自動復帰" }));
-  footRow.appendChild(arLbl);
+  const bgLbl = _modalEl("label", { style: "display:inline-flex;align-items:center;gap:5px;cursor:pointer;" });
+  const bgChk = _modalEl("input", { type: "checkbox" });
+  bgChk.checked = Boolean(w.allow_background);
+  bgChk.disabled = isBusy;
+  bgLbl.appendChild(bgChk);
+  bgLbl.appendChild(_modalEl("span", { text: "試聴・事前生成にも使う (課金が増えます)" }));
+  const checkCol = _modalEl("div", { style: "display:flex;flex-direction:column;gap:4px;" });
+  checkCol.appendChild(arLbl);
+  checkCol.appendChild(bgLbl);
+  footRow.appendChild(checkCol);
 
   const btnGroup = _modalEl("div", { style: "display:flex;gap:6px;flex-wrap:wrap;" });
 
@@ -11288,6 +11299,7 @@ function _buildModalWorkerCard(w, scope) {
       monthly_budget_usd: mb,
       exclusive_guild_id: gid || null,
       auto_resume_monthly: arChk.checked,
+      allow_background: bgChk.checked,
     };
   }
 

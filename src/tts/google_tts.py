@@ -124,7 +124,9 @@ class GoogleTTSClient(BaseTTSClient):
                 except Exception:
                     pass
             timeout = aiohttp.ClientTimeout(total=self.timeout_seconds)
-            self._session = aiohttp.ClientSession(timeout=timeout)
+            # 発話の間隔は15秒 (aiohttp の既定) を超えることが多いため、接続を長めに保って再接続を省く
+            connector = aiohttp.TCPConnector(keepalive_timeout=120.0)
+            self._session = aiohttp.ClientSession(connector=connector, timeout=timeout)
             self._session_loop = cur_loop
         return self._session
 

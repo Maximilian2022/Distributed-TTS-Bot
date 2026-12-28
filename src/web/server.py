@@ -62,6 +62,7 @@ from src.utils.text_cleaner import TextCleaner
 from src.cogs.vc_handler import QueueItem
 import src.tts.node_pool as node_pool
 from src.tts.node_pool import (
+    background_synthesis,
     register_dynamic_coeiroink_models,
     DRAINING_HOSTS,
     get_all_tier_routing_orders,
@@ -3284,13 +3285,14 @@ class WebServer:
 
         try:
             # プレビュー用音声の取得 (キャッシュ機構を利用)
-            audio_path = await self.tts_manager.get_audio_path(
-                user_id=0,  # プレビュー共有用ID
-                speaker_id=speaker_id,
-                pitch=str(pitch),
-                speed=speed,
-                text=text
-            )
+            with background_synthesis():
+                audio_path = await self.tts_manager.get_audio_path(
+                    user_id=0,  # プレビュー共有用ID
+                    speaker_id=speaker_id,
+                    pitch=str(pitch),
+                    speed=speed,
+                    text=text
+                )
             with open(audio_path, "rb") as f:
                 content = f.read()
 
@@ -9030,6 +9032,9 @@ class WebServer:
         if "auto_resume_monthly" in body or is_create:
             out["auto_resume_monthly"] = bool(body.get("auto_resume_monthly", True))
 
+        if "allow_background" in body or is_create:
+            out["allow_background"] = bool(body.get("allow_background", False))
+
         if "enabled" in body:
             out["enabled"] = bool(body.get("enabled", True))
 
@@ -9450,6 +9455,7 @@ class WebServer:
             routing_mode=validated["routing_mode"],
             monthly_budget_usd=validated["monthly_budget_usd"],
             auto_resume_monthly=validated["auto_resume_monthly"],
+            allow_background=validated["allow_background"],
             exclusive_guild_id=validated.get("exclusive_guild_id"),
         )
         logger.info(f"☁️ [Modal] Registered worker '{created.get('worker_id')}' ({validated['label']}) by user {user['user_id']}")

@@ -1,7 +1,9 @@
 import time
 import logging
+from collections import deque
+from statistics import median
 from urllib.parse import urlparse
-from typing import Dict, Any, Optional, Tuple, List
+from typing import Dict, Any, Deque, Optional, Tuple, List
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +45,18 @@ ENGINE_INITIAL_PRIORS = {
         "cpu":     {"base_ms": 50.0,  "ms_per_char": 4.0},
     },
 }
+
+# 実測で速さを比べるときの文字数の区切り (同じ長さどうしで比べる。長い文だけを任される GPU が遅く見えるのを防ぐ)
+MEASURED_LEN_BOUNDS = (5, 10, 16, 24)
+MEASURED_WINDOW = 9            # 区切りごとに残す直近の件数 (半分以上が遅くなれば中央値も動く)
+MEASURED_MIN_SAMPLES = 4
+MEASURED_MAX_AGE_SECONDS = 2 * 3600.0
+MEASURED_TIE_MS = 40.0         # これ以下の差は誤差とみなす
+
+
+def _length_bucket(text_len: int) -> int:
+    return next((i for i, bound in enumerate(MEASURED_LEN_BOUNDS) if text_len <= bound), len(MEASURED_LEN_BOUNDS))
+
 
 class NodeLatencyProfile:
     """単一ノード×各エンジンの動的レイテンシプロファイル (同一ノードでもエンジン別に独立管理)"""
@@ -89,6 +103,14 @@ class NodeLatencyProfile:
         self.sample_count = 0
         self.last_updated = time.time()
         self.last_synth_ms = 0.0
+        # 文字数の区切りごとの直近の実測 (時刻, ms)
+        self._measured: Dict[int, Deque[Tuple[float, float]]] = {}
+
+    def measured_ms(self, text_len: int) -> Optional[float]:
+        """同じくらいの長さの文にかかった時間の中央値。最近の実測が足りなければ None"""
+        oldest = time.time() - MEASURED_MAX_AGE_SECONDS
+        recent = [ms for ts, ms in self._measured.get(_length_bucket(text_len), ()) if ts >= oldest]
+        return float(median(recent)) if len(recent) >= MEASURED_MIN_SAMPLES else None
 
     def _resolve_prior(self) -> Tuple[float, float]:
         """エンジン種別・ハードウェア構成に応じた事前分布 (base_ms, ms_per_char) を返す"""
@@ -111,10 +133,12 @@ class NodeLatencyProfile:
         """物理的にあり得る 1 文字あたり処理時間の上限クランプ値"""
         return max(prior_rate * 4.0, 120.0 if self.has_gpu else 400.0)
 
-    def record(self, text_len: int, synth_ms: float) -> None:
-        """推論実績を反映してプロファイルを更新 (外れ値ガード付き適応型EWMA)"""
+    def record(self, text_len: int, synth_ms: float, live: bool = True) -> None:
+        """推論実績を反映してプロファイルを更新 (外れ値ガード付き適応型EWMA)。live=False は過去の履歴からの復元"""
         if text_len <= 0 or synth_ms <= 0:
             return
+        if live:
+            self._measured.setdefault(_length_bucket(text_len), deque(maxlen=MEASURED_WINDOW)).append((time.time(), synth_ms))
 
         expected_ms = max(30.0, self.base_latency_ms + text_len * self.ms_per_char)
         prior_base, prior_rate = self._resolve_prior()
@@ -186,14 +210,10 @@ class NodeLatencyProfile:
         elapsed = now - self.last_updated
         if elapsed > 7200.0 and self.sample_count > 0:  # 2時間以上経過
             decay_steps = min(5, int(elapsed / 7200.0))
-            eng_priors = ENGINE_INITIAL_PRIORS.get(self.engine_name, ENGINE_INITIAL_PRIORS.get("VOICEVOX", {}))
-            target_p = eng_priors.get("cloud" if "cloud" in eng_priors else ("gpu_top" if self.has_gpu else "cpu"), {})
-            if target_p:
-                prior_rate = float(target_p.get("ms_per_char", 25.0))
-                prior_base = float(target_p.get("base_ms", 120.0))
-                factor = 0.9 ** decay_steps
-                self.ms_per_char = round(self.ms_per_char * factor + prior_rate * (1.0 - factor), 1)
-                self.base_latency_ms = round(self.base_latency_ms * factor + prior_base * (1.0 - factor), 1)
+            prior_base, prior_rate = self._resolve_prior()
+            factor = 0.9 ** decay_steps
+            self.ms_per_char = round(self.ms_per_char * factor + prior_rate * (1.0 - factor), 1)
+            self.base_latency_ms = round(self.base_latency_ms * factor + prior_base * (1.0 - factor), 1)
             self.last_updated = now
 
     def estimate(self, text_len: int) -> float:
@@ -317,10 +337,10 @@ class EngineLatencyProfiler:
 
         return self._profiles[key]
 
-    def record_synth(self, node: Any, text_len: int, synth_ms: float, engine_name: Optional[str] = None) -> None:
+    def record_synth(self, node: Any, text_len: int, synth_ms: float, engine_name: Optional[str] = None, live: bool = True) -> None:
         """推論実績を記録"""
         profile = self.get_or_create(node, engine_name=engine_name)
-        profile.record(text_len, synth_ms)
+        profile.record(text_len, synth_ms, live=live)
         logger.debug(
             f"📊 [Profiler] Updated {profile.node_id}/{profile.engine_name}: "
             f"{text_len} chars in {synth_ms:.0f}ms -> rate: {profile.ms_per_char:.1f}ms/char (base: {profile.base_latency_ms:.0f}ms)"
@@ -441,6 +461,28 @@ class EngineLatencyProfiler:
         target = max(headroom_budget, est_sec * 1.5)
         upper_limit = max(cap_timeout, 4.0)
         return round(min(6.0, max(0.8, min(upper_limit, target))), 2)
+
+    def measured_speed_ranks(self, nodes: List[Any], text_len: int, engine_name: Optional[str] = None) -> Optional[Dict[str, int]]:
+        """
+        同じくらいの長さの文の実測で、速い順の順位を返す (差が小さい GPU どうしは同順位)。
+        1 台でも最近の実測が足りなければ None (従来の性能スコアで選び、その間に実測がたまる)。
+        """
+        if len(nodes) < 2 or text_len <= 0:
+            return None
+        measured: List[Tuple[float, str]] = []
+        for n in nodes:
+            ms = self.get_or_create(n, engine_name=engine_name).measured_ms(text_len)
+            if ms is None:
+                return None
+            measured.append((ms, str(getattr(n, "id", n))))
+        measured.sort()
+        ranks: Dict[str, int] = {}
+        rank, group_start = 0, measured[0][0]
+        for ms, node_id in measured:
+            if ms - group_start > MEASURED_TIE_MS:
+                rank, group_start = rank + 1, ms
+            ranks[node_id] = rank
+        return ranks
 
     def rank_nodes_by_power(self, nodes: List[Any]) -> List[Any]:
         """
@@ -606,7 +648,7 @@ class EngineLatencyProfiler:
                             self.has_gpu = any(k in wlbl.lower() for k in ("gpu", "rtx", "gtx", "cuda", "radeon"))
                             self.specs = {"gpu": self.has_gpu}
                     dn = _DummyNode(w, prov, w)
-                    self.record_synth(dn, raw_len, s_ms)
+                    self.record_synth(dn, raw_len, s_ms, live=False)
                     restored += 1
         if restored > 0:
             logger.info(f"✨ Restored {restored} chunk profiles into EngineLatencyProfiler from history.")

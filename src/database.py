@@ -754,6 +754,7 @@ class Database:
                     routing_mode TEXT NOT NULL DEFAULT 'burst_only',
                     monthly_budget_usd REAL NOT NULL DEFAULT 28.0,
                     auto_resume_monthly INTEGER NOT NULL DEFAULT 1,
+                    allow_background INTEGER NOT NULL DEFAULT 0,
                     exclusive_guild_id TEXT DEFAULT NULL,
                     enabled INTEGER NOT NULL DEFAULT 1,
                     status TEXT NOT NULL DEFAULT 'registered',
@@ -783,6 +784,9 @@ class Database:
                     "last_deployed_at = datetime(last_deployed_at, 'utc') WHERE last_deployed_at IS NOT NULL"
                 )
                 logger.info("Migrated modal_workers: added deployed_models_json column")
+            if "allow_background" not in mw_cols:
+                await db.execute("ALTER TABLE modal_workers ADD COLUMN allow_background INTEGER NOT NULL DEFAULT 0")
+                logger.info("Migrated modal_workers: added allow_background column")
             await db.execute("CREATE INDEX IF NOT EXISTS idx_modal_workers_owner ON modal_workers(discord_user_id);")
 
             # Modal 月間推定稼働秒数・消費コスト集計 (UTC YYYY-MM)
@@ -3945,6 +3949,7 @@ class Database:
         "routing_mode",
         "monthly_budget_usd",
         "auto_resume_monthly",
+        "allow_background",
         "exclusive_guild_id",
         "enabled",
         "status",
@@ -4011,6 +4016,7 @@ class Database:
             "routing_mode": str(row_dict.get("routing_mode") or "burst_only"),
             "monthly_budget_usd": float(row_dict.get("monthly_budget_usd") or 28.0),
             "auto_resume_monthly": bool(row_dict.get("auto_resume_monthly", 1)),
+            "allow_background": bool(row_dict.get("allow_background") or 0),
             "exclusive_guild_id": str(row_dict["exclusive_guild_id"]) if row_dict.get("exclusive_guild_id") else None,
             "enabled": bool(row_dict.get("enabled", 1)),
             "status": str(row_dict.get("status") or "registered"),
@@ -4065,6 +4071,7 @@ class Database:
         routing_mode: str = "burst_only",
         monthly_budget_usd: float = 28.0,
         auto_resume_monthly: bool = True,
+        allow_background: bool = False,
         exclusive_guild_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Modal ワーカーを新規登録 (API トークンは AES-256-GCM で暗号化保存)"""
@@ -4083,9 +4090,9 @@ class Database:
                     workspace_name, app_name, volume_name,
                     engines_json, coeiroink_sync_mode, gpu_type,
                     scaledown_seconds, max_containers, routing_mode,
-                    monthly_budget_usd, auto_resume_monthly, exclusive_guild_id,
+                    monthly_budget_usd, auto_resume_monthly, allow_background, exclusive_guild_id,
                     enabled, status
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'registered')
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'registered')
                 """,
                 (
                     worker_id,
@@ -4107,6 +4114,7 @@ class Database:
                     str(routing_mode),
                     max(1.0, min(500.0, float(monthly_budget_usd))),
                     1 if auto_resume_monthly else 0,
+                    1 if allow_background else 0,
                     ex_gid,
                 ),
             )

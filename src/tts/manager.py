@@ -33,7 +33,7 @@ from .sharevox_tts import SharevoxTTSClient
 from .coeiroink_tts import CoeiroinkTTSClient, build_coeiroink_warmup_payload
 from .edge_tts import EdgeTTSClient
 from .openjtalk_tts import OpenJTalkTTSClient
-from .node_pool import TTSNodePool, pool_has_ready_node, scan_local_coeiroink_models
+from .node_pool import TTSNodePool, background_synthesis, pool_has_ready_node, scan_local_coeiroink_models
 from src.resource_manager import HighLoadFallbackException, SynthesisTimeoutException
 
 logger = logging.getLogger(__name__)
@@ -2403,14 +2403,15 @@ class TTSManager:
         if cached_file is not None and os.path.exists(cached_file):
             return cached_file
         try:
-            res_path = await self.get_audio_path(
-                user_id=self.PREVIEW_USER_ID,
-                speaker_id=speaker_id,
-                pitch=self.PREVIEW_PITCH,
-                speed=self.PREVIEW_SPEED,
-                text=self.PREVIEW_SAMPLE_TEXT,
-                speculative_timeout=999.0
-            )
+            with background_synthesis():
+                res_path = await self.get_audio_path(
+                    user_id=self.PREVIEW_USER_ID,
+                    speaker_id=speaker_id,
+                    pitch=self.PREVIEW_PITCH,
+                    speed=self.PREVIEW_SPEED,
+                    text=self.PREVIEW_SAMPLE_TEXT,
+                    speculative_timeout=999.0
+                )
             meta = getattr(self, "last_synthesis_meta", {})
             req_prov = getattr(voice_cfg, "provider", "")
             if meta.get("is_fallback") or (req_prov and meta.get("provider") and meta.get("provider") != req_prov):
@@ -2429,6 +2430,10 @@ class TTSManager:
         全登録モデルの試聴用サンプル音声を一括事前生成（バックグラウンド実行可）
         Returns: {"total": int, "generated": int, "skipped": int, "failed": int}
         """
+        with background_synthesis():
+            return await self._precache_all_previews(interval_delay)
+
+    async def _precache_all_previews(self, interval_delay: float) -> Dict[str, int]:
         voices = list(self.config.voices.items())
         total = len(voices)
         gen_cnt = 0

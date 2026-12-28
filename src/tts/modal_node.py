@@ -112,7 +112,9 @@ class ModalServerlessNode(TTSNode):
         worker_id = str(worker_record["worker_id"]).strip()
         endpoint_url = str(worker_record.get("endpoint_url") or "").strip().rstrip("/")
         max_containers = max(1, min(3, int(worker_record.get("max_containers") or 1)))
-        # 1 コンテナあたり同時実行は 2 枠まで許容 (パッキング優先消費)
+        # 1 コンテナあたり同時実行は 2 枠まで許容 (パッキング優先消費)。コンテナ側は 1 件ずつ処理するが、
+        # 往復の半分以上は通信のため、2 件目を先に送っておくほうが速い (実測: 2 件同時でも中央値の増加は約 50〜80ms。
+        # コンテナ側で 2 件同時処理を許可しても増加は約 40ms でほぼ変わらない)
         max_concurrent = max(1, min(4, max_containers * 2))
         enabled = bool(worker_record.get("enabled", True))
         gpu_type = str(worker_record.get("gpu_type") or "T4").upper()
@@ -172,6 +174,8 @@ class ModalServerlessNode(TTSNode):
         self.routing_mode: str = routing_mode if routing_mode in ALLOWED_ROUTING_MODES else "burst_only"
         self.monthly_budget_usd: float = max(1.0, float(worker_record.get("monthly_budget_usd") or DEFAULT_MONTHLY_BUDGET_USD))
         self.auto_resume_monthly: bool = bool(worker_record.get("auto_resume_monthly", True))
+        # 試聴や事前生成にも使うか (課金が増えるため既定では使わない)
+        self.allow_background: bool = bool(worker_record.get("allow_background", False))
         ex_gid = worker_record.get("exclusive_guild_id")
         self.exclusive_guild_id: Optional[str] = str(ex_gid).strip() if ex_gid else None
 
@@ -403,6 +407,8 @@ class ModalServerlessNode(TTSNode):
             self.monthly_budget_usd = max(1.0, float(worker_record["monthly_budget_usd"]))
         if "auto_resume_monthly" in worker_record:
             self.auto_resume_monthly = bool(worker_record["auto_resume_monthly"])
+        if "allow_background" in worker_record:
+            self.allow_background = bool(worker_record["allow_background"])
         if "exclusive_guild_id" in worker_record:
             ex_gid = worker_record["exclusive_guild_id"]
             self.exclusive_guild_id = str(ex_gid).strip() if ex_gid else None

@@ -18,10 +18,8 @@ import logging
 import platform
 import subprocess
 import shutil
-import io
 import base64
 import tarfile
-import zipfile
 import hashlib
 import hmac
 import re
@@ -268,7 +266,7 @@ AUTO_UPDATE_CHECK_INTERVAL = int(os.getenv("AUTO_UPDATE_CHECK_INTERVAL", "60"))
 try:
     from src.version import AGENT_VERSION
 except ImportError:
-    AGENT_VERSION = "3.15.14"
+    AGENT_VERSION = "3.15.15"
 # Agent コンテナの目標 Python ランタイム。これより古い Python で動いている場合は
 # docker-compose.agent.yml のイメージを書き換えてコンテナを再作成する。
 # 注意: 本ファイルは自己更新時に「旧ランタイム」で実行されるため、目標バージョン専用の構文・API は使わないこと。
@@ -922,7 +920,7 @@ class CoeiroinkWorkerRamManager:
         return True
 
     async def emergency_flush(self):
-        usage = get_resource_usage()
+        usage = await asyncio.to_thread(get_resource_usage)
         mem_percent = usage.get("mem_percent") or 0.0
         logger.critical(f"🚨 [WorkerRAM] 【自律緊急メモリ全解放】ホストメモリ使用率 {mem_percent:.1f}% >= {self.CRITICAL_THRESHOLD_PERCENT}%！")
         async with self._lock:
@@ -946,7 +944,7 @@ class CoeiroinkWorkerRamManager:
         logger.info("🛡️ [WorkerRAM] 自律緊急全解放完了。RAMDiskメモリを全返還しました。")
 
     async def check_memory_safety(self):
-        usage = get_resource_usage()
+        usage = await asyncio.to_thread(get_resource_usage)
         mem_percent = usage.get("mem_percent")
         if mem_percent is None:
             return
@@ -1267,10 +1265,11 @@ async def ws_client_loop(master_ws_url: str, secret: str, node_id: str, agent: O
                     if installed_map:
                         specs["installed_models_map"] = installed_map
 
+                    host_label = await asyncio.to_thread(get_effective_hostname)
                     reg_payload = {
                         "type": "register",
                         "node_id": node_id,
-                        "node_name": f"Worker ({get_effective_hostname()})",
+                        "node_name": f"Worker ({host_label})",
                         "engines": list(ENGINES.keys()),
                         "supported_engines": list(ENGINES.keys()),
                         "supported_models": {"coeiroink": installed_names} if installed_names else {},
@@ -2311,9 +2310,9 @@ class WorkerAgent:
 
         logger.critical(f"🧹 [Clean Recreate] '{engine_name}' ({cname}) を強制削除してクリーン再作成を開始します...")
         if docker_api.is_available():
-            docker_api.remove_container(cname, force=True)
+            await asyncio.to_thread(docker_api.remove_container, cname, force=True)
         else:
-            run_docker_cmd("rm", "-f", cname)
+            await asyncio.to_thread(run_docker_cmd, "rm", "-f", cname)
 
         code = 1
         if shutil.which("docker"):
@@ -2487,6 +2486,9 @@ hosts allow = *
         cname = meta["container_name"]
         self.last_used_time[engine_name] = time.time()
 
+        # 停止処理の途中なら終わるまで待つ (止まりかけのコンテナを「起動済み」と答えないため)
+        async with self._engine_stop_lock(engine_name):
+            pass
         if is_container_running(cname):
             if engine_name == "coeiroink":
                 cdata = docker_api.inspect_container(cname)
@@ -2502,7 +2504,7 @@ hosts allow = *
         self._starting_engines.add(engine_name)
         try:
             logger.info(f"⚡ [Engine Start] '{engine_name}' ({cname}) を起動中...")
-            code, out = run_docker_cmd("start", cname)
+            code, out = await asyncio.to_thread(run_docker_cmd, "start", cname)
             if code != 0:
                 if "No such container" in str(out) or "not found" in str(out).lower():
                     logger.warning(f"⚠️ コンテナ '{cname}' が未作成/存在しないため、docker compose up で自動生成を試行します...")
@@ -2541,6 +2543,14 @@ hosts allow = *
             return True
         finally:
             self._starting_engines.discard(engine_name)
+
+    def _engine_stop_lock(self, engine_name: str) -> asyncio.Lock:
+        return self.__dict__.setdefault("_engine_stop_locks", {}).setdefault(engine_name, asyncio.Lock())
+
+    async def stop_engine_async(self, engine_name: str) -> bool:
+        """停止の完了 (最大で数秒) を待つ間も、ほかの処理を止めずにエンジンを停止する"""
+        async with self._engine_stop_lock(engine_name):
+            return await asyncio.to_thread(self.stop_engine, engine_name)
 
     def stop_engine(self, engine_name: str) -> bool:
         """指定エンジンのコンテナを停止してリソースを解放"""
@@ -2594,7 +2604,7 @@ hosts allow = *
                     last = self.last_used_time.get(eng, 0.0)
                     if last > 0 and (now - last) >= idle_timeout:
                         logger.info(f"⏰ [Auto Sleep] '{eng}' はVC完全無人かつ{idle_timeout // 60}分間未使用のため自動停止します。")
-                        self.stop_engine(eng)
+                        await self.stop_engine_async(eng)
 
 
     async def fix_coeiroink_mount(self) -> Dict[str, Any]:
@@ -2633,10 +2643,10 @@ hosts allow = *
 
         # 2. 既存の ttsworker-coeiroink を削除
         logger.info("🧹 ttsworker-coeiroink を再作成のため強制削除中...")
-        docker_api.remove_container("ttsworker-coeiroink", force=True)
+        await asyncio.to_thread(docker_api.remove_container, "ttsworker-coeiroink", force=True)
         if shutil.which("docker"):
             try:
-                subprocess.run(["docker", "rm", "-f", "ttsworker-coeiroink"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+                await asyncio.to_thread(subprocess.run, ["docker", "rm", "-f", "ttsworker-coeiroink"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
             except Exception:
                 pass
 
@@ -2963,10 +2973,10 @@ hosts allow = *
             if not is_valid:
                 logger.error(f"❌ [ModelSync] {folder_name} の検証に失敗しました ({len(bad)} 件不一致)")
                 return False
-            return WorkerAgent._atomic_promote_dir(staging_dir, os.path.join(models_dir, folder_name))
+            return await asyncio.to_thread(WorkerAgent._atomic_promote_dir, staging_dir, os.path.join(models_dir, folder_name))
         finally:
             if os.path.exists(staging_dir):
-                shutil.rmtree(staging_dir, ignore_errors=True)
+                await asyncio.to_thread(shutil.rmtree, staging_dir, ignore_errors=True)
 
     async def pull_missing_models_from_master(self, model_names: List[str]) -> None:
         """Master から不足している COEIROINK モデルをダウンロードして自律同期する (項目⑲)"""
@@ -3020,7 +3030,7 @@ hosts allow = *
                 if is_running:
                     logger.info("🔄 [ModelSync] 新規モデル反映のため、COEIROINK エンジンを再起動してモデルをリロードします...")
                     try:
-                        self.stop_engine("coeiroink")
+                        await self.stop_engine_async("coeiroink")
                         await asyncio.sleep(2)
                         await self.start_engine("coeiroink")
                         logger.info("✅ [ModelSync] COEIROINK エンジン再起動完了 (新モデルリロード済)")
@@ -3412,7 +3422,12 @@ hosts allow = *
                                     f"🚨 [Watchdog Auto-Heal] '{eng}' ({cname}) が3回連続無応答（ハング状態）を検知しました。"
                                     f"コンテナを自律再起動 (docker restart) します！"
                                 )
-                                code, out = run_docker_cmd("restart", "-t", "5", cname)
+                                # 再起動中に起動要求が来たら準備完了まで待たせ、停止要求からは保護する
+                                self._starting_engines.add(eng)
+                                try:
+                                    code, out = await asyncio.to_thread(run_docker_cmd, "restart", "-t", "5", cname)
+                                finally:
+                                    self._starting_engines.discard(eng)
                                 if code == 0:
                                     logger.info(f"✅ [Watchdog Auto-Heal] '{eng}' の再起動コマンドが完了しました。")
                                 else:
@@ -3655,7 +3670,7 @@ hosts allow = *
             for item in os.listdir(models_dir):
                 if item.startswith(".staging_") or ".old_" in item:
                     p = os.path.join(models_dir, item)
-                    shutil.rmtree(p, ignore_errors=True)
+                    await asyncio.to_thread(shutil.rmtree, p, ignore_errors=True)
                     logger.debug(f"🧹 過去のステージング残骸をクリーンアップ: {item}")
         except Exception:
             pass
@@ -3742,7 +3757,7 @@ hosts allow = *
                 async with session.get(dl_url, headers=auth_headers, timeout=stream_timeout) as dl_resp:
                     if dl_resp.status != 200:
                         logger.warning(f"⚠️ モデル {folder_name} ダウンロード失敗: HTTP {dl_resp.status}")
-                        shutil.rmtree(staging_dir, ignore_errors=True)
+                        await asyncio.to_thread(shutil.rmtree, staging_dir, ignore_errors=True)
                         continue
 
                     tar_proc = await asyncio.create_subprocess_exec(
@@ -3760,11 +3775,11 @@ hosts allow = *
                         if tar_proc.returncode != 0:
                             err_msg = stderr.decode(errors="replace").strip()
                             logger.error(f"❌ モデル {folder_name} tar展開失敗 (rc={tar_proc.returncode}): {err_msg}")
-                            shutil.rmtree(staging_dir, ignore_errors=True)
+                            await asyncio.to_thread(shutil.rmtree, staging_dir, ignore_errors=True)
                             continue
                     except Exception as pipe_err:
                         tar_proc.kill()
-                        shutil.rmtree(staging_dir, ignore_errors=True)
+                        await asyncio.to_thread(shutil.rmtree, staging_dir, ignore_errors=True)
                         raise pipe_err
 
                 # tar 展開後の配置チェック (staging_dir/{folder_name} または staging_dir 直下)
@@ -3777,23 +3792,23 @@ hosts allow = *
                     is_valid, corrupt_files = await asyncio.to_thread(WorkerAgent._verify_model_manifest, extracted_dir, manifest)
                     if not is_valid:
                         logger.error(f"❌ モデル '{folder_name}' の展開後ハッシュ検証に失敗しました ({len(corrupt_files)}件不一致)。安全のため破棄します。")
-                        shutil.rmtree(staging_dir, ignore_errors=True)
+                        await asyncio.to_thread(shutil.rmtree, staging_dir, ignore_errors=True)
                         continue
 
                 # アトミック昇格 (ステージングから本番へ安全にリネーム)
-                if WorkerAgent._atomic_promote_dir(extracted_dir, target_dir):
+                if await asyncio.to_thread(WorkerAgent._atomic_promote_dir, extracted_dir, target_dir):
                     logger.info(f"✅ モデル '{spk_name}' ({folder_name}) のアトミック展開・検証が完了しました。")
                     full_download_count += 1
                 else:
                     logger.error(f"❌ モデル '{folder_name}' のアトミック昇格に失敗しました。")
 
                 if os.path.exists(staging_dir):
-                    shutil.rmtree(staging_dir, ignore_errors=True)
+                    await asyncio.to_thread(shutil.rmtree, staging_dir, ignore_errors=True)
 
             except Exception as e:
                 logger.error(f"❌ モデル {folder_name} 同期エラー: {e}")
                 if os.path.exists(staging_dir):
-                    shutil.rmtree(staging_dir, ignore_errors=True)
+                    await asyncio.to_thread(shutil.rmtree, staging_dir, ignore_errors=True)
 
         logger.info(
             f"📊 [ModelsSync] COEIROINK モデル同期完了: 全{total_models}件中 "
@@ -3802,7 +3817,7 @@ hosts allow = *
         if (diff_repaired_count > 0 or full_download_count > 0) and docker_api.is_running("ttsworker-coeiroink"):
             logger.info("🔄 [ModelsSync] モデル更新に伴い、COEIROINK エンジンを再起動してモデルをリロードします...")
             try:
-                self.stop_engine("coeiroink")
+                await self.stop_engine_async("coeiroink")
                 await asyncio.sleep(2)
                 await self.start_engine("coeiroink")
                 logger.info("✅ [ModelsSync] COEIROINK エンジン再起動完了 (モデルリロード済)")
@@ -3910,8 +3925,8 @@ hosts allow = *
         # 再構成前のイメージ情報 (版上げ・再ビルド成功後に旧イメージだけを削除する)
         prev_vv_image = read_compose_service_image(compose_path, "worker-voicevox")
         prev_built_ids = {
-            "sharevox": get_local_image_id("ttsbot-worker-engines-worker-sharevox:latest"),
-            "coeiroink": get_local_image_id("ttsbot-worker-engines-worker-coeiroink:latest"),
+            "sharevox": await asyncio.to_thread(get_local_image_id, "ttsbot-worker-engines-worker-sharevox:latest"),
+            "coeiroink": await asyncio.to_thread(get_local_image_id, "ttsbot-worker-engines-worker-coeiroink:latest"),
         }
         with open(compose_path, "w", encoding="utf-8", newline="\n") as f:
             f.write(compose_content)
@@ -3925,13 +3940,14 @@ hosts allow = *
         logger.info("🧹 既存のエンジンコンテナをクリーンアップ中 (Conflict防止)...")
         for cname in ["ttsworker-voicevox", "ttsworker-sharevox", "ttsworker-coeiroink"]:
             try:
-                docker_api.remove_container(cname, force=True)
+                await asyncio.to_thread(docker_api.remove_container, cname, force=True)
             except Exception as e:
                 logger.debug(f"クリーンアップスキップ ({cname}): {e}")
         # CLI が利用可能な環境でも事前に同名コンテナを強制排除
         if shutil.which("docker"):
             try:
-                subprocess.run(
+                await asyncio.to_thread(
+                    subprocess.run,
                     ["docker", "rm", "-f", "ttsworker-voicevox", "ttsworker-sharevox", "ttsworker-coeiroink"],
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10
                 )
@@ -4318,7 +4334,7 @@ hosts allow = *
                         if docker_api.is_available():
                             await asyncio.to_thread(docker_api.restart_container, cname, 5)
                         elif has_docker_cli:
-                            subprocess.run(["docker", "restart", cname], timeout=30)
+                            await asyncio.to_thread(subprocess.run, ["docker", "restart", cname], timeout=30)
 
                     # 再作成が失敗して旧 Python のまま戻った場合に、Master へ繰り返し更新要求しないよう試行時刻を記録
                     mark_python_upgrade_attempt()
@@ -4435,13 +4451,13 @@ async def handle_engine_stop(request: web.Request) -> web.Response:
     if eng == "all" or not eng:
         results = {}
         for e in ENGINES:
-            results[e] = agent.stop_engine(e)
+            results[e] = await agent.stop_engine_async(e)
         logger.info(f"🛑 [Remote Stop] Master requested stopping all engines: {results}")
         return web.json_response({"success": True, "engines": results})
 
     if eng not in ENGINES:
         return web.json_response({"error": f"Unknown engine: {eng}"}, status=400)
-    ok = agent.stop_engine(eng)
+    ok = await agent.stop_engine_async(eng)
     return web.json_response({"success": ok, "engine": eng})
 
 
@@ -4543,7 +4559,7 @@ async def handle_logs(request: web.Request) -> web.Response:
         if docker_api.is_available():
             running = docker_api.is_running(cname)
             if running:
-                raw_logs = docker_api.get_container_logs(cname, tail=lines)
+                raw_logs = await asyncio.to_thread(docker_api.get_container_logs, cname, tail=lines)
                 engine_logs[eng_name] = {
                     "container_name": cname,
                     "running": True,
@@ -4644,9 +4660,9 @@ async def handle_diagnostics(request: web.Request) -> web.Response:
     out_ls_spk = "skipped"
     out_find = "skipped"
     if request.query.get("exec", "0") in ("1", "true"):
-        _, out_ls_opt = docker_api.exec_cmd("ttsworker-coeiroink", ["ls", "-la", "/opt/coeiroink"], timeout=5)
-        _, out_ls_spk = docker_api.exec_cmd("ttsworker-coeiroink", ["sh", "-c", "ls -la /opt/coeiroink/*/speaker_info 2>&1 || true"], timeout=5)
-        _, out_find = docker_api.exec_cmd("ttsworker-coeiroink", ["sh", "-c", "find /opt -name metas.json 2>&1 || true"], timeout=5)
+        _, out_ls_opt = await asyncio.to_thread(docker_api.exec_cmd, "ttsworker-coeiroink", ["ls", "-la", "/opt/coeiroink"], timeout=5)
+        _, out_ls_spk = await asyncio.to_thread(docker_api.exec_cmd, "ttsworker-coeiroink", ["sh", "-c", "ls -la /opt/coeiroink/*/speaker_info 2>&1 || true"], timeout=5)
+        _, out_find = await asyncio.to_thread(docker_api.exec_cmd, "ttsworker-coeiroink", ["sh", "-c", "find /opt -name metas.json 2>&1 || true"], timeout=5)
 
     return web.json_response({
         "node_id": agent.node_id,
@@ -4663,7 +4679,7 @@ async def handle_diagnostics(request: web.Request) -> web.Response:
         "container_ls_opt": out_ls_opt,
         "container_ls_speaker_info": out_ls_spk,
         "container_find_metas": out_find,
-        "container_logs": docker_api.get_container_logs("ttsworker-coeiroink", tail=30)
+        "container_logs": await asyncio.to_thread(docker_api.get_container_logs, "ttsworker-coeiroink", tail=30)
     })
 
 
@@ -4681,7 +4697,7 @@ async def handle_sync_models(request: web.Request) -> web.Response:
             valid_dirs = {p.name: p for p in models_base.iterdir() if p.is_dir()}
             if clean_model in valid_dirs:
                 target_dir = valid_dirs[clean_model]
-                shutil.rmtree(target_dir, ignore_errors=True)
+                await asyncio.to_thread(shutil.rmtree, target_dir, ignore_errors=True)
                 logger.info(f"🗑️ 指定モデル '{clean_model}' をクリーン削除しました: {target_dir}")
     asyncio.create_task(agent.sync_coeiroink_models(work_dir))
     return web.json_response({"success": True, "message": f"COEIROINK モデル同期を開始しました (clean_model={clean_model})。"})

@@ -65,6 +65,8 @@ services:
   # ----------------------------------------------------------------------------
   app:
     <<: *bot-base
+    # メモリ上限と同じ値にして Bot をスワップへ追い出させない (戻すときに読み上げが遅れるため)
+    memswap_limit: 2048M
     restart: unless-stopped
     labels:
       - "com.centurylinklabs.watchtower.enable=false"

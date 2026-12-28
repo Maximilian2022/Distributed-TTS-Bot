@@ -101,7 +101,8 @@ class TestExistingWorkerUpgradeSafety(unittest.TestCase):
         srv.FULL_RECONFIG_MIN_AGENT_VERSION = re.search(
             r'self\.FULL_RECONFIG_MIN_AGENT_VERSION = "([^"]+)"', src
         ).group(1)
-        self.assertEqual(version_mod.AGENT_VERSION, "3.15.14")
+        # 配布中の Agent は、構成再適用を任せられる版以上でなければならない
+        self.assertFalse(server_mod._version_is_newer(srv.FULL_RECONFIG_MIN_AGENT_VERSION, version_mod.AGENT_VERSION))
         self.assertEqual(srv.FULL_RECONFIG_MIN_AGENT_VERSION, "3.15.14")
         self.assertTrue(srv._is_agent_only_update_stage("3.15.13", True, True))
         self.assertFalse(srv._is_agent_only_update_stage("3.15.14", False, True))

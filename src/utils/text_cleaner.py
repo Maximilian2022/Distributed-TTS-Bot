@@ -500,6 +500,21 @@ def warmup_morphological_tokenizers():
         f"(SudachiPy/Janome/Mecari={'ON' if mecari_ready else 'OFF'}/Dict={len(_SYSTEM_ENGLISH_KANA_DICT)}+{len(_CUSTOM_ENGLISH_KANA_DICT)}, 所要時間: {elapsed_ms:.1f}ms)"
     )
 
+_CGROUP_CPU_STAT = "/sys/fs/cgroup/cpu.stat"
+
+
+def _read_cpu_throttled_ms() -> float:
+    """コンテナが CPU 上限で止められた累計時間 (ms)。読めない環境では 0"""
+    try:
+        with open(_CGROUP_CPU_STAT, encoding="ascii") as f:
+            for line in f:
+                if line.startswith("throttled_usec "):
+                    return int(line.split()[1]) / 1000.0
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0.0
+
+
 _SPLIT_DIAG_THRESHOLD_MS = 500.0
 _SPLIT_TIMEOUT_S = 0.3
 _SPLIT_EXECUTOR = ThreadPoolExecutor(max_workers=min(8, max(4, os.cpu_count() or 4)), thread_name_prefix="text-split")
@@ -1988,6 +2003,7 @@ class TextCleaner:
         _cpu0 = time.thread_time()
         _ru0 = resource.getrusage(resource.RUSAGE_SELF)
         _gc0 = [g["collections"] for g in gc.get_stats()]
+        _thr0 = _read_cpu_throttled_ms()
         chunks: List[TextChunk] = []
 
         # 0. 動的第1チャンク文字数上限 (max_first_chunk_chars) の自律解決 (各マシン×各エンジン特性・クラウド回線速度を反映)
@@ -2131,20 +2147,23 @@ class TextCleaner:
             c.split_ms = split_ms
 
         if split_ms >= _SPLIT_DIAG_THRESHOLD_MS:
-            TextCleaner._log_split_diagnostics(split_ms, len(text), _cpu0, _ru0, _gc0)
+            TextCleaner._log_split_diagnostics(split_ms, len(text), _cpu0, _ru0, _gc0, _thr0)
 
         return chunks
 
     @staticmethod
-    def _log_split_diagnostics(split_ms: float, text_len: int, cpu0: float, ru0, gc0) -> None:
+    def _log_split_diagnostics(split_ms: float, text_len: int, cpu0: float, ru0, gc0, throttled0: float = 0.0) -> None:
         """分割が閾値を超えた時の原因切り分け情報 (CPU時間 vs 壁時計・ページフォールト・GC・稼働スレッド) を記録"""
         try:
             ru1 = resource.getrusage(resource.RUSAGE_SELF)
             cpu_ms = (time.thread_time() - cpu0) * 1000.0
             gc_delta = [b["collections"] - a for a, b in zip(gc0, gc.get_stats())]
             threads = [t.name for t in threading.enumerate()]
+            throttled_ms = max(0.0, _read_cpu_throttled_ms() - throttled0)
+            proc_cpu_ms = (ru1.ru_utime + ru1.ru_stime - ru0.ru_utime - ru0.ru_stime) * 1000.0
             logger.warning(
                 f"🔬 [SplitDiag] split={split_ms:.0f}ms cpu={cpu_ms:.0f}ms wait={max(0.0, split_ms - cpu_ms):.0f}ms "
+                f"throttled={throttled_ms:.0f}ms proc_cpu={proc_cpu_ms:.0f}ms "
                 f"chars={text_len} majflt+={ru1.ru_majflt - ru0.ru_majflt} minflt+={ru1.ru_minflt - ru0.ru_minflt} "
                 f"ctxsw(vol/invol)+={ru1.ru_nvcsw - ru0.ru_nvcsw}/{ru1.ru_nivcsw - ru0.ru_nivcsw} "
                 f"gc(gen0/1/2)+={gc_delta} threads={len(threads)}:{','.join(threads[:12])}"

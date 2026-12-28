@@ -741,3 +741,15 @@
 - **GitHub Release**: https://github.com/Maximilian2022/Distributed-TTS-Bot/releases/tag/Distributed-TTS-Bot-v2026.12.28.158
 - **CI (`docker-publish.yml`)**: Run ID `52325820853`（2m30s）成功、`madpiero/ttsbot:latest` 公開完了。
 - **リリース前最終検証**: シークレット漏洩検査クリーン、全ユニットテスト **505 / 505 PASS**。
+
+## 2026-12-29 00:58 高速化と課金抑制（Agent `v3.15.15`）
+- **変更内容**:
+  - `src/cache_manager.py`, `src/main.py`: 起動時のキャッシュ検査を差分方式に変更（全件検査は週 1 回）。更新時刻の確認は 41,020 件で 2.2 秒（従来は起動ごとに約 3 分 17 秒）。容量確認と DB 整理は 300 秒 → 1800 秒。
+  - `src/utils/latency_profiler.py`, `src/tts/node_pool.py`: 文字数帯ごとの直近 2 時間の実測中央値で GPU を選択（未計測や 40ms 以内の差は従来の性能スコア）。再生履歴での再現では、予測誤差の中央値が 86ms → 49ms。長時間未使用時に全 GPU が最上位 GPU の初期値へ寄る誤りも修正。
+  - `src/tts/node_pool.py`, `src/tts/modal_node.py`, `src/database.py`, `src/web/*`: 試聴・事前生成で Modal を使わない `background_synthesis()` と、ワーカーごとの設定 `allow_background`（既定オフ）。
+  - `src/main.py`, `src/utils/text_cleaner.py`, `docker-compose*.yml`: スレッド切替間隔 5ms → 1ms（計算スレッド 2 本との競合時に、分割の最大 215ms → 約 20ms）、`memswap_limit`、分割遅延ログに CPU 制限による停止時間を追加。本番で出る 500ms 以上の遅延は再現できておらず、原因は特定していない。
+  - `src/tts/google_tts.py`, `src/tts/azure_tts.py`: 接続維持 15 秒 → 120 秒。
+  - `src/web/static/agent.py`: 非同期処理内の同期呼び出しを別スレッドへ移動し、エンジンの停止と起動を排他。
+  - `tests/test_performance_tuning.py` を新設。
+- **見送り**: Modal コンテナ側の 2 件同時処理。2 件同時送信時の遅延の増加は、現状で約 50〜80ms、`@modal.concurrent(max_inputs=2)` で約 40ms と差が小さい。
+- **検証**: ネットワーク遮断コンテナで全ユニットテスト **522 / 522 PASS**。

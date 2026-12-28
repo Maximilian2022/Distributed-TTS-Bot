@@ -1,5 +1,6 @@
 import os
 import io
+import json
 import time
 import wave
 import array
@@ -18,6 +19,20 @@ from src.utils.async_task import safe_create_task
 from src.utils.security import sanitize_filename, validate_safe_path
 
 logger = logging.getLogger(__name__)
+
+# 前回の整合性検査の時刻を残すファイル (キャッシュと同じ場所に置き、キャッシュごと消えたら全件検査に戻す)
+INTEGRITY_STATE_FILENAME = ".integrity_scan.json"
+FULL_SCAN_INTERVAL_SECONDS = 7 * 24 * 3600.0
+# 検査中に書かれたファイルや時計の小さなずれを取りこぼさないための余裕
+INCREMENTAL_SCAN_MARGIN_SECONDS = 300.0
+
+
+def _drop_page_cache(fd: int) -> None:
+    """検査で読んだだけの内容を OS のファイルキャッシュに残さない (コンテナのメモリ上限を埋めるため)"""
+    try:
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+    except (AttributeError, OSError):
+        pass
 
 
 def detect_effective_ram_bytes() -> int:
@@ -1005,26 +1020,69 @@ class CacheManager:
             return total_deleted
         return 0
 
-    async def scan_and_cleanup_corrupted(self) -> Dict[str, Any]:
+    def _integrity_state_path(self) -> Path:
+        return self.cache_dir / INTEGRITY_STATE_FILENAME
+
+    def _load_integrity_state(self) -> Dict[str, float]:
+        """前回の検査時刻を読む (無い・壊れている・未来の時刻なら空 = 全件検査)"""
+        try:
+            raw = json.loads(self._integrity_state_path().read_text(encoding="utf-8"))
+            state = {k: float(raw[k]) for k in ("last_scan", "last_full")}
+        except (OSError, ValueError, KeyError, TypeError):
+            return {}
+        if max(state.values()) > time.time() + 60.0:
+            return {}
+        return state
+
+    def _save_integrity_state(self, last_scan: float, last_full: float) -> None:
+        path = self._integrity_state_path()
+        tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex[:8]}")
+        try:
+            tmp.write_text(json.dumps({"last_scan": last_scan, "last_full": last_full}), encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError as e:
+            logger.debug(f"Failed to save integrity scan state: {e}")
+            tmp.unlink(missing_ok=True)
+
+    def is_full_integrity_scan_due(self) -> bool:
+        """前回の全件検査から1週間たったか"""
+        return time.time() - self._load_integrity_state().get("last_full", 0.0) >= FULL_SCAN_INTERVAL_SECONDS
+
+    async def scan_if_due(self) -> Dict[str, Any]:
+        """週1回は全件、それ以外は前回の検査以降に変わったファイルだけを検査する"""
+        if self.is_full_integrity_scan_due():
+            return await self.scan_and_cleanup_corrupted()
+        since = self._load_integrity_state().get("last_scan", 0.0) - INCREMENTAL_SCAN_MARGIN_SECONDS
+        return await self.scan_and_cleanup_corrupted(modified_since=since)
+
+    async def scan_and_cleanup_corrupted(self, modified_since: Optional[float] = None) -> Dict[str, Any]:
         """
-        両キャッシュディレクトリ内の全ファイルを一括検査。
+        両キャッシュディレクトリ内の全ファイルを一括検査 (modified_since 指定時は、それ以降に変わったファイルだけ)。
         破損したファイルや無音ファイルを検知して自動削除・クリーンアップし、
         対応するメタデータおよび実体のない孤児メタデータを自動修復。
         """
         async with self._lock:
             deleted_keys: List[str] = []
+            started_at = time.time()
 
             def _scan_directory(d: Path, label: str) -> Dict[str, int]:
-                stats = {"scanned": 0, "valid": 0, "corrupted_deleted": 0, "silent_deleted": 0}
+                stats = {"scanned": 0, "unchanged": 0, "valid": 0, "corrupted_deleted": 0, "silent_deleted": 0}
                 if not d.exists():
                     return stats
 
                 for f in d.iterdir():
                     if f.is_file() and f.suffix == ".wav":
+                        try:
+                            st = f.stat()
+                        except OSError:
+                            continue
+                        if modified_since is not None and st.st_mtime < modified_since:
+                            stats["unchanged"] += 1
+                            continue
                         stats["scanned"] += 1
                         try:
                             # 1. サイズチェック
-                            sz = f.stat().st_size
+                            sz = st.st_size
                             if sz <= 44:
                                 f.unlink(missing_ok=True)
                                 deleted_keys.append(f.name)
@@ -1033,7 +1091,9 @@ class CacheManager:
                                 continue
 
                             # 2. WAVヘッダーおよび無音判定
-                            data = f.read_bytes()
+                            with f.open("rb") as fh:
+                                data = fh.read()
+                                _drop_page_cache(fh.fileno())
                             # パイプ出力等でヘッダーサイズが 0x7FFFFFFF になっている場合は自動修復
                             fixed_data = fix_wav_header(data)
                             if fixed_data != data:
@@ -1064,8 +1124,8 @@ class CacheManager:
             if deleted_keys and hasattr(self.db, "delete_cache_metadata_batch"):
                 await self.db.delete_cache_metadata_batch(deleted_keys)
 
-            # 孤児メタデータの自動クリーンアップ
-            orphans_removed = await self.cleanup_orphan_metadata()
+            # 孤児メタデータの自動クリーンアップ (全記録とファイルを突き合わせるため全件検査のときだけ)
+            orphans_removed = await self.cleanup_orphan_metadata() if modified_since is None else 0
 
             total_del = (
                 cloud_res["corrupted_deleted"] + cloud_res["silent_deleted"] +
@@ -1077,6 +1137,9 @@ class CacheManager:
                 f"Cache integrity scan completed: {total_scanned} scanned, "
                 f"{total_del} invalid files deleted, {orphans_removed} orphan metadata records cleaned."
             )
+
+            last_full = started_at if modified_since is None else self._load_integrity_state().get("last_full", 0.0)
+            await asyncio.to_thread(self._save_integrity_state, started_at, last_full)
 
             corrupted_cnt = cloud_res["corrupted_deleted"] + vv_res["corrupted_deleted"]
             silent_cnt = cloud_res["silent_deleted"] + vv_res["silent_deleted"]
@@ -1091,5 +1154,7 @@ class CacheManager:
                 "corrupted": corrupted_cnt,
                 "silent": silent_cnt,
                 "removed": total_del,
-                "orphans_removed": orphans_removed
+                "orphans_removed": orphans_removed,
+                "mode": "full" if modified_since is None else "incremental",
+                "unchanged": cloud_res["unchanged"] + vv_res["unchanged"],
             }
