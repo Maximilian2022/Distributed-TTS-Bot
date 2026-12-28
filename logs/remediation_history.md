@@ -640,3 +640,58 @@
   - 計測完了後、`ttsbot-voicevox-poc` 停止・一時 Proxy Auth トークン 2 件削除・`.env.poc` 削除済み（認証情報非記載）。
 - **最終 GitHub Release**: `Distributed-TTS-Bot-v2026.12.28.155`（https://github.com/Maximilian2022/Distributed-TTS-Bot/releases/tag/Distributed-TTS-Bot-v2026.12.28.155、commit `0b11692`、`docker-publish.yml` Run ID `52208860829` 1m58s 成功）。`madpiero/ttsbot:latest` および `madpiero/ttsbot-mecari:20261227` 公開済み。
 - **Worker 4 台最終確認 (11:23)**: RTX 3090（`worker_MASTERSOMEN2022`）で `Manifest 2026.12.28.3` 完了 & `COEIROINK v.2.15.1` ウォームアップ完了（12.9s, 話者=Mizzage）、GTX 1080 Ti（`worker_MASTEROMEN2017`）全 3 エンジン稼働 & ウォームアップ完了（20.1s）、`worker_MasterDebian` `Manifest 2026.12.28.3` 完了・全 3 エンジン稼働、`worker_MasterUbuntu` `Manifest 2026.12.28.3` 適用進行中。
+
+## 2026-12-28 12:27 Modal サーバーレス GPU 本格統合（Stage 1〜3 一気通貫実装・検証・本番反映）
+- **背景・目的**: PoC 検証結果に基づき、自宅 GPU 溢れ時／自宅 GPU 無し環境向けのサーバーレス GPU バックエンドとして Modal を正式統合。既定エンジン構成は `VOICEVOX` + `COEIROINK` 相乗り（任意で `SHAREVOX` 追加可）、マルチアカウント／ボランティア Modal 対応、月額予算オートブレーカー既定 `$28.0 / 月` を採用。
+- **Stage 1（DB・ノード・ルーティング・予算ブレーカー）**:
+  - `src/database.py`: `modal_workers`（AES-256-GCM 暗号化保存・マスク済み Token ID・設定一式）および `modal_usage_monthly`（UTC `YYYY-MM` 集計）テーブルを追加。CRUD・`record_modal_usage`・`mark_modal_budget_paused`・`resume_monthly_budget_paused_modal_workers`・`recover_interrupted_modal_deployments` を実装。
+  - `src/tts/modal_node.py` (新規): `ModalServerlessNode` を実装。1 往復統合 `/tts` + `wav_gzip` (`compresslevel=1`, `asyncio.to_thread` 展開) + Keep-Alive 接続再利用、Mecari `precomputed_query` / `prosodyDetail` 透過、SSRF 検証 (`https://*.modal.run` 限定)、`1.15x` 安全係数付き課金窓差分計上と `$28.0` オートブレーカー、`primary_gpu` 時限定の `warmup_ping()`。
+  - `src/tts/node_pool.py`: `scale_to_zero` ノードのハートビート誤隔離除外、`get_primary_url()` 除外、自宅 GPU 保護（空き時は `burst_only` Modal を呼ばず `$0` 維持、満杯/停止時は自宅 CPU より Modal 優先）、複数 Modal 間のパッキング割り当て（ウォーム中優先消費）を実装。
+  - `src/tts/voicevox_tts.py`, `src/tts/sharevox_tts.py`, `src/tts/coeiroink_tts.py`, `src/tts/manager.py`, `src/resource_manager.py`: `is_modal` 分岐・事前プロソディ計算および通常プリウォーム除外・月替わり自動復帰・`primary_gpu` VC 入室ウォームアップを連携。
+- **Stage 2（テンプレート・自動デプロイ・`modal` 同梱）**:
+  - `requirements.txt`: `modal>=1.7.0` を追加（Python 3.15 で依存衝突なくビルド成功、`modal 1.7.1`）。
+  - `src/cloud/__init__.py`, `src/cloud/modal_app_template.py` (新規): 選択エンジン相乗りテンプレート生成（`.entrypoint([])`、`gosu` 不使用、`enable_gpu_snapshot=True`、COEIROINK CUDA 12.8 必須 5 パッケージ + `libnccl2=2.28.9-1+cuda12.9` + `modal.Volume` マウント）。
+  - `src/cloud/modal_deployer.py` (新規): 一時 `HOME` + 環境変数隔離 (`shell=False` の `python -m modal ...`、`~/.modal.toml` 非参照)、ログ内の `ak-`/`as-`/`wk-`/`ws-` 自動マスク、支払い方法未登録エラー等の日本語化、Proxy Auth トークン自動発行 (`create --json` → `allow <id> main` → 撤去時 `delete --yes`)、COEIROINK モデル差分同期 (`all` / `pinned`)。
+- **Stage 3（Web API・RBAC・CSRF・起動復元・WebUI）**:
+  - `src/web/server.py`: `/api/modal/workers*` 全 8 エンドポイント追加（認証・所有者/管理者 RBAC 分離・入力ホワイトリスト検証・非同期デプロイ/同期タスク）、WAN CSRF 検証対象メソッドへ `PATCH` を追加、`restore_modal_workers_to_pool()` と予算超過停止コールバックを接続。
+  - `src/main.py`: 起動時の中断ジョブ復旧 (`recover_interrupted_modal_deployments`) と `deployed` ワーカーのプール自動復元を追加。
+  - `src/web/templates/index.html`, `src/web/static/app.js`: 「ボランティア参加」タブに Modal 登録・管理カード、「Bot & ノード管理」タブに管理者用統合監視カードを追加。新規 JS は `innerHTML` / `alert` / `confirm` を一切使用せず DOM API + インライン 2 段階確認 + `showToast` で実装。
+- **検証結果**:
+  - `python3 -m py_compile` 全対象ファイル OK、`node --check src/web/static/app.js` OK、新規 JS/Python の禁止パターン (`innerHTML`/`alert`/`confirm`/`shell=True`) 0 件。
+  - 新規テスト `tests/test_modal_serverless.py` を含む全ユニットテスト **463 / 463 PASS**（初回テストで発見した満杯自宅 GPU と `burst_only` Modal の並び順バグとモック `_loop` 不足を修正後、一時サンドボックスコンテナで再実行・完全合格）。
+  - 検証用一時イメージ `ttsbot-test-modal:tmp` および不要な PoC ディレクトリ `scratch/modal_poc/` を削除済み。
+- **本番反映結果**:
+  - `./update.sh --build --skip-git` 完了（バックアップ: `data_backup/20261228_122647`）。
+  - `ttsbot-app-1` が `madpiero/ttsbot:latest` で `healthy` 復帰、`modal 1.7.1` import 正常、DB テーブル `modal_workers` / `modal_usage_monthly` 作成確認、起動エラー 0 件（トークン・シークレット非記載）。
+
+## 2026-12-28 12:47 登録済み Modal ワーカーカードへの設定編集パネル追加（SHAREVOX ON/OFF 対応）
+- **背景**: 新規登録フォームだけでなく、登録済みの Modal ワーカーカード上からも SHAREVOX の ON/OFF や GPU・同期モード・アイドル待機秒・ルーティング・予算上限・専用サーバーID・自動復帰を変更・再デプロイできるようにした。
+- **変更内容**:
+  - `src/web/static/app.js`: `_buildModalWorkerCard` 内に折りたたみ `<details>` 設定編集パネルを追加（DOM API + `textContent` + `showToast` のみで構築、`innerHTML` / `alert` / `confirm` 不使用）。「💾 設定を保存」と 1 クリックの「🚀 保存して再デプロイ」ボタンを実装。
+  - `src/web/server.py`: `api_modal_workers_update` を改修し、稼働中ノードで再デプロイが必要な項目（新規追加エンジン・`gpu_type`・`scaledown_seconds`・`max_containers`）が未デプロイ状態で即時反映されて 404 や課金ズレが起きないよう保護（除外したエンジンは即時切り離し、追加エンジンは再デプロイ完了後に反映）。レスポンスに `needs_redeploy` を追加。
+  - `tests/test_modal_serverless.py`: `test_patch_engines_safe_live_update_and_needs_redeploy` を追加。
+- **検証・本番反映**: `py_compile` / `node --check` / JS セキュリティ検査 OK、サンドボックス `tests/test_modal_serverless.py` **10 / 10 PASS**、`./update.sh --build --skip-git` 完了（バックアップ: `data_backup/20261228_124548`）。`ttsbot-app-1` `healthy`、起動エラー 0 件。
+
+## 2026-12-28 13:04 Modal COEIROINK モデル差分同期の失敗修正（`volume ls --json` 小文字キー・`--force`・逐次再開性）
+- **原因**: `modal volume ls <vol> / --json` の出力キーが小文字 `"filename"` であるにもかかわらず、`src/cloud/modal_deployer.py` が大文字 `"Filename"` / `"name"` のみ参照していたため `existing_names` が常に空となり、既に転送済みの `ab56441a-b5e7-11f1-96db-0242ac1c000c` へ `--force` 無しで `modal volume put` を再送出して失敗していた。また失敗時に CLI 詳細出力が捨てられ、全件完了まで DB `synced_models` も保存されていなかった。
+- **修正内容**:
+  - `src/cloud/modal_deployer.py`: `_extract_volume_entry_names()` を追加（`filename` / `Filename` / `name` 対応）、既存ディレクトリは `metas.json` + `model` の存在検証付きでスキップ、不完全または再同期時は `modal volume put --force` を実行、1 モデル完了ごとの `on_model_synced` コールバック追加、エラー時にマスク済み CLI 出力末尾を含めるよう改善。
+  - `src/web/server.py`: `_run_modal_deploy_task` / `_run_modal_sync_task` で `known_synced_models` と逐次 DB 保存コールバック `on_model_synced` を接続。
+  - `tests/test_modal_serverless.py`: `test_sync_coeiroink_models_lowercase_filename_force_and_progress` を追加。
+- **検証・本番反映**: `py_compile` OK、サンドボックス `tests/test_modal_serverless.py` **11 / 11 PASS**、`./update.sh --build --skip-git` 完了（バックアップ: `data_backup/20261228_130301`）。`ttsbot-app-1` `healthy`、起動エラー 0 件。
+
+## 2026-12-28 13:18 Modal ハイブリッド課金集計（30分定期同期）実装 & デプロイ URL 80桁切り詰め修正 & 既存ワーカー復旧
+- **1. ハイブリッド課金集計（公式 `modal billing summary` ＋ Bot リアルタイム増分）**:
+  - `src/database.py`: `modal_usage_monthly` へ 5 カラム（`api_metered_cost_usd`, `api_billed_cost_usd`, `api_credits_usd`, `api_synced_at`, `est_delta_since_sync_usd`）を自動マイグレーション追加。`sync_modal_billing_summary()`（ラグ保護付き差分吸収・`idle_reset` 対応）を実装し、`record_modal_usage()` / `get_modal_worker()` / `list_modal_workers()` / `resume_monthly_budget_paused_modal_workers()` を `effective_cost_usd` 基準に統一。
+  - `src/cloud/modal_deployer.py`: `fetch_billing_summary()`（`modal billing summary --json`）を追加。
+  - `src/tts/modal_node.py`: `effective_cost_usd` / `billing_source` / `apply_billing_sync()` を追加し、公式同期結果でも `$28.0` オートブレーカーが即発動するよう改善。
+  - `src/web/server.py`, `src/main.py`: `POST /api/modal/workers/{id}/sync-billing`（所有者/管理者 RBAC）、`sync_modal_worker_billing()`、`start_modal_billing_sync_loop(interval_seconds=1800.0)`（30 分間隔）を追加・起動接続。
+  - `src/web/static/app.js`: メーターを公式実額＋増分表示（「公式実額同期済・実請求$X.XX」）へ更新し、「💳 残高同期」ボタンを追加（DOM API のみ使用）。
+- **2. デプロイ URL 未検出エラーの原因と修正**:
+  - **原因**: `mw_8802ce5a6f2f`（3 エンジン相乗り）のモデル同期および Modal GPU デプロイ自体は **327.7 秒で成功（`state: deployed`）** していたが、`modal deploy` の Rich 出力がデフォルト 80 桁で URL を `https://light-squall--ttsbot-modal-8802ce5a6f2f-t` と切り詰めていたため正規表現で検出できなかった。
+  - **修正**: `src/cloud/modal_deployer.py` の隔離 `env` へ `COLUMNS=400` を追加し、CLI 出力から取得できない場合は Modal SDK 経由で完全 URL を取得する `resolve_endpoint_url()` フォールバックを実装。
+- **検証・本番反映・復旧**:
+  - `py_compile` / `node --check` / JS セキュリティ検査 OK、サンドボックス `tests/test_modal_serverless.py` **15 / 15 PASS**。
+  - `./update.sh --build --skip-git` 完了（バックアップ: `data_backup/20261228_131630`）。`ttsbot-app-1` `healthy`、マイグレーション 5 カラム適用確認、`Loop started (interval=1800s)` 確認。
+  - 既に Modal 側で `state: deployed` だった `mw_8802ce5a6f2f` を `resolve_endpoint_url()` で `endpoint_url` / `status='deployed'` へ復旧し、初回公式 Billing 同期完了（実消費 `$0.1302` / 実請求 `$0.00` / 無料枠適用 `$0.1300`）。トークン非記載。
+

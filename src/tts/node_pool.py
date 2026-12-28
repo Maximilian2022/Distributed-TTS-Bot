@@ -909,9 +909,11 @@ class TTSNodePool:
         return False
 
     def check_heartbeat_timeout(self, timeout_seconds: float = 90.0):
-        """ハートビートが途絶えた外部ノードを自動隔離 (ローカル自機は除外)"""
+        """ハートビートが途絶えた外部ノードを自動隔離 (ローカル自機・scale_to_zero の Modal は除外)"""
         now = time.time()
         for n in self.nodes:
+            if getattr(n, "scale_to_zero", False):
+                continue
             if n.id != "local_master" and n.enabled and n.is_healthy:
                 elapsed = now - n.last_heartbeat
                 if elapsed > timeout_seconds:
@@ -935,12 +937,21 @@ class TTSNodePool:
         return any(n.is_available and n.is_external and n.has_gpu for n in self.nodes)
 
     def get_primary_url(self) -> str:
-        """最も優先度が高く利用可能なHTTPノードのURLを取得 (WS仮想URLは除外)"""
+        """最も優先度が高く利用可能なHTTPノードのURLを取得 (WS仮想URL・Modal統合APIは除外)"""
         for node in self.nodes:
-            if node.is_available and not getattr(node, "is_ws", False) and str(node.url).startswith("http"):
+            if (
+                node.is_available
+                and not getattr(node, "is_ws", False)
+                and not getattr(node, "is_modal", False)
+                and str(node.url).startswith("http")
+            ):
                 return node.url
         for node in self.nodes:
-            if not getattr(node, "is_ws", False) and str(node.url).startswith("http"):
+            if (
+                not getattr(node, "is_ws", False)
+                and not getattr(node, "is_modal", False)
+                and str(node.url).startswith("http")
+            ):
                 return node.url
         return ""
 
@@ -1055,10 +1066,29 @@ class TTSNodePool:
         dyn_max = latency_profiler.get_dynamic_max_chars(self.engine_name, candidate_nodes=available)
         long_threshold = max(8, int(dyn_max * 0.6))
 
-        if is_longest_chunk or text_len >= long_threshold:
-            gpu_sort_key = lambda n: (is_avoided(n), n.active_count, -latency_profiler.get_or_create(n, engine_name=self.engine_name).gpu_power_score, n.priority, n.last_latency_ms)
-        else:
-            gpu_sort_key = lambda n: (is_avoided(n), n.active_count, latency_profiler.get_or_create(n, engine_name=self.engine_name).gpu_power_score, n.priority, n.last_latency_ms)
+        def is_modal_burst(node: TTSNode) -> int:
+            """自宅GPU保護: burst_only の Modal は非 Modal GPU / primary_gpu Modal より必ず後ろに置く"""
+            if getattr(node, "is_modal", False) and getattr(node, "routing_mode", "burst_only") == "burst_only":
+                return 1
+            return 0
+
+        def modal_pack_key(node: TTSNode) -> Tuple[int, int, int, int, int, str]:
+            """
+            GPU バケット整列キー:
+            1. burst_only Modal は自宅GPU / primary_gpu Modal の空きを使い切ってから
+            2. 非 Modal GPU は既存通り avoid_nodes・負荷・パワースコア優先
+            3. 複数 Modal 間はパッキング割り当て (ウォーム中優先 -> 空き枠あり -> 少ない方へ詰める)
+            """
+            if getattr(node, "is_modal", False):
+                burst_rank = is_modal_burst(node)
+                warm_rank = 0 if getattr(node, "is_warm", False) else 1
+                has_free_slot = 0 if node.active_count < node.max_concurrent else 1
+                return (burst_rank, warm_rank, has_free_slot, node.active_count, node.priority, node.id)
+            score = latency_profiler.get_or_create(node, engine_name=self.engine_name).gpu_power_score
+            score_key = int(-score * 100) if (is_longest_chunk or text_len >= long_threshold) else int(score * 100)
+            return (0, is_avoided(node), node.active_count, score_key, node.priority, f"{node.last_latency_ms:012.2f}_{node.id}")
+
+        gpu_sort_key = modal_pack_key
 
         cpu_sort_key = lambda n: (is_avoided(n), n.active_count, n.priority, n.last_latency_ms)
 
@@ -1067,9 +1097,28 @@ class TTSNodePool:
         buckets["cpu_ram"].sort(key=cpu_sort_key)
         buckets["cpu_ssd"].sort(key=cpu_sort_key)
 
+        has_non_modal_idle_gpu = any(
+            n.has_gpu and not getattr(n, "is_modal", False) and n.active_count < n.max_concurrent
+            for n in available
+        )
+        has_modal_burst = any(
+            getattr(n, "is_modal", False) and getattr(n, "routing_mode", "burst_only") == "burst_only"
+            for n in available
+        )
+
         ordered_nodes: List[TTSNode] = []
         for tier_key in current_order:
             ordered_nodes.extend(buckets.get(tier_key, []))
+
+        # 自宅 GPU が全ビジー/停止中で burst_only Modal が利用可能なら、
+        # 満杯ビジーな自宅 GPU や自宅 CPU より空いている Modal を優先する
+        # (ただし自宅 GPU に空きがある間は burst_only Modal は自宅 GPU の後ろのまま $0 維持)
+        if has_modal_burst and not has_non_modal_idle_gpu:
+            modal_gpu = [n for n in ordered_nodes if getattr(n, "is_modal", False)]
+            non_modal_busy_gpu = [n for n in ordered_nodes if n.has_gpu and not getattr(n, "is_modal", False)]
+            non_modal_cpu = [n for n in ordered_nodes if not n.has_gpu and not getattr(n, "is_modal", False)]
+            modal_gpu.sort(key=modal_pack_key)
+            ordered_nodes = modal_gpu + non_modal_busy_gpu + non_modal_cpu
         return ordered_nodes
 
     def estimate_node_ms(self, node: TTSNode, text_len: int) -> float:
@@ -1097,12 +1146,50 @@ class TTSNodePool:
         text_len: int,
         model_name: Optional[str] = None,
     ) -> Optional[TTSNode]:
-        """完了予測最短ノードを選定する (空き GPU がある場合はアイドル CPU より必ず GPU 群を優先)"""
+        """完了予測最短ノードを選定する (空き自宅GPU優先ガード & burst_only Modal 保護 + パッキング)"""
         cands = self._earliest_finish_candidates(available, model_name)
         if not cands:
             return None
-        # 空き GPU が 1 台以上存在するなら、アイドル CPU ノードには絶対に負けないよう GPU 群から最短を選ぶ
-        # (全 GPU がビジーで待ち行列 pending_est_ms が長い高負荷時のみ、従来通り CPU との ETA 比較を許可)
+
+        def _is_burst_modal(node: TTSNode) -> bool:
+            return bool(getattr(node, "is_modal", False) and getattr(node, "routing_mode", "burst_only") == "burst_only")
+
+        # 1. 空きの非 Modal GPU（または primary_gpu Modal）が 1 台以上存在するなら最優先 (burst_only Modal は起こさない)
+        idle_preferred_gpus = [
+            n for n in cands
+            if n.has_gpu
+            and not _is_burst_modal(n)
+            and n.active_count == 0
+            and n.pending_est_ms <= 0.0
+            and not n.semaphore.locked()
+        ]
+        if idle_preferred_gpus:
+            return min(idle_preferred_gpus, key=lambda n: (self.predict_eta_ms(n, text_len), n.priority))
+
+        # 2. 空き自宅 GPU が無いとき、利用可能な Modal 群があるなら自宅 CPU より Modal をパッキング優先消費
+        available_modals = [
+            n for n in cands
+            if getattr(n, "is_modal", False) and not n.semaphore.locked()
+        ]
+        # もし自宅 GPU がビジーだが非 Modal GPU の枠がまだ残っている場合はそちらを先に評価
+        other_free_gpus = [
+            n for n in cands
+            if n.has_gpu and not _is_burst_modal(n) and not n.semaphore.locked()
+        ]
+        if other_free_gpus:
+            return min(other_free_gpus, key=lambda n: (self.predict_eta_ms(n, text_len), n.priority))
+        if available_modals:
+            return min(
+                available_modals,
+                key=lambda n: (
+                    0 if getattr(n, "is_warm", False) else 1,
+                    n.active_count,
+                    n.priority,
+                    n.id,
+                ),
+            )
+
+        # 3. 従来の全候補 ETA 比較 (burst_only Modal しかない/全ビジー時は自宅 GPU 群を優先)
         idle_gpus = [
             n for n in cands
             if n.has_gpu and n.active_count == 0 and n.pending_est_ms <= 0.0 and not n.semaphore.locked()

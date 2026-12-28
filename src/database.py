@@ -727,6 +727,79 @@ class Database:
             """)
             await db.execute("CREATE INDEX IF NOT EXISTS idx_guild_webhooks_guild ON guild_webhooks(guild_id);")
 
+            # Modal サーバーレス GPU ワーカー管理 (API/Proxyトークンは AES-256-GCM 暗号化保存)
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS modal_workers (
+                    worker_id TEXT PRIMARY KEY,
+                    discord_user_id INTEGER NOT NULL,
+                    owner_name TEXT NOT NULL DEFAULT '',
+                    label TEXT NOT NULL DEFAULT '',
+                    is_admin_worker INTEGER NOT NULL DEFAULT 0,
+                    token_id_enc TEXT NOT NULL DEFAULT '',
+                    token_secret_enc TEXT NOT NULL DEFAULT '',
+                    token_id_masked TEXT NOT NULL DEFAULT '',
+                    proxy_token_id TEXT NOT NULL DEFAULT '',
+                    proxy_key_enc TEXT NOT NULL DEFAULT '',
+                    proxy_secret_enc TEXT NOT NULL DEFAULT '',
+                    workspace_name TEXT NOT NULL DEFAULT '',
+                    app_name TEXT NOT NULL DEFAULT '',
+                    volume_name TEXT NOT NULL DEFAULT '',
+                    endpoint_url TEXT NOT NULL DEFAULT '',
+                    engines_json TEXT NOT NULL DEFAULT '["voicevox","coeiroink"]',
+                    coeiroink_sync_mode TEXT NOT NULL DEFAULT 'all',
+                    synced_models_json TEXT NOT NULL DEFAULT '[]',
+                    gpu_type TEXT NOT NULL DEFAULT 'T4',
+                    scaledown_seconds INTEGER NOT NULL DEFAULT 90,
+                    max_containers INTEGER NOT NULL DEFAULT 1,
+                    routing_mode TEXT NOT NULL DEFAULT 'burst_only',
+                    monthly_budget_usd REAL NOT NULL DEFAULT 28.0,
+                    auto_resume_monthly INTEGER NOT NULL DEFAULT 1,
+                    exclusive_guild_id TEXT DEFAULT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    status TEXT NOT NULL DEFAULT 'registered',
+                    last_error TEXT NOT NULL DEFAULT '',
+                    last_deploy_log TEXT NOT NULL DEFAULT '',
+                    last_deployed_at TIMESTAMP,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            await db.execute("CREATE INDEX IF NOT EXISTS idx_modal_workers_owner ON modal_workers(discord_user_id);")
+
+            # Modal 月間推定稼働秒数・消費コスト集計 (UTC YYYY-MM)
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS modal_usage_monthly (
+                    worker_id TEXT NOT NULL,
+                    year_month TEXT NOT NULL,
+                    est_gpu_seconds REAL NOT NULL DEFAULT 0.0,
+                    est_cost_usd REAL NOT NULL DEFAULT 0.0,
+                    request_count INTEGER NOT NULL DEFAULT 0,
+                    synth_ms_total REAL NOT NULL DEFAULT 0.0,
+                    budget_paused INTEGER NOT NULL DEFAULT 0,
+                    budget_paused_at TIMESTAMP,
+                    api_metered_cost_usd REAL DEFAULT NULL,
+                    api_billed_cost_usd REAL DEFAULT NULL,
+                    api_credits_usd REAL DEFAULT NULL,
+                    api_synced_at TIMESTAMP DEFAULT NULL,
+                    est_delta_since_sync_usd REAL NOT NULL DEFAULT 0.0,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (worker_id, year_month)
+                )
+            """)
+            # 既存 modal_usage_monthly テーブル向けマイグレーション
+            async with db.execute("PRAGMA table_info(modal_usage_monthly)") as cur:
+                mu_cols = {row[1] for row in await cur.fetchall()}
+            for col_name, col_def in (
+                ("api_metered_cost_usd", "REAL DEFAULT NULL"),
+                ("api_billed_cost_usd", "REAL DEFAULT NULL"),
+                ("api_credits_usd", "REAL DEFAULT NULL"),
+                ("api_synced_at", "TIMESTAMP DEFAULT NULL"),
+                ("est_delta_since_sync_usd", "REAL NOT NULL DEFAULT 0.0"),
+            ):
+                if col_name not in mu_cols:
+                    await db.execute(f"ALTER TABLE modal_usage_monthly ADD COLUMN {col_name} {col_def}")
+                    logger.info(f"Migrated modal_usage_monthly: added {col_name} column")
+
             # 10. スキーママイグレーション管理テーブル
             await db.execute("""
                 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -3830,6 +3903,521 @@ class Database:
             async with db.execute(query, (int(active_days), int(limit))) as cur:
                 rows = await cur.fetchall()
                 return [r[0] for r in rows if r[0]]
+
+    # --- Modal サーバーレス GPU ワーカー管理 ---
+
+    _MODAL_ALLOWED_UPDATE_FIELDS = frozenset({
+        "label",
+        "owner_name",
+        "is_admin_worker",
+        "token_id_enc",
+        "token_secret_enc",
+        "token_id_masked",
+        "proxy_token_id",
+        "proxy_key_enc",
+        "proxy_secret_enc",
+        "workspace_name",
+        "app_name",
+        "volume_name",
+        "endpoint_url",
+        "engines_json",
+        "coeiroink_sync_mode",
+        "synced_models_json",
+        "gpu_type",
+        "scaledown_seconds",
+        "max_containers",
+        "routing_mode",
+        "monthly_budget_usd",
+        "auto_resume_monthly",
+        "exclusive_guild_id",
+        "enabled",
+        "status",
+        "last_error",
+        "last_deploy_log",
+        "last_deployed_at",
+    })
+
+    @staticmethod
+    def mask_modal_token_id(token_id: str) -> str:
+        """Modal Token ID をマスク表現へ変換 (例: ak-8o****G4iF)"""
+        raw = str(token_id or "").strip()
+        if len(raw) <= 8:
+            return "****"
+        return f"{raw[:5]}****{raw[-4:]}"
+
+    @staticmethod
+    def _current_modal_year_month() -> str:
+        from datetime import timezone
+        return datetime.now(timezone.utc).strftime("%Y-%m")
+
+    @classmethod
+    def _deserialize_modal_worker_row(cls, row_dict: Dict[str, Any], include_secrets: bool = False) -> Dict[str, Any]:
+        """modal_workers の行辞書を整形 (include_secrets=False では平文・暗号文ともに一切含めない)"""
+        try:
+            engines = json.loads(row_dict.get("engines_json") or '["voicevox","coeiroink"]')
+            if not isinstance(engines, list):
+                engines = ["voicevox", "coeiroink"]
+        except Exception:
+            engines = ["voicevox", "coeiroink"]
+        try:
+            synced_models = json.loads(row_dict.get("synced_models_json") or "[]")
+            if not isinstance(synced_models, list):
+                synced_models = []
+        except Exception:
+            synced_models = []
+
+        out: Dict[str, Any] = {
+            "worker_id": str(row_dict.get("worker_id") or ""),
+            "discord_user_id": int(row_dict.get("discord_user_id") or 0),
+            "owner_name": str(row_dict.get("owner_name") or ""),
+            "label": str(row_dict.get("label") or ""),
+            "is_admin_worker": bool(row_dict.get("is_admin_worker")),
+            "token_id_masked": str(row_dict.get("token_id_masked") or ""),
+            "has_proxy_token": bool(row_dict.get("proxy_token_id") and row_dict.get("proxy_key_enc") and row_dict.get("proxy_secret_enc")),
+            "workspace_name": str(row_dict.get("workspace_name") or ""),
+            "app_name": str(row_dict.get("app_name") or ""),
+            "volume_name": str(row_dict.get("volume_name") or ""),
+            "endpoint_url": str(row_dict.get("endpoint_url") or ""),
+            "engines": [str(e).lower() for e in engines],
+            "coeiroink_sync_mode": str(row_dict.get("coeiroink_sync_mode") or "all"),
+            "synced_models": [str(m) for m in synced_models],
+            "gpu_type": str(row_dict.get("gpu_type") or "T4"),
+            "scaledown_seconds": int(row_dict.get("scaledown_seconds") or 90),
+            "max_containers": int(row_dict.get("max_containers") or 1),
+            "routing_mode": str(row_dict.get("routing_mode") or "burst_only"),
+            "monthly_budget_usd": float(row_dict.get("monthly_budget_usd") or 28.0),
+            "auto_resume_monthly": bool(row_dict.get("auto_resume_monthly", 1)),
+            "exclusive_guild_id": str(row_dict["exclusive_guild_id"]) if row_dict.get("exclusive_guild_id") else None,
+            "enabled": bool(row_dict.get("enabled", 1)),
+            "status": str(row_dict.get("status") or "registered"),
+            "last_error": str(row_dict.get("last_error") or ""),
+            "last_deploy_log": str(row_dict.get("last_deploy_log") or ""),
+            "last_deployed_at": row_dict.get("last_deployed_at"),
+            "created_at": row_dict.get("created_at"),
+            "updated_at": row_dict.get("updated_at"),
+            "est_gpu_seconds": float(row_dict.get("est_gpu_seconds") or 0.0),
+            "est_cost_usd": float(row_dict.get("est_cost_usd") or 0.0),
+            "api_metered_cost_usd": float(row_dict["api_metered_cost_usd"]) if row_dict.get("api_metered_cost_usd") is not None else None,
+            "api_billed_cost_usd": float(row_dict["api_billed_cost_usd"]) if row_dict.get("api_billed_cost_usd") is not None else None,
+            "api_credits_usd": float(row_dict["api_credits_usd"]) if row_dict.get("api_credits_usd") is not None else None,
+            "api_synced_at": row_dict.get("api_synced_at"),
+            "est_delta_since_sync_usd": float(row_dict.get("est_delta_since_sync_usd") or 0.0),
+            "effective_cost_usd": (
+                float(row_dict["api_metered_cost_usd"]) + float(row_dict.get("est_delta_since_sync_usd") or 0.0)
+                if row_dict.get("api_metered_cost_usd") is not None
+                else float(row_dict.get("est_cost_usd") or 0.0)
+            ),
+            "billing_source": "api_hybrid" if row_dict.get("api_metered_cost_usd") is not None else "estimated",
+            "request_count": int(row_dict.get("request_count") or 0),
+            "synth_ms_total": float(row_dict.get("synth_ms_total") or 0.0),
+            "usage_budget_paused": bool(row_dict.get("usage_budget_paused") or 0),
+            "usage_year_month": str(row_dict.get("usage_year_month") or cls._current_modal_year_month()),
+        }
+        if include_secrets:
+            out["proxy_token_id"] = str(row_dict.get("proxy_token_id") or "")
+            out["token_id"] = decrypt_credential(str(row_dict.get("token_id_enc") or ""))
+            out["token_secret"] = decrypt_credential(str(row_dict.get("token_secret_enc") or ""))
+            out["proxy_key"] = decrypt_credential(str(row_dict.get("proxy_key_enc") or ""))
+            out["proxy_secret"] = decrypt_credential(str(row_dict.get("proxy_secret_enc") or ""))
+        return out
+
+    async def create_modal_worker(
+        self,
+        discord_user_id: int,
+        owner_name: str,
+        label: str,
+        token_id: str,
+        token_secret: str,
+        *,
+        is_admin_worker: bool = False,
+        workspace_name: str = "",
+        engines: Optional[List[str]] = None,
+        coeiroink_sync_mode: str = "all",
+        gpu_type: str = "T4",
+        scaledown_seconds: int = 90,
+        max_containers: int = 1,
+        routing_mode: str = "burst_only",
+        monthly_budget_usd: float = 28.0,
+        auto_resume_monthly: bool = True,
+        exclusive_guild_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Modal ワーカーを新規登録 (API トークンは AES-256-GCM で暗号化保存)"""
+        short = secrets.token_hex(6)
+        worker_id = f"mw_{short}"
+        app_name = f"ttsbot-modal-{short}"
+        volume_name = f"ttsbot-ci-{short}"
+        eff_engines = list(engines) if engines else ["voicevox", "coeiroink"]
+        ex_gid = str(exclusive_guild_id).strip() if exclusive_guild_id else None
+        async with self.get_connection() as db:
+            await db.execute(
+                """
+                INSERT INTO modal_workers (
+                    worker_id, discord_user_id, owner_name, label, is_admin_worker,
+                    token_id_enc, token_secret_enc, token_id_masked,
+                    workspace_name, app_name, volume_name,
+                    engines_json, coeiroink_sync_mode, gpu_type,
+                    scaledown_seconds, max_containers, routing_mode,
+                    monthly_budget_usd, auto_resume_monthly, exclusive_guild_id,
+                    enabled, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'registered')
+                """,
+                (
+                    worker_id,
+                    int(discord_user_id),
+                    str(owner_name)[:100],
+                    str(label or app_name)[:80],
+                    1 if is_admin_worker else 0,
+                    encrypt_credential(str(token_id).strip()),
+                    encrypt_credential(str(token_secret).strip()),
+                    self.mask_modal_token_id(token_id),
+                    str(workspace_name)[:80],
+                    app_name,
+                    volume_name,
+                    json.dumps(eff_engines),
+                    str(coeiroink_sync_mode),
+                    str(gpu_type).upper(),
+                    max(20, min(300, int(scaledown_seconds))),
+                    max(1, min(3, int(max_containers))),
+                    str(routing_mode),
+                    max(1.0, min(500.0, float(monthly_budget_usd))),
+                    1 if auto_resume_monthly else 0,
+                    ex_gid,
+                ),
+            )
+            await db.commit()
+        created = await self.get_modal_worker(worker_id, include_secrets=False)
+        return created or {"worker_id": worker_id, "app_name": app_name, "volume_name": volume_name}
+
+    async def get_modal_worker(
+        self,
+        worker_id: str,
+        include_secrets: bool = False,
+        year_month: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """指定 worker_id の Modal ワーカー情報 (当月利用集計付き) を取得"""
+        ym = year_month or self._current_modal_year_month()
+        async with self.get_connection() as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                """
+                SELECT w.*,
+                       COALESCE(u.est_gpu_seconds, 0.0) AS est_gpu_seconds,
+                       COALESCE(u.est_cost_usd, 0.0) AS est_cost_usd,
+                       u.api_metered_cost_usd AS api_metered_cost_usd,
+                       u.api_billed_cost_usd AS api_billed_cost_usd,
+                       u.api_credits_usd AS api_credits_usd,
+                       u.api_synced_at AS api_synced_at,
+                       COALESCE(u.est_delta_since_sync_usd, 0.0) AS est_delta_since_sync_usd,
+                       COALESCE(u.request_count, 0) AS request_count,
+                       COALESCE(u.synth_ms_total, 0.0) AS synth_ms_total,
+                       COALESCE(u.budget_paused, 0) AS usage_budget_paused,
+                       ? AS usage_year_month
+                FROM modal_workers w
+                LEFT JOIN modal_usage_monthly u
+                  ON u.worker_id = w.worker_id AND u.year_month = ?
+                WHERE w.worker_id = ?
+                """,
+                (ym, ym, str(worker_id)),
+            ) as cur:
+                row = await cur.fetchone()
+        if not row:
+            return None
+        return self._deserialize_modal_worker_row(dict(row), include_secrets=include_secrets)
+
+    async def list_modal_workers(
+        self,
+        discord_user_id: Optional[int] = None,
+        include_secrets: bool = False,
+        year_month: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Modal ワーカー一覧 (discord_user_id 指定時は本人分のみ) を取得"""
+        ym = year_month or self._current_modal_year_month()
+        sql = """
+            SELECT w.*,
+                   COALESCE(u.est_gpu_seconds, 0.0) AS est_gpu_seconds,
+                   COALESCE(u.est_cost_usd, 0.0) AS est_cost_usd,
+                   u.api_metered_cost_usd AS api_metered_cost_usd,
+                   u.api_billed_cost_usd AS api_billed_cost_usd,
+                   u.api_credits_usd AS api_credits_usd,
+                   u.api_synced_at AS api_synced_at,
+                   COALESCE(u.est_delta_since_sync_usd, 0.0) AS est_delta_since_sync_usd,
+                   COALESCE(u.request_count, 0) AS request_count,
+                   COALESCE(u.synth_ms_total, 0.0) AS synth_ms_total,
+                   COALESCE(u.budget_paused, 0) AS usage_budget_paused,
+                   ? AS usage_year_month
+            FROM modal_workers w
+            LEFT JOIN modal_usage_monthly u
+              ON u.worker_id = w.worker_id AND u.year_month = ?
+        """
+        args: List[Any] = [ym, ym]
+        if discord_user_id is not None:
+            sql += " WHERE w.discord_user_id = ?"
+            args.append(int(discord_user_id))
+        sql += " ORDER BY w.is_admin_worker DESC, w.created_at ASC"
+        async with self.get_connection() as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(sql, tuple(args)) as cur:
+                rows = await cur.fetchall()
+        return [self._deserialize_modal_worker_row(dict(r), include_secrets=include_secrets) for r in rows]
+
+    async def update_modal_worker(
+        self,
+        worker_id: str,
+        updates: Dict[str, Any],
+        discord_user_id: Optional[int] = None,
+    ) -> bool:
+        """Modal ワーカーの設定・状態をホワイトリスト制御で更新 (平文シークレットは自動暗号化)"""
+        if not updates:
+            return False
+        prepared: Dict[str, Any] = {}
+        for k, v in updates.items():
+            if k == "token_id" and v is not None:
+                raw_tid = str(v).strip()
+                prepared["token_id_enc"] = encrypt_credential(raw_tid)
+                prepared["token_id_masked"] = self.mask_modal_token_id(raw_tid)
+            elif k == "token_secret" and v is not None:
+                prepared["token_secret_enc"] = encrypt_credential(str(v).strip())
+            elif k == "proxy_key" and v is not None:
+                prepared["proxy_key_enc"] = encrypt_credential(str(v).strip()) if str(v).strip() else ""
+            elif k == "proxy_secret" and v is not None:
+                prepared["proxy_secret_enc"] = encrypt_credential(str(v).strip()) if str(v).strip() else ""
+            elif k == "engines" and isinstance(v, list):
+                prepared["engines_json"] = json.dumps([str(e).lower() for e in v])
+            elif k == "synced_models" and isinstance(v, list):
+                prepared["synced_models_json"] = json.dumps([str(m) for m in v])
+            elif k == "enabled":
+                prepared["enabled"] = 1 if v else 0
+            elif k == "auto_resume_monthly":
+                prepared["auto_resume_monthly"] = 1 if v else 0
+            elif k == "is_admin_worker":
+                prepared["is_admin_worker"] = 1 if v else 0
+            elif k in self._MODAL_ALLOWED_UPDATE_FIELDS:
+                prepared[k] = v
+
+        if not prepared:
+            return False
+
+        # カラム名は _MODAL_ALLOWED_UPDATE_FIELDS ホワイトリスト通過済みのみ (SQLi ゼロ)
+        set_clauses = [f"{col} = ?" for col in prepared.keys()]
+        set_clauses.append("updated_at = CURRENT_TIMESTAMP")
+        args: List[Any] = list(prepared.values())
+        sql = f"UPDATE modal_workers SET {', '.join(set_clauses)} WHERE worker_id = ?"
+        args.append(str(worker_id))
+        if discord_user_id is not None:
+            sql += " AND discord_user_id = ?"
+            args.append(int(discord_user_id))
+
+        async with self.get_connection() as db:
+            cur = await db.execute(sql, tuple(args))
+            await db.commit()
+            return (cur.rowcount or 0) > 0
+
+    async def delete_modal_worker(
+        self,
+        worker_id: str,
+        discord_user_id: Optional[int] = None,
+    ) -> bool:
+        """Modal ワーカーと関連する月間集計データを完全削除"""
+        async with self.get_connection() as db:
+            if discord_user_id is not None:
+                cur = await db.execute(
+                    "DELETE FROM modal_workers WHERE worker_id = ? AND discord_user_id = ?",
+                    (str(worker_id), int(discord_user_id)),
+                )
+            else:
+                cur = await db.execute(
+                    "DELETE FROM modal_workers WHERE worker_id = ?",
+                    (str(worker_id),),
+                )
+            deleted = (cur.rowcount or 0) > 0
+            if deleted:
+                await db.execute("DELETE FROM modal_usage_monthly WHERE worker_id = ?", (str(worker_id),))
+            await db.commit()
+            return deleted
+
+    async def record_modal_usage(
+        self,
+        worker_id: str,
+        year_month: str,
+        delta_gpu_seconds: float,
+        delta_cost_usd: float,
+        synth_ms: float,
+    ) -> Dict[str, Any]:
+        """月間推定稼働秒数・ドル消費額 (および公式API同期後の増分) を原子的に加算し、最新値を返す"""
+        d_sec = max(0.0, float(delta_gpu_seconds))
+        d_cost = max(0.0, float(delta_cost_usd))
+        d_ms = max(0.0, float(synth_ms))
+        req_inc = 1 if d_ms > 0.0 else 0
+        async with self.get_connection() as db:
+            await db.execute(
+                """
+                INSERT INTO modal_usage_monthly (
+                    worker_id, year_month, est_gpu_seconds, est_cost_usd,
+                    est_delta_since_sync_usd, request_count, synth_ms_total,
+                    budget_paused, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, CURRENT_TIMESTAMP)
+                ON CONFLICT(worker_id, year_month) DO UPDATE SET
+                    est_gpu_seconds = est_gpu_seconds + excluded.est_gpu_seconds,
+                    est_cost_usd = est_cost_usd + excluded.est_cost_usd,
+                    est_delta_since_sync_usd = est_delta_since_sync_usd + excluded.est_delta_since_sync_usd,
+                    request_count = request_count + excluded.request_count,
+                    synth_ms_total = synth_ms_total + excluded.synth_ms_total,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (str(worker_id), str(year_month), d_sec, d_cost, d_cost, req_inc, d_ms),
+            )
+            await db.commit()
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                "SELECT est_gpu_seconds, est_cost_usd, api_metered_cost_usd, "
+                "est_delta_since_sync_usd, request_count, budget_paused "
+                "FROM modal_usage_monthly WHERE worker_id = ? AND year_month = ?",
+                (str(worker_id), str(year_month)),
+            ) as cur:
+                row = await cur.fetchone()
+        if not row:
+            return {
+                "est_gpu_seconds": d_sec,
+                "est_cost_usd": d_cost,
+                "api_metered_cost_usd": None,
+                "est_delta_since_sync_usd": d_cost,
+                "effective_cost_usd": d_cost,
+                "request_count": req_inc,
+                "budget_paused": 0,
+            }
+        out = dict(row)
+        if out.get("api_metered_cost_usd") is not None:
+            out["effective_cost_usd"] = float(out["api_metered_cost_usd"]) + float(out.get("est_delta_since_sync_usd") or 0.0)
+        else:
+            out["effective_cost_usd"] = float(out.get("est_cost_usd") or 0.0)
+        return out
+
+    async def sync_modal_billing_summary(
+        self,
+        worker_id: str,
+        year_month: str,
+        metered_cost_usd: float,
+        billed_cost_usd: float,
+        credits_usd: float,
+        *,
+        idle_reset: bool = False,
+    ) -> Dict[str, Any]:
+        """Modal 公式 billing summary の実消費額を反映し、ラグ保護付きで同期後増分を補正する"""
+        new_metered = max(0.0, float(metered_cost_usd))
+        new_billed = max(0.0, float(billed_cost_usd))
+        new_credits = max(0.0, float(credits_usd))
+        async with self.get_connection() as db:
+            async with db.execute(
+                "SELECT api_metered_cost_usd, est_delta_since_sync_usd FROM modal_usage_monthly "
+                "WHERE worker_id = ? AND year_month = ?",
+                (str(worker_id), str(year_month)),
+            ) as cur:
+                row = await cur.fetchone()
+            old_metered = float(row[0]) if (row and row[0] is not None) else None
+            old_delta = float(row[1]) if (row and row[1] is not None) else 0.0
+
+            if old_metered is None or idle_reset:
+                new_delta = 0.0
+            else:
+                metered_inc = max(0.0, new_metered - old_metered)
+                new_delta = max(0.0, old_delta - metered_inc)
+
+            await db.execute(
+                """
+                INSERT INTO modal_usage_monthly (
+                    worker_id, year_month, api_metered_cost_usd, api_billed_cost_usd,
+                    api_credits_usd, api_synced_at, est_delta_since_sync_usd,
+                    budget_paused, updated_at
+                ) VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?, 0, CURRENT_TIMESTAMP)
+                ON CONFLICT(worker_id, year_month) DO UPDATE SET
+                    api_metered_cost_usd = excluded.api_metered_cost_usd,
+                    api_billed_cost_usd = excluded.api_billed_cost_usd,
+                    api_credits_usd = excluded.api_credits_usd,
+                    api_synced_at = CURRENT_TIMESTAMP,
+                    est_delta_since_sync_usd = excluded.est_delta_since_sync_usd,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (str(worker_id), str(year_month), new_metered, new_billed, new_credits, new_delta),
+            )
+            await db.commit()
+            async with db.execute(
+                "SELECT api_synced_at FROM modal_usage_monthly WHERE worker_id = ? AND year_month = ?",
+                (str(worker_id), str(year_month)),
+            ) as cur:
+                ts_row = await cur.fetchone()
+        return {
+            "api_metered_cost_usd": new_metered,
+            "api_billed_cost_usd": new_billed,
+            "api_credits_usd": new_credits,
+            "est_delta_since_sync_usd": new_delta,
+            "effective_cost_usd": new_metered + new_delta,
+            "api_synced_at": ts_row[0] if ts_row else None,
+            "billing_source": "api_hybrid",
+        }
+
+    async def mark_modal_budget_paused(self, worker_id: str, year_month: str) -> None:
+        """予算上限到達による一時停止を DB に記録"""
+        async with self.get_connection() as db:
+            await db.execute(
+                "UPDATE modal_workers SET status = 'budget_paused', updated_at = CURRENT_TIMESTAMP WHERE worker_id = ?",
+                (str(worker_id),),
+            )
+            await db.execute(
+                """
+                INSERT INTO modal_usage_monthly (worker_id, year_month, budget_paused, budget_paused_at, updated_at)
+                VALUES (?, ?, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                ON CONFLICT(worker_id, year_month) DO UPDATE SET
+                    budget_paused = 1,
+                    budget_paused_at = CURRENT_TIMESTAMP,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (str(worker_id), str(year_month)),
+            )
+            await db.commit()
+
+    async def resume_monthly_budget_paused_modal_workers(self, current_year_month: str) -> List[str]:
+        """翌月 UTC 切替後などで当月推定消費額が予算未満の自動復帰対象ワーカーを deployed に戻す"""
+        ym = str(current_year_month)
+        async with self.get_connection() as db:
+            async with db.execute(
+                """
+                SELECT w.worker_id
+                FROM modal_workers w
+                LEFT JOIN modal_usage_monthly u
+                  ON u.worker_id = w.worker_id AND u.year_month = ?
+                WHERE w.status = 'budget_paused'
+                  AND w.auto_resume_monthly = 1
+                  AND w.enabled = 1
+                  AND w.endpoint_url != ''
+                  AND COALESCE(u.api_metered_cost_usd + u.est_delta_since_sync_usd, u.est_cost_usd, 0.0) < w.monthly_budget_usd
+                """,
+                (ym,),
+            ) as cur:
+                rows = await cur.fetchall()
+            resumed_ids = [str(r[0]) for r in rows if r and r[0]]
+            if resumed_ids:
+                placeholders = ",".join("?" for _ in resumed_ids)
+                await db.execute(
+                    f"UPDATE modal_workers SET status = 'deployed', updated_at = CURRENT_TIMESTAMP WHERE worker_id IN ({placeholders})",
+                    tuple(resumed_ids),
+                )
+                await db.commit()
+            return resumed_ids
+
+    async def recover_interrupted_modal_deployments(self) -> int:
+        """プロセス再起動時に中断した deploying / syncing_models レコードを error 状態へ安全復旧"""
+        msg = "サーバー再起動により処理が中断されました。再度「デプロイ」または「モデル同期」を実行してください。"
+        async with self.get_connection() as db:
+            cur = await db.execute(
+                """
+                UPDATE modal_workers
+                SET status = 'error', last_error = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE status IN ('deploying', 'syncing_models')
+                """,
+                (msg,),
+            )
+            await db.commit()
+            return cur.rowcount or 0
 
 
 

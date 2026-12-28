@@ -86,6 +86,8 @@ class TTSManager:
         self.sharevox_pool = TTSNodePool("sharevox", getattr(config, "sharevox_nodes", []))
         self.coeiroink_pool = TTSNodePool("coeiroink", getattr(config, "coeiroink_nodes", []))
         self.ws_worker_nodes: Dict[str, Any] = {}
+        self.modal_worker_nodes: Dict[str, Any] = {}
+        self._last_modal_year_month: str = ""
 
         # 各TTSクライアントの初期化
         self.azure_client = AzureTTSClient(
@@ -507,6 +509,12 @@ class TTSManager:
             except Exception:
                 pass
         self.ws_worker_nodes.clear()
+        for m_node in list(self.modal_worker_nodes.values()):
+            try:
+                await m_node.close()
+            except Exception:
+                pass
+        self.modal_worker_nodes.clear()
         for pool in (self.voicevox_pool, self.sharevox_pool, self.coeiroink_pool):
             if pool and hasattr(pool, "close"):
                 try:
@@ -543,9 +551,44 @@ class TTSManager:
                 pass
             logger.info(f"🔌 [TTSManager] WS Worker '{node_id}' unregistered from pools.")
 
+    def register_modal_worker_node(self, modal_node: Any):
+        """Modal サーバーレス GPU ワーカーノードを対応プールへ動的配備"""
+        worker_id = str(getattr(modal_node, "worker_id", modal_node.id))
+        old = self.modal_worker_nodes.get(worker_id)
+        if old is not None and old is not modal_node:
+            self.unregister_modal_worker_node(worker_id)
+        self.modal_worker_nodes[worker_id] = modal_node
+        pool_map = {
+            "voicevox": self.voicevox_pool,
+            "coeiroink": self.coeiroink_pool,
+            "sharevox": self.sharevox_pool,
+        }
+        for eng in getattr(modal_node, "supported_engines", []):
+            pool = pool_map.get(str(eng).lower())
+            if pool:
+                pool.add_node(modal_node)
+        logger.info(
+            f"☁️ [TTSManager] Modal Worker '{worker_id}' ({modal_node.label}) registered for engines: "
+            f"{modal_node.supported_engines}"
+        )
+
+    def unregister_modal_worker_node(self, worker_id: str):
+        """Modal サーバーレス GPU ワーカーノードを全プールから安全に離脱"""
+        modal_node = self.modal_worker_nodes.pop(str(worker_id), None)
+        if modal_node:
+            for pool in (self.voicevox_pool, self.coeiroink_pool, self.sharevox_pool):
+                pool.remove_node(modal_node.id)
+            try:
+                safe_create_task(modal_node.close(), name=f"close_modal_worker_{worker_id}")
+            except Exception:
+                pass
+            logger.info(f"🔌 [TTSManager] Modal Worker '{worker_id}' unregistered from pools.")
+
     async def start_heartbeat_monitor(self, interval_sec: float = 30.0):
         """全TTSノードプールおよびボランティアノードの定期ハートビート監視ループ"""
         logger.info("🩺 [TTSManager] Node heartbeat monitor loop started.")
+        from src.tts.modal_node import current_utc_year_month
+        self._last_modal_year_month = current_utc_year_month()
         while True:
             try:
                 await asyncio.sleep(interval_sec)
@@ -564,6 +607,25 @@ class TTSManager:
                 for dead_id in dead_nodes:
                     logger.warning(f"⚠️ [TTSManager] WS Worker '{dead_id}' heartbeat timed out or WS closed. Auto-unregistering.")
                     self.unregister_ws_worker_node(dead_id)
+
+                # 3. Modal 月替わり (UTC 1日 0:00) 自動復帰チェック
+                cur_ym = current_utc_year_month()
+                has_paused = any(getattr(n, "budget_paused", False) for n in self.modal_worker_nodes.values())
+                if cur_ym != self._last_modal_year_month or has_paused:
+                    self._last_modal_year_month = cur_ym
+                    if self.db and hasattr(self.db, "resume_monthly_budget_paused_modal_workers"):
+                        resumed_ids = await self.db.resume_monthly_budget_paused_modal_workers(cur_ym)
+                        for rid in resumed_ids:
+                            m_node = self.modal_worker_nodes.get(rid)
+                            if m_node:
+                                m_node.budget_paused = False
+                                m_node.status = "deployed"
+                                m_node.usage_year_month = cur_ym
+                                m_node.est_cost_usd = 0.0
+                                m_node.est_gpu_seconds = 0.0
+                                m_node.request_count = 0
+                                m_node._billed_until_monotonic = 0.0
+                                logger.info(f"🌅 [Modal] Auto-resumed budget-paused worker '{rid}' for {cur_ym}.")
 
             except asyncio.CancelledError:
                 break
@@ -2262,7 +2324,10 @@ class TTSManager:
         if not pool:
             return
 
-        nodes = [n for n in pool.get_nodes() if n.is_available and not getattr(n, "is_ws", False)]
+        nodes = [
+            n for n in pool.get_nodes()
+            if n.is_available and not getattr(n, "is_ws", False) and not getattr(n, "is_modal", False)
+        ]
         if not nodes:
             return
 

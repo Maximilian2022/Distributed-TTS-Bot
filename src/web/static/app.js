@@ -101,6 +101,7 @@ function triggerTabDataLoad(activeSubOrTab) {
       loadWorkerNodes();
     }
     if (typeof loadTierRouting === "function") loadTierRouting();
+    if (typeof loadModalWorkers === "function") loadModalWorkers("admin");
     startSystemMetricsPolling();
     if (latestMetricsData) {
       setTimeout(() => renderSystemMetricsUI(latestMetricsData), 50);
@@ -158,6 +159,7 @@ function triggerTabDataLoad(activeSubOrTab) {
   if (activeSubOrTab === "volunteer") {
     updateVolunteerOneliner();
     loadVolunteerTokens();
+    if (typeof loadModalWorkers === "function") loadModalWorkers("volunteer");
   }
   if (activeSubOrTab === "help") {
     renderCharacterTermsTable();
@@ -10712,4 +10714,685 @@ document.addEventListener("visibilitychange", () => {
     }
   }
 });
+
+// ==============================================================================
+// Modal サーバーレス GPU ワーカー管理 UI (XSSゼロ: DOM API のみ使用)
+// ==============================================================================
+let _modalPollTimer = null;
+let _modalCurrentScope = "volunteer";
+
+function _modalEl(tag, opts) {
+  const el = document.createElement(tag);
+  if (!opts) return el;
+  if (opts.className) el.className = opts.className;
+  if (opts.text !== undefined) el.textContent = String(opts.text);
+  if (opts.style) el.setAttribute("style", opts.style);
+  if (opts.type) el.setAttribute("type", opts.type);
+  if (opts.title) el.setAttribute("title", opts.title);
+  if (opts.value !== undefined) el.value = String(opts.value);
+  return el;
+}
+
+function _modalStatusMeta(status) {
+  switch (status) {
+    case "deployed": return { text: "稼働可能 (待機中$0)", color: "#2ecc71", bg: "rgba(46,204,113,0.16)" };
+    case "deploying": return { text: "デプロイ中...", color: "#38bdf8", bg: "rgba(56,189,248,0.16)" };
+    case "syncing_models": return { text: "モデル同期中...", color: "#a855f7", bg: "rgba(168,85,247,0.16)" };
+    case "stopped": return { text: "停止中", color: "#94a3b8", bg: "rgba(148,163,184,0.16)" };
+    case "budget_paused": return { text: "予算上限停止", color: "#f59e0b", bg: "rgba(245,158,11,0.18)" };
+    case "error": return { text: "エラー", color: "#ff6b6b", bg: "rgba(255,107,107,0.18)" };
+    default: return { text: "登録済み (未デプロイ)", color: "#cbd5e1", bg: "rgba(203,213,225,0.14)" };
+  }
+}
+
+function _readModalFormPayload() {
+  const label = (document.getElementById("modal-input-label")?.value || "").trim();
+  const tokenId = (document.getElementById("modal-input-token-id")?.value || "").trim();
+  const tokenSecret = (document.getElementById("modal-input-token-secret")?.value || "").trim();
+  const gpuType = document.getElementById("modal-input-gpu")?.value || "T4";
+  const syncMode = document.getElementById("modal-input-sync-mode")?.value || "all";
+  const scaledown = parseInt(document.getElementById("modal-input-scaledown")?.value || "90", 10);
+  const routingMode = document.getElementById("modal-input-routing")?.value || "burst_only";
+  const budget = parseFloat(document.getElementById("modal-input-budget")?.value || "28");
+  const guildId = (document.getElementById("modal-input-guild-id")?.value || "").trim();
+  const autoResume = Boolean(document.getElementById("modal-input-auto-resume")?.checked);
+  const engines = [];
+  if (document.getElementById("modal-eng-voicevox")?.checked) engines.push("voicevox");
+  if (document.getElementById("modal-eng-coeiroink")?.checked) engines.push("coeiroink");
+  if (document.getElementById("modal-eng-sharevox")?.checked) engines.push("sharevox");
+  return {
+    label,
+    token_id: tokenId,
+    token_secret: tokenSecret,
+    gpu_type: gpuType,
+    engines,
+    coeiroink_sync_mode: syncMode,
+    scaledown_seconds: Number.isNaN(scaledown) ? 90 : scaledown,
+    routing_mode: routingMode,
+    monthly_budget_usd: Number.isNaN(budget) ? 28.0 : budget,
+    auto_resume_monthly: autoResume,
+    exclusive_guild_id: guildId || null,
+  };
+}
+
+function _stopModalPolling() {
+  if (_modalPollTimer) {
+    clearInterval(_modalPollTimer);
+    _modalPollTimer = null;
+  }
+}
+
+function _scheduleModalPolling(scope, hasBusy) {
+  _modalCurrentScope = scope;
+  if (!hasBusy) {
+    _stopModalPolling();
+    return;
+  }
+  if (_modalPollTimer) return;
+  _modalPollTimer = setInterval(() => {
+    loadModalWorkers(_modalCurrentScope, true);
+  }, 5000);
+}
+
+function _setModalFeedback(msg, isError) {
+  const fb = document.getElementById("modal-verify-feedback");
+  if (!fb) return;
+  fb.textContent = msg;
+  fb.style.color = isError ? "#ff7878" : "#2ecc71";
+}
+
+async function verifyModalToken() {
+  const btn = document.getElementById("modal-btn-verify");
+  const tid = (document.getElementById("modal-input-token-id")?.value || "").trim();
+  const tsec = (document.getElementById("modal-input-token-secret")?.value || "").trim();
+  if (!tid || !tsec) {
+    _setModalFeedback("Token ID と Token Secret の両方を入力してください。", true);
+    return;
+  }
+  if (btn) btn.disabled = true;
+  _setModalFeedback("Modal へ接続確認中...", false);
+  try {
+    const resp = await fetch("/api/modal/workers/verify", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token_id: tid, token_secret: tsec }),
+    });
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) {
+      _setModalFeedback(data.message || `接続失敗 (HTTP ${resp.status})`, true);
+      showToast(data.message || "Modal 接続テストに失敗しました", "error");
+    } else {
+      const wsInfo = data.workspace ? ` (Workspace: ${data.workspace})` : "";
+      _setModalFeedback(`接続成功${wsInfo}`, false);
+      showToast("Modal アカウントへの接続を確認しました", "success");
+    }
+  } catch (e) {
+    _setModalFeedback(`通信エラー: ${e.message}`, true);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function createModalWorker() {
+  const btn = document.getElementById("modal-btn-create");
+  const payload = _readModalFormPayload();
+  if (!payload.label || !payload.token_id || !payload.token_secret) {
+    _setModalFeedback("表示名・Token ID・Token Secret は必須です。", true);
+    return;
+  }
+  if (payload.engines.length === 0) {
+    _setModalFeedback("少なくとも 1 つのエンジンを選択してください。", true);
+    return;
+  }
+  if (btn) btn.disabled = true;
+  try {
+    const resp = await fetch("/api/modal/workers", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      _setModalFeedback(data.message || `登録失敗 (HTTP ${resp.status})`, true);
+      showToast(data.message || "Modal ワーカー登録に失敗しました", "error");
+      return;
+    }
+    const secInput = document.getElementById("modal-input-token-secret");
+    const idInput = document.getElementById("modal-input-token-id");
+    if (secInput) secInput.value = "";
+    if (idInput) idInput.value = "";
+    _setModalFeedback("登録しました。下の一覧から「デプロイ」を押すと自動構築が始まります。", false);
+    showToast("Modal ワーカーを暗号化登録しました", "success");
+    loadModalWorkers("volunteer");
+  } catch (e) {
+    _setModalFeedback(`通信エラー: ${e.message}`, true);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function _modalPostAction(url, method, okMsg, scope, btn) {
+  if (btn) btn.disabled = true;
+  try {
+    const resp = await fetch(url, { method: method || "POST" });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      showToast(data.message || `操作に失敗しました (HTTP ${resp.status})`, "error");
+      return;
+    }
+    showToast(data.message || okMsg, "success");
+    loadModalWorkers(scope);
+  } catch (e) {
+    showToast(`通信エラー: ${e.message}`, "error");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function _updateModalBudgetAndMode(workerId, patchBody, scope, btn, andRedeploy) {
+  if (btn) btn.disabled = true;
+  try {
+    const resp = await fetch(`/api/modal/workers/${encodeURIComponent(workerId)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patchBody),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      showToast(data.message || `設定更新に失敗しました (HTTP ${resp.status})`, "error");
+      return;
+    }
+    if (andRedeploy) {
+      const dResp = await fetch(`/api/modal/workers/${encodeURIComponent(workerId)}/deploy`, { method: "POST" });
+      const dData = await dResp.json().catch(() => ({}));
+      if (!dResp.ok) {
+        showToast(`設定は保存しましたが再デプロイ開始に失敗しました: ${dData.message || `HTTP ${dResp.status}`}`, "error");
+      } else {
+        showToast("設定を保存し、再デプロイを開始しました", "success");
+      }
+      loadModalWorkers(scope);
+      return;
+    }
+    if (data.needs_redeploy) {
+      showToast("設定を保存しました。エンジン・GPU・待機秒の変更は「🚀 再デプロイ」で反映されます", "success");
+    } else {
+      showToast("Modal ワーカー設定を更新しました", "success");
+    }
+    loadModalWorkers(scope);
+  } catch (e) {
+    showToast(`通信エラー: ${e.message}`, "error");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function _buildModalWorkerCard(w, scope) {
+  const card = _modalEl("div", {
+    style: "background:rgba(0,0,0,0.22);border:1px solid rgba(255,255,255,0.08);border-radius:8px;padding:14px;margin-bottom:10px;"
+  });
+
+  // 上段: タイトル + 状態バッジ
+  const header = _modalEl("div", {
+    style: "display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;"
+  });
+  const titleWrap = _modalEl("div", { style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap;" });
+  titleWrap.appendChild(_modalEl("strong", { text: w.label || w.app_name || w.worker_id, style: "font-size:14px;" }));
+  titleWrap.appendChild(_modalEl("span", {
+    className: "badge",
+    text: `${w.gpu_type || "T4"} / ${(w.engines || []).join("+").toUpperCase()}`,
+    style: "background:rgba(56,189,248,0.16);color:#38bdf8;font-size:11px;padding:2px 7px;"
+  }));
+  if (w.exclusive_guild_id) {
+    titleWrap.appendChild(_modalEl("span", {
+      className: "badge",
+      text: `専用: ${w.exclusive_guild_id}`,
+      style: "background:rgba(168,85,247,0.18);color:#c084fc;font-size:11px;padding:2px 7px;"
+    }));
+  }
+  if (scope === "admin" && w.owner_name) {
+    titleWrap.appendChild(_modalEl("span", {
+      text: `所有者: ${w.owner_name}`,
+      style: "font-size:11px;color:var(--text-dim);"
+    }));
+  }
+  const stMeta = _modalStatusMeta(w.status);
+  const stBadge = _modalEl("span", {
+    className: "badge",
+    text: w.is_warm ? "ウォーム稼働中" : stMeta.text,
+    style: `background:${w.is_warm ? "rgba(34,211,238,0.2)" : stMeta.bg};color:${w.is_warm ? "#22d3ee" : stMeta.color};font-size:11px;padding:3px 8px;font-weight:600;`
+  });
+  header.appendChild(titleWrap);
+  header.appendChild(stBadge);
+  card.appendChild(header);
+
+  // メタ情報
+  const metaLine = _modalEl("div", {
+    style: "font-size:11px;color:var(--text-muted);margin-bottom:8px;display:flex;flex-wrap:wrap;gap:12px;"
+  });
+  metaLine.appendChild(_modalEl("span", { text: `App: ${w.app_name || "-"}` }));
+  metaLine.appendChild(_modalEl("span", { text: `Token: ${w.token_id_masked || "****"}` }));
+  metaLine.appendChild(_modalEl("span", { text: `モード: ${w.routing_mode || "burst_only"}` }));
+  metaLine.appendChild(_modalEl("span", { text: `待機停止: ${w.scaledown_seconds || 90}s` }));
+  if ((w.engines || []).includes("coeiroink")) {
+    metaLine.appendChild(_modalEl("span", { text: `COEIROINK同期: ${w.synced_models_count || 0}モデル (${w.coeiroink_sync_mode || "all"})` }));
+  }
+  card.appendChild(metaLine);
+
+  // 今月の消費メーター (公式 Billing API 実額 + 同期後リアルタイム増分 / 未同期時は推定値)
+  const budget = Math.max(1.0, Number(w.monthly_budget_usd || 28.0));
+  const isApiHybrid = w.billing_source === "api_hybrid" && w.api_metered_cost_usd !== null && w.api_metered_cost_usd !== undefined;
+  const used = Math.max(0.0, Number((isApiHybrid ? w.effective_cost_usd : (w.effective_cost_usd ?? w.est_cost_usd)) || 0.0));
+  const pct = Math.min(100, Math.round((used / budget) * 100));
+  const barColor = pct >= 90 ? "#ff6b6b" : pct >= 70 ? "#f59e0b" : "#06b6d4";
+  const meterWrap = _modalEl("div", { style: "margin-bottom:10px;" });
+  const meterLabel = _modalEl("div", {
+    style: "display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;font-size:11px;margin-bottom:4px;color:var(--text-muted);"
+  });
+  const srcNote = isApiHybrid
+    ? `公式実額同期済・実請求$${Number(w.api_billed_cost_usd || 0).toFixed(2)}`
+    : "推定値";
+  meterLabel.appendChild(_modalEl("span", { text: `今月消費 (${w.usage_year_month || "UTC"} / ${srcNote}): $${used.toFixed(3)} / $${budget.toFixed(2)} (${pct}%)` }));
+  meterLabel.appendChild(_modalEl("span", { text: `推定GPU時間: ${(Number(w.est_gpu_seconds || 0) / 60).toFixed(1)}分 / ${w.request_count || 0}回` }));
+  meterWrap.appendChild(meterLabel);
+  const track = _modalEl("div", {
+    style: "width:100%;height:7px;background:rgba(255,255,255,0.08);border-radius:4px;overflow:hidden;"
+  });
+  track.appendChild(_modalEl("div", {
+    style: `width:${pct}%;height:100%;background:${barColor};transition:width 0.3s ease;`
+  }));
+  meterWrap.appendChild(track);
+  card.appendChild(meterWrap);
+
+  // エラー表示
+  if (w.last_error) {
+    card.appendChild(_modalEl("div", {
+      text: `直近エラー: ${w.last_error}`,
+      style: "font-size:11px;color:#ff8a8a;background:rgba(255,107,107,0.1);border:1px solid rgba(255,107,107,0.3);padding:6px 8px;border-radius:6px;margin-bottom:8px;white-space:pre-wrap;word-break:break-word;"
+    }));
+  }
+
+  // 操作ボタン群
+  const actions = _modalEl("div", { style: "display:flex;gap:8px;flex-wrap:wrap;align-items:center;" });
+  const isBusy = w.status === "deploying" || w.status === "syncing_models";
+
+  const deployBtn = _modalEl("button", {
+    type: "button",
+    className: "btn btn-primary btn-sm",
+    text: w.status === "deployed" ? "🚀 再デプロイ" : "🚀 デプロイ",
+    style: "padding:4px 10px;font-size:11px;"
+  });
+  deployBtn.disabled = isBusy;
+  deployBtn.addEventListener("click", () => {
+    _modalPostAction(`/api/modal/workers/${encodeURIComponent(w.worker_id)}/deploy`, "POST", "デプロイを開始しました", scope, deployBtn);
+  });
+  actions.appendChild(deployBtn);
+
+  if ((w.engines || []).includes("coeiroink")) {
+    const syncBtn = _modalEl("button", {
+      type: "button",
+      className: "btn btn-secondary btn-sm",
+      text: "📦 モデル同期",
+      style: "padding:4px 10px;font-size:11px;"
+    });
+    syncBtn.disabled = isBusy;
+    syncBtn.addEventListener("click", () => {
+      _modalPostAction(`/api/modal/workers/${encodeURIComponent(w.worker_id)}/sync-models`, "POST", "モデル同期を開始しました", scope, syncBtn);
+    });
+    actions.appendChild(syncBtn);
+  }
+
+  const syncBillBtn = _modalEl("button", {
+    type: "button",
+    className: "btn btn-secondary btn-sm",
+    text: "💳 残高同期",
+    style: "padding:4px 10px;font-size:11px;"
+  });
+  syncBillBtn.addEventListener("click", () => {
+    _modalPostAction(`/api/modal/workers/${encodeURIComponent(w.worker_id)}/sync-billing`, "POST", "Modal 公式請求サマリーと同期しました", scope, syncBillBtn);
+  });
+  actions.appendChild(syncBillBtn);
+
+  const stopBtn = _modalEl("button", {
+    type: "button",
+    className: "btn btn-secondary btn-sm",
+    text: "⏹️ 停止",
+    style: "padding:4px 10px;font-size:11px;"
+  });
+  stopBtn.addEventListener("click", () => {
+    _modalPostAction(`/api/modal/workers/${encodeURIComponent(w.worker_id)}/stop`, "POST", "停止しました", scope, stopBtn);
+  });
+  actions.appendChild(stopBtn);
+
+  // インライン 2 段階確認で完全撤去 (native confirm() 不使用)
+  const delBtn = _modalEl("button", {
+    type: "button",
+    className: "btn btn-secondary btn-sm",
+    text: "🗑️ 完全撤去",
+    style: "padding:4px 10px;font-size:11px;color:#ff6b6b;border-color:rgba(255,107,107,0.4);"
+  });
+  let delArmed = false;
+  let delTimer = null;
+  delBtn.addEventListener("click", () => {
+    if (!delArmed) {
+      delArmed = true;
+      delBtn.textContent = "⚠️ もう一度押して削除";
+      delBtn.style.background = "rgba(255,107,107,0.22)";
+      delTimer = setTimeout(() => {
+        delArmed = false;
+        delBtn.textContent = "🗑️ 完全撤去";
+        delBtn.style.background = "";
+      }, 5000);
+      return;
+    }
+    if (delTimer) clearTimeout(delTimer);
+    _modalPostAction(`/api/modal/workers/${encodeURIComponent(w.worker_id)}`, "DELETE", "Modal ワーカーを完全撤去しました", scope, delBtn);
+  });
+  actions.appendChild(delBtn);
+
+  card.appendChild(actions);
+
+  // 折りたたみ設定編集パネル (SHAREVOX ON/OFF・GPU・同期・ルーティング・予算)
+  const editDetails = _modalEl("details", {
+    style: "margin-top:8px;background:rgba(0,0,0,0.18);border:1px solid rgba(255,255,255,0.06);border-radius:6px;padding:8px 10px;font-size:11px;"
+  });
+  editDetails.appendChild(_modalEl("summary", {
+    text: "⚙️ 設定を編集（エンジン / GPU / 同期 / ルーティング / 予算）",
+    style: "cursor:pointer;color:var(--text-normal);font-weight:600;"
+  }));
+
+  const editBody = _modalEl("div", { style: "margin-top:10px;display:flex;flex-direction:column;gap:8px;" });
+
+  // エンジンチェックボックス行
+  const engRow = _modalEl("div", { style: "display:flex;flex-wrap:wrap;gap:12px;align-items:center;" });
+  engRow.appendChild(_modalEl("span", { text: "搭載エンジン:", style: "color:var(--text-muted);font-weight:600;" }));
+  const currentEngines = new Set((w.engines || []).map(e => String(e).toLowerCase()));
+  const engChecks = {};
+  for (const [engKey, engLabel] of [
+    ["voicevox", "VOICEVOX"],
+    ["coeiroink", "COEIROINK"],
+    ["sharevox", "SHAREVOX (任意)"],
+  ]) {
+    const lbl = _modalEl("label", { style: "display:inline-flex;align-items:center;gap:4px;cursor:pointer;" });
+    const chk = _modalEl("input", { type: "checkbox" });
+    chk.checked = currentEngines.has(engKey);
+    chk.disabled = isBusy;
+    engChecks[engKey] = chk;
+    lbl.appendChild(chk);
+    lbl.appendChild(_modalEl("span", { text: engLabel }));
+    engRow.appendChild(lbl);
+  }
+  editBody.appendChild(engRow);
+
+  // 詳細設定グリッド
+  const grid = _modalEl("div", {
+    style: "display:grid;grid-template-columns:repeat(auto-fit, minmax(150px, 1fr));gap:8px;"
+  });
+
+  function _makeField(labelText, inputEl) {
+    const wrap = _modalEl("div");
+    wrap.appendChild(_modalEl("label", {
+      text: labelText,
+      style: "display:block;color:var(--text-muted);margin-bottom:3px;font-size:11px;"
+    }));
+    wrap.appendChild(inputEl);
+    return wrap;
+  }
+
+  function _makeSelect(options, selectedVal) {
+    const sel = _modalEl("select", { className: "form-input", style: "padding:4px 6px;font-size:11px;" });
+    for (const [val, txt] of options) {
+      const opt = _modalEl("option", { value: val, text: txt });
+      if (String(val) === String(selectedVal)) opt.selected = true;
+      sel.appendChild(opt);
+    }
+    sel.disabled = isBusy;
+    return sel;
+  }
+
+  const gpuSel = _makeSelect([
+    ["T4", "T4 (16GB / 最安)"],
+    ["L4", "L4 (24GB)"],
+    ["A10G", "A10G (24GB / 高速)"],
+  ], w.gpu_type || "T4");
+  grid.appendChild(_makeField("GPU 種別", gpuSel));
+
+  const syncSel = _makeSelect([
+    ["all", "全モデル同期 (既定)"],
+    ["pinned", "頻用・ピン留めのみ"],
+  ], w.coeiroink_sync_mode || "all");
+  grid.appendChild(_makeField("COEIROINK 同期", syncSel));
+
+  const sdInput = _modalEl("input", {
+    type: "number",
+    className: "form-input",
+    value: String(w.scaledown_seconds || 90),
+    style: "padding:4px 6px;font-size:11px;"
+  });
+  sdInput.setAttribute("min", "20");
+  sdInput.setAttribute("max", "300");
+  sdInput.disabled = isBusy;
+  grid.appendChild(_makeField("アイドル待機秒 (20-300)", sdInput));
+
+  const routeSel = _makeSelect([
+    ["burst_only", "burst_only (溢れ時のみ)"],
+    ["primary_gpu", "primary_gpu (主力GPU)"],
+  ], w.routing_mode || "burst_only");
+  grid.appendChild(_makeField("ルーティング", routeSel));
+
+  const budgetInput = _modalEl("input", {
+    type: "number",
+    className: "form-input",
+    value: String(budget),
+    style: "padding:4px 6px;font-size:11px;"
+  });
+  budgetInput.setAttribute("min", "1");
+  budgetInput.setAttribute("max", "500");
+  budgetInput.setAttribute("step", "0.5");
+  budgetInput.disabled = isBusy;
+  grid.appendChild(_makeField("月額予算上限 USD", budgetInput));
+
+  const guildInput = _modalEl("input", {
+    type: "text",
+    className: "form-input",
+    value: w.exclusive_guild_id || "",
+    style: "padding:4px 6px;font-size:11px;"
+  });
+  guildInput.setAttribute("maxlength", "22");
+  guildInput.setAttribute("placeholder", "空欄=全体共有");
+  guildInput.disabled = isBusy;
+  grid.appendChild(_makeField("専用サーバーID", guildInput));
+  editBody.appendChild(grid);
+
+  // 自動復帰チェック + 保存ボタン行
+  const footRow = _modalEl("div", {
+    style: "display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-top:2px;"
+  });
+  const arLbl = _modalEl("label", { style: "display:inline-flex;align-items:center;gap:5px;cursor:pointer;" });
+  const arChk = _modalEl("input", { type: "checkbox" });
+  arChk.checked = Boolean(w.auto_resume_monthly);
+  arChk.disabled = isBusy;
+  arLbl.appendChild(arChk);
+  arLbl.appendChild(_modalEl("span", { text: "翌月1日 (UTC 0:00) に自動復帰" }));
+  footRow.appendChild(arLbl);
+
+  const btnGroup = _modalEl("div", { style: "display:flex;gap:6px;flex-wrap:wrap;" });
+
+  function _collectPatch() {
+    const engines = Object.entries(engChecks).filter(([, el]) => el.checked).map(([k]) => k);
+    if (engines.length === 0) {
+      showToast("少なくとも 1 つのエンジンを選択してください", "error");
+      return null;
+    }
+    const sd = parseInt(sdInput.value, 10);
+    if (Number.isNaN(sd) || sd < 20 || sd > 300) {
+      showToast("アイドル待機秒は 20〜300 の範囲で指定してください", "error");
+      return null;
+    }
+    const mb = parseFloat(budgetInput.value);
+    if (Number.isNaN(mb) || mb < 1 || mb > 500) {
+      showToast("予算上限は 1.0〜500.0 の範囲で指定してください", "error");
+      return null;
+    }
+    const gid = guildInput.value.trim();
+    if (gid && !/^[0-9]{15,22}$/.test(gid)) {
+      showToast("専用サーバーIDは 15〜22 桁の数字で指定してください", "error");
+      return null;
+    }
+    return {
+      engines,
+      gpu_type: gpuSel.value,
+      coeiroink_sync_mode: syncSel.value,
+      scaledown_seconds: sd,
+      routing_mode: routeSel.value,
+      monthly_budget_usd: mb,
+      exclusive_guild_id: gid || null,
+      auto_resume_monthly: arChk.checked,
+    };
+  }
+
+  const saveBtn = _modalEl("button", {
+    type: "button",
+    className: "btn btn-secondary btn-sm",
+    text: "💾 設定を保存",
+    style: "padding:4px 10px;font-size:11px;"
+  });
+  saveBtn.disabled = isBusy;
+  saveBtn.addEventListener("click", () => {
+    const patch = _collectPatch();
+    if (!patch) return;
+    _updateModalBudgetAndMode(w.worker_id, patch, scope, saveBtn, false);
+  });
+  btnGroup.appendChild(saveBtn);
+
+  const saveDeployBtn = _modalEl("button", {
+    type: "button",
+    className: "btn btn-primary btn-sm",
+    text: "🚀 保存して再デプロイ",
+    style: "padding:4px 10px;font-size:11px;"
+  });
+  saveDeployBtn.disabled = isBusy;
+  saveDeployBtn.addEventListener("click", () => {
+    const patch = _collectPatch();
+    if (!patch) return;
+    _updateModalBudgetAndMode(w.worker_id, patch, scope, saveDeployBtn, true);
+  });
+  btnGroup.appendChild(saveDeployBtn);
+
+  footRow.appendChild(btnGroup);
+  editBody.appendChild(footRow);
+  editBody.appendChild(_modalEl("div", {
+    text: "※ エンジン (SHAREVOX の ON/OFF など)・GPU・アイドル待機秒の変更を Modal コンテナへ反映するには再デプロイが必要です。",
+    style: "font-size:10px;color:var(--text-dim);"
+  }));
+  editDetails.appendChild(editBody);
+  card.appendChild(editDetails);
+
+  // デプロイログ折りたたみ
+  if (w.last_deploy_log) {
+    const details = _modalEl("details", { style: "margin-top:8px;font-size:11px;" });
+    details.appendChild(_modalEl("summary", { text: "デプロイ・同期ログを表示", style: "cursor:pointer;color:var(--text-dim);" }));
+    details.appendChild(_modalEl("pre", {
+      text: w.last_deploy_log,
+      style: "background:#111;padding:8px;border-radius:6px;overflow-x:auto;max-height:200px;color:#cbd5e1;margin:6px 0 0;white-space:pre-wrap;word-break:break-word;"
+    }));
+    card.appendChild(details);
+  }
+  return card;
+}
+
+function renderModalWorkersList(container, workers, scope) {
+  if (!container) return;
+  container.replaceChildren();
+  if (!workers || workers.length === 0) {
+    container.appendChild(_modalEl("div", {
+      text: "登録済みの Modal サーバーレス GPU ワーカーはまだありません。",
+      style: "font-size:12px;color:var(--text-dim);padding:6px 2px;"
+    }));
+    return;
+  }
+  for (const w of workers) {
+    container.appendChild(_buildModalWorkerCard(w, scope));
+  }
+}
+
+async function loadModalWorkers(scope, silent) {
+  const effScope = scope === "admin" ? "admin" : "volunteer";
+  const box = document.getElementById(effScope === "admin" ? "admin-modal-workers-list" : "volunteer-modal-workers-list");
+  const hint = document.getElementById("volunteer-modal-login-hint");
+  const formWrap = document.getElementById("volunteer-modal-form-wrap");
+
+  if (effScope === "volunteer") {
+    if (!window.APP_IS_LOGGED_IN) {
+      if (hint) hint.hidden = false;
+      if (formWrap) formWrap.hidden = true;
+      if (box) box.replaceChildren();
+      _stopModalPolling();
+      return;
+    }
+    if (hint) hint.hidden = true;
+    if (formWrap) formWrap.hidden = false;
+  }
+  if (!box) return;
+  try {
+    const query = effScope === "admin" ? "?all=1" : "";
+    const resp = await fetch(`/api/modal/workers${query}`);
+    if (!resp.ok) {
+      if (!silent) {
+        box.replaceChildren(_modalEl("div", {
+          text: `Modal ワーカー一覧の取得に失敗しました (HTTP ${resp.status})`,
+          style: "font-size:12px;color:#ff7878;"
+        }));
+      }
+      return;
+    }
+    const data = await resp.json();
+    const workers = data.workers || [];
+    renderModalWorkersList(box, workers, effScope);
+    const hasBusy = workers.some(w => w.status === "deploying" || w.status === "syncing_models");
+    _scheduleModalPolling(effScope, hasBusy);
+  } catch (e) {
+    if (!silent) {
+      box.replaceChildren(_modalEl("div", {
+        text: `通信エラー: ${e.message}`,
+        style: "font-size:12px;color:#ff7878;"
+      }));
+    }
+  }
+}
+
+function initModalWorkerControls() {
+  const vBtn = document.getElementById("modal-btn-verify");
+  if (vBtn && !vBtn.dataset.modalBound) {
+    vBtn.dataset.modalBound = "1";
+    vBtn.addEventListener("click", verifyModalToken);
+  }
+  const cBtn = document.getElementById("modal-btn-create");
+  if (cBtn && !cBtn.dataset.modalBound) {
+    cBtn.dataset.modalBound = "1";
+    cBtn.addEventListener("click", createModalWorker);
+  }
+  const rBtn = document.getElementById("admin-modal-refresh-btn");
+  if (rBtn && !rBtn.dataset.modalBound) {
+    rBtn.dataset.modalBound = "1";
+    rBtn.addEventListener("click", () => loadModalWorkers("admin"));
+  }
+  const gBtn = document.getElementById("admin-modal-goto-register-btn");
+  if (gBtn && !gBtn.dataset.modalBound) {
+    gBtn.dataset.modalBound = "1";
+    gBtn.addEventListener("click", () => {
+      const volBtn = document.getElementById("tab-btn-volunteer");
+      if (volBtn) volBtn.click();
+      setTimeout(() => {
+        document.getElementById("volunteer-modal-section")?.scrollIntoView({ behavior: "smooth" });
+      }, 100);
+    });
+  }
+}
+
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", initModalWorkerControls);
+} else {
+  initModalWorkerControls();
+}
+window.loadModalWorkers = loadModalWorkers;
 

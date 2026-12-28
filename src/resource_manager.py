@@ -741,6 +741,24 @@ class LocalEngineResourceManager:
                 name=f"broadcast_prewarm_guild_{guild_id}"
             )
 
+        # 4. primary_gpu モードの Modal ノードへ非同期 /ping ウォームアップ (burst_only は絶対に起こさない)
+        modal_nodes = getattr(self.tts_manager, "modal_worker_nodes", {}) if self.tts_manager else {}
+        if modal_nodes and needed_providers:
+            gid_str = str(guild_id)
+            for m_node in list(modal_nodes.values()):
+                if getattr(m_node, "routing_mode", "burst_only") != "primary_gpu":
+                    continue
+                if not getattr(m_node, "is_available", False):
+                    continue
+                ex_gid = getattr(m_node, "exclusive_guild_id", None)
+                if ex_gid and str(ex_gid) != gid_str:
+                    continue
+                if any(p in getattr(m_node, "supported_engines", []) for p in needed_providers):
+                    safe_create_task(
+                        m_node.warmup_ping(),
+                        name=f"modal_warmup_{getattr(m_node, 'worker_id', 'node')}"
+                    )
+
     async def _broadcast_worker_prewarm(self, needed_providers: Set[str], needed_voice_configs: List[Any]) -> None:
         """外部GPUワーカーに対してもコンテナ先行起動および話者モデル事前ロードを並行実行 (セマフォ制御付き)"""
         if not self.tts_manager:

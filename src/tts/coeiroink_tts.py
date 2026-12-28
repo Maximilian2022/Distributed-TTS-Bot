@@ -181,7 +181,10 @@ class CoeiroinkTTSClient(BaseTTSClient):
         if self.node_pool:
             candidates = [
                 n for n in getattr(self.node_pool, "nodes", [])
-                if getattr(n, "is_available", False) and not getattr(n, "is_ws", False) and getattr(n, "url", "")
+                if getattr(n, "is_available", False)
+                and not getattr(n, "is_ws", False)
+                and not getattr(n, "is_modal", False)
+                and getattr(n, "url", "")
             ]
             if not candidates:
                 return None
@@ -249,7 +252,7 @@ class CoeiroinkTTSClient(BaseTTSClient):
                     dyn_timeout = self.calculate_synthesis_timeout(len(text), has_gpu=node_has_gpu, base_timeout=self.timeout_seconds)
                     env_ext = os.getenv("EXTERNAL_WORKER_TIMEOUT_SECONDS")
                     worker_timeout = float(env_ext) if (node.is_external and env_ext) else dyn_timeout
-                    if getattr(node, "is_ws", False):
+                    if getattr(node, "is_ws", False) or getattr(node, "is_modal", False):
                         res = await node.synthesize(
                             engine="coeiroink",
                             text=text,
