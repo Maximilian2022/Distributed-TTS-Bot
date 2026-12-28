@@ -695,3 +695,9 @@
   - `./update.sh --build --skip-git` 完了（バックアップ: `data_backup/20261228_131630`）。`ttsbot-app-1` `healthy`、マイグレーション 5 カラム適用確認、`Loop started (interval=1800s)` 確認。
   - 既に Modal 側で `state: deployed` だった `mw_8802ce5a6f2f` を `resolve_endpoint_url()` で `endpoint_url` / `status='deployed'` へ復旧し、初回公式 Billing 同期完了（実消費 `$0.1302` / 実請求 `$0.00` / 無料枠適用 `$0.1300`）。トークン非記載。
 
+## 2026-12-28 13:27 リリース `Distributed-TTS-Bot-v2026.12.28.156` 公開完了
+- **コミット / タグ**: `eb4e0d8` / `Distributed-TTS-Bot-v2026.12.28.156`（`BUILD_VERSION = v2026.12.28-1325`）
+- **GitHub Release**: https://github.com/Maximilian2022/Distributed-TTS-Bot/releases/tag/Distributed-TTS-Bot-v2026.12.28.156
+- **CI (`docker-publish.yml`)**: Run ID `52223818960`（3m23s）成功、`madpiero/ttsbot:latest` 公開完了。
+- **リリース前最終検証**: シークレット漏洩検査クリーン、完全サンドボックス全ユニットテスト **469 / 469 PASS**（38.080s）。
+
