@@ -10745,6 +10745,17 @@ function _modalStatusMeta(status) {
   }
 }
 
+// サーバーは UTC の "YYYY-MM-DD HH:MM:SS" を返すため、閲覧者の現地時刻で表示する
+function _modalLocalTime(utcText) {
+  if (!utcText) return "-";
+  const d = new Date(`${String(utcText).replace(" ", "T")}Z`);
+  return Number.isNaN(d.getTime()) ? String(utcText) : d.toLocaleString("ja-JP");
+}
+
+function _isModalBusy(w) {
+  return w.status === "deploying" || w.status === "syncing_models";
+}
+
 function _readModalFormPayload() {
   const label = (document.getElementById("modal-input-label")?.value || "").trim();
   const tokenId = (document.getElementById("modal-input-token-id")?.value || "").trim();
@@ -10878,10 +10889,11 @@ async function _modalPostAction(url, method, okMsg, scope, btn) {
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) {
       showToast(data.message || `操作に失敗しました (HTTP ${resp.status})`, "error");
-      return;
+      return data;
     }
     showToast(data.message || okMsg, "success");
     loadModalWorkers(scope);
+    return data;
   } catch (e) {
     showToast(`通信エラー: ${e.message}`, "error");
   } finally {
@@ -10955,6 +10967,21 @@ function _buildModalWorkerCard(w, scope) {
       style: "font-size:11px;color:var(--text-dim);"
     }));
   }
+  if (w.template_update_available) {
+    titleWrap.appendChild(_modalEl("span", {
+      className: "badge",
+      text: `⬆️ テンプレート更新あり (v${w.latest_template_version || ""})`,
+      style: "background:rgba(245,158,11,0.18);color:#fbbf24;border:1px solid rgba(245,158,11,0.35);font-size:11px;padding:2px 7px;"
+    }));
+  }
+  if (w.models_pending_redeploy) {
+    titleWrap.appendChild(_modalEl("span", {
+      className: "badge",
+      text: `📦 再デプロイ待ちのモデル ${w.models_pending_redeploy}件`,
+      title: "同期したモデルは再デプロイ後に使えるようになります",
+      style: "background:rgba(168,85,247,0.18);color:#c084fc;font-size:11px;padding:2px 7px;"
+    }));
+  }
   const stMeta = _modalStatusMeta(w.status);
   const stBadge = _modalEl("span", {
     className: "badge",
@@ -10970,6 +10997,9 @@ function _buildModalWorkerCard(w, scope) {
     style: "font-size:11px;color:var(--text-muted);margin-bottom:8px;display:flex;flex-wrap:wrap;gap:12px;"
   });
   metaLine.appendChild(_modalEl("span", { text: `App: ${w.app_name || "-"}` }));
+  const tplVerText = w.deployed_template_version ? `v${w.deployed_template_version}` : "未記録";
+  metaLine.appendChild(_modalEl("span", { text: `テンプレート: ${tplVerText}` }));
+  metaLine.appendChild(_modalEl("span", { text: `最終デプロイ: ${_modalLocalTime(w.last_deployed_at)}` }));
   metaLine.appendChild(_modalEl("span", { text: `Token: ${w.token_id_masked || "****"}` }));
   metaLine.appendChild(_modalEl("span", { text: `モード: ${w.routing_mode || "burst_only"}` }));
   metaLine.appendChild(_modalEl("span", { text: `待機停止: ${w.scaledown_seconds || 90}s` }));
@@ -11013,7 +11043,7 @@ function _buildModalWorkerCard(w, scope) {
 
   // 操作ボタン群
   const actions = _modalEl("div", { style: "display:flex;gap:8px;flex-wrap:wrap;align-items:center;" });
-  const isBusy = w.status === "deploying" || w.status === "syncing_models";
+  const isBusy = _isModalBusy(w);
 
   const deployBtn = _modalEl("button", {
     type: "button",
@@ -11058,6 +11088,7 @@ function _buildModalWorkerCard(w, scope) {
     text: "⏹️ 停止",
     style: "padding:4px 10px;font-size:11px;"
   });
+  stopBtn.disabled = isBusy;
   stopBtn.addEventListener("click", () => {
     _modalPostAction(`/api/modal/workers/${encodeURIComponent(w.worker_id)}/stop`, "POST", "停止しました", scope, stopBtn);
   });
@@ -11070,6 +11101,8 @@ function _buildModalWorkerCard(w, scope) {
     text: "🗑️ 完全撤去",
     style: "padding:4px 10px;font-size:11px;color:#ff6b6b;border-color:rgba(255,107,107,0.4);"
   });
+  delBtn.disabled = isBusy;
+  let delForce = false;  // Modal 側の撤去に失敗した後は、登録だけの削除に切り替える
   let delArmed = false;
   let delTimer = null;
   delBtn.addEventListener("click", () => {
@@ -11079,13 +11112,20 @@ function _buildModalWorkerCard(w, scope) {
       delBtn.style.background = "rgba(255,107,107,0.22)";
       delTimer = setTimeout(() => {
         delArmed = false;
-        delBtn.textContent = "🗑️ 完全撤去";
+        delBtn.textContent = delForce ? "🗑️ 登録だけ削除" : "🗑️ 完全撤去";
         delBtn.style.background = "";
       }, 5000);
       return;
     }
     if (delTimer) clearTimeout(delTimer);
-    _modalPostAction(`/api/modal/workers/${encodeURIComponent(w.worker_id)}`, "DELETE", "Modal ワーカーを完全撤去しました", scope, delBtn);
+    delArmed = false;
+    delBtn.style.background = "";
+    const delUrl = `/api/modal/workers/${encodeURIComponent(w.worker_id)}${delForce ? "?force=1" : ""}`;
+    const okMsg = delForce ? "登録を削除しました" : "Modal ワーカーを完全撤去しました";
+    _modalPostAction(delUrl, "DELETE", okMsg, scope, delBtn).then((data) => {
+      if (data && data.can_force) delForce = true;
+      delBtn.textContent = delForce ? "🗑️ 登録だけ削除" : "🗑️ 完全撤去";
+    });
   });
   actions.appendChild(delBtn);
 
@@ -11093,6 +11133,7 @@ function _buildModalWorkerCard(w, scope) {
 
   // 折りたたみ設定編集パネル (SHAREVOX ON/OFF・GPU・同期・ルーティング・予算)
   const editDetails = _modalEl("details", {
+    className: "modal-worker-edit",
     style: "margin-top:8px;background:rgba(0,0,0,0.18);border:1px solid rgba(255,255,255,0.06);border-radius:6px;padding:8px 10px;font-size:11px;"
   });
   editDetails.appendChild(_modalEl("summary", {
@@ -11289,7 +11330,7 @@ function _buildModalWorkerCard(w, scope) {
 
   // デプロイログ折りたたみ
   if (w.last_deploy_log) {
-    const details = _modalEl("details", { style: "margin-top:8px;font-size:11px;" });
+    const details = _modalEl("details", { className: "modal-worker-log", style: "margin-top:8px;font-size:11px;" });
     details.appendChild(_modalEl("summary", { text: "デプロイ・同期ログを表示", style: "cursor:pointer;color:var(--text-dim);" }));
     details.appendChild(_modalEl("pre", {
       text: w.last_deploy_log,
@@ -11300,8 +11341,9 @@ function _buildModalWorkerCard(w, scope) {
   return card;
 }
 
-function renderModalWorkersList(container, workers, scope) {
+function renderModalWorkersList(container, workers, scope, keepPanels) {
   if (!container) return;
+  const oldCards = new Map(Array.from(container.children).map(el => [el.dataset.modalWorkerId, el]));
   container.replaceChildren();
   if (!workers || workers.length === 0) {
     container.appendChild(_modalEl("div", {
@@ -11311,7 +11353,23 @@ function renderModalWorkersList(container, workers, scope) {
     return;
   }
   for (const w of workers) {
-    container.appendChild(_buildModalWorkerCard(w, scope));
+    const card = _buildModalWorkerCard(w, scope);
+    const busy = String(_isModalBusy(w));
+    card.dataset.modalWorkerId = w.worker_id;
+    card.dataset.modalBusy = busy;
+    const old = keepPanels ? oldCards.get(w.worker_id) : null;
+    if (old) {
+      // 自動更新で編集中の内容や開いたログが消えないように引き継ぐ
+      const oldEdit = old.querySelector(".modal-worker-edit[open]");
+      const newEdit = card.querySelector(".modal-worker-edit");
+      if (oldEdit && newEdit) {
+        if (old.dataset.modalBusy === busy) newEdit.replaceWith(oldEdit);
+        else newEdit.open = true;
+      }
+      const newLog = card.querySelector(".modal-worker-log");
+      if (newLog && old.querySelector(".modal-worker-log[open]")) newLog.open = true;
+    }
+    container.appendChild(card);
   }
 }
 
@@ -11347,8 +11405,8 @@ async function loadModalWorkers(scope, silent) {
     }
     const data = await resp.json();
     const workers = data.workers || [];
-    renderModalWorkersList(box, workers, effScope);
-    const hasBusy = workers.some(w => w.status === "deploying" || w.status === "syncing_models");
+    renderModalWorkersList(box, workers, effScope, Boolean(silent));
+    const hasBusy = workers.some(_isModalBusy);
     _scheduleModalPolling(effScope, hasBusy);
   } catch (e) {
     if (!silent) {

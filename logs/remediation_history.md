@@ -701,3 +701,37 @@
 - **CI (`docker-publish.yml`)**: Run ID `52223818960`（3m23s）成功、`madpiero/ttsbot:latest` 公開完了。
 - **リリース前最終検証**: シークレット漏洩検査クリーン、完全サンドボックス全ユニットテスト **469 / 469 PASS**（38.080s）。
 
+## 2026-12-28 13:50 Modal COEIROINK 無料ローカル NVMe (`/tmp`) キャッシュ（案 B）実装 & 本番反映
+- **背景**: Modal 上の COEIROINK は Volume（`/mnt/coeiroink_models`）直接シンボリックリンクのみだったため、追加メモリ課金・GPU Memory Snapshot 肥大化ゼロで高速化できる無料ローカル高速 NVMe（`/tmp/coeiroink_nvme_cache`、8GB LRU 上限）への先行＆オンデマンド昇格を組み込んだ。
+- **変更内容**:
+  - `src/cloud/modal_app_template.py`: `build_modal_deploy_bundle(..., pinned_coeiroink_models=...)` を拡張（入力識別子をホワイトリスト検証・最大 6 件埋め込み）。`modal_app.py` に `_promote_coeiroink_model_to_nvme()`（スレッドロック直列化・staging `copytree` + `os.replace` アトミックシンボリックリンク置換・8GB 超過時の安全 LRU 追い出し：先に Volume へ戻してから `/tmp` 削除）、`@modal.enter(snap=False)` のバックグラウンド先行コピー（`ci_nvme_prewarm`）、`POST /tts` (`coeiroink`) の非同期オンデマンド昇格、`/ping` の `coeiroink_nvme_cached` 応答を追加。
+  - `src/cloud/modal_deployer.py`, `src/web/server.py`: `deploy_worker(..., pinned_models=...)` へ頻用上位モデル（`_get_pinned_coeiroink_dirs()`）を引き渡し。
+  - `tests/test_modal_serverless.py`: 生成 `modal_app.py` の `compile()` 構文検証・NVMe キャッシュ要素・不正ピン留めサニタイズ検証を追加。
+- **検証・本番反映**: `py_compile` OK、サンドボックス `tests/test_modal_serverless.py` **15 / 15 PASS**（1.033s）。`./update.sh --build --skip-git` 完了、`ttsbot-app-1` `healthy`、起動エラー 0 件。起動時に `mw_8802ce5a6f2f` が自動プール復元（`Restored 1 deployed Modal serverless worker(s)`）済み。Modal コンテナ側への反映は WebUI から「🚀 再デプロイ」で適用可能。
+
+## 2026-12-28 13:55 Modal アプリテンプレートのバージョン可視化（`v2026.12.28.2`）
+- **背景**: 再デプロイで新構成（案 B `/tmp` NVMe キャッシュ等）が Modal 側へ反映されたか一目で分かるよう、テンプレートバージョン管理・ログ・UI 表示・更新バッジを追加した。
+- **変更内容**:
+  - `src/cloud/modal_app_template.py`: `MODAL_APP_TEMPLATE_VERSION = "2026.12.28.2"` / `MODAL_APP_TEMPLATE_SUMMARY = "GPU-Snap / wav_gzip / /tmp-NVMe-Cache"` を追加し、生成 `modal_app.py` の起動ログ・`GET /ping` JSON・`POST /tts` レスポンスヘッダ (`X-Modal-Template-Version`) へ埋め込み。
+  - `src/database.py`: `modal_workers.deployed_template_version` カラムと自動マイグレーションを追加。
+  - `src/cloud/modal_deployer.py`, `src/web/server.py`: デプロイ開始／成功ログ・サーバーログへ `template=v...` を出力、DB へ保存、一覧 API へ `latest_template_version` / `template_update_available` を付与。
+  - `src/web/static/app.js`: ワーカーカードに「テンプレート: v...」「最終デプロイ: ...」と「⬆️ テンプレート更新あり (v...)」バッジを表示（DOM API のみ使用）。
+  - `tests/test_modal_serverless.py`: テンプレートバージョン埋め込み・戻り値・ログ・`template_update_available` 判定テストを追加。
+- **検証・本番反映**: `py_compile` / `node --check` / JS セキュリティ検査 OK、サンドボックス `tests/test_modal_serverless.py` **16 / 16 PASS**（1.194s）。`./update.sh --build --skip-git` 完了（バックアップ: `data_backup/20261228_135420`）。`ttsbot-app-1` `healthy`、マイグレーション＆起動エラー 0 件。
+
+## 2026-12-28 14:05 Modal メモリ予約・上限 (`memory=(4096, 12288)`) & COEIROINK 緊急メモリ安全弁 (`v2026.12.28.3`)
+- **事前検証**: Modal SDK `1.7.1` で `max_inputs=400` は `InvalidError: Only max_inputs=1 is currently supported` で非対応であることを確認。`memory=(4096, 12288)` タプル指定は対応確認済み。
+- **変更内容**:
+  - `src/cloud/modal_app_template.py`: `MODAL_APP_TEMPLATE_VERSION = "2026.12.28.3"`（`GPU-Snap / wav_gzip / /tmp-NVMe-Cache / RAM-Guard`）。COEIROINK 含む／相乗り構成は `MEMORY_SPEC = (4096, 12288)`（VOICEVOX 単体は `(2048, 8192)`）を `@app.cls(..., memory=MEMORY_SPEC)` に設定。cgroup 実メモリが上限の 85%（12GB 時 約 10.4GB）を超過した緊急時のみ COEIROINK 子プロセスを安全リフレッシュする `_maybe_refresh_coeiroink_memory()`（180 秒クールダウン付き）を追加し、`GET /ping` に `memory_spec` / `memory_mb` を追加。
+  - `tests/test_modal_serverless.py`: `MEMORY_SPEC` 切替・`max_inputs` 非含有検証を追加。
+- **検証・本番反映**: `py_compile` OK、サンドボックス `tests/test_modal_serverless.py` **16 / 16 PASS**（1.310s）。`./update.sh --build --skip-git` 完了（バックアップ: `data_backup/20261228_140431`）。`ttsbot-app-1` `healthy`、起動エラー 0 件。
+
+## 2026-12-29 00:26 全体レビューの不具合修正 & Modal 起動不能の解消（テンプレート `v2026.12.28.5`）
+- **Modal 起動不能の原因**: 相乗りイメージに SHAREVOX の依存パッケージ（公式イメージの `/home/user/.local`）と Ubuntu 20.04 / CUDA 11.8 系ライブラリが無く、SHAREVOX が `ModuleNotFoundError: soundfile` で即終了。その応答待ちのタイムアウトでコンテナ全体が起動に失敗し、起動の再試行が続いていた。
+- **変更内容**:
+  - `src/cloud/modal_app_template.py`: `/opt/sharevox_pkgs`・`/opt/sharevox_libs` を追加し、SHAREVOX プロセスだけに `PYTHONPATH` / `LD_LIBRARY_PATH` を設定。エンジンの並列起動・失敗エンジンの切り離し・プロセス終了の即時検知・失敗ログ出力。同梱モデルは NVMe 昇格の対象外に変更。
+  - `src/tts/modal_node.py`, `src/tts/node_pool.py`, `src/tts/manager.py`: 段階的な隔離と自動復帰、エンジン単位の失敗、未起動ノードの後回しと裏での起動、キャンセル分の課金計上、月替わり処理、`ResizableSemaphore`。
+  - `src/web/server.py`, `src/database.py`, `src/web/static/app.js`: ワーカー操作の排他、作業前状態（`status_before_job`）への復元、予算停止からの再デプロイ復帰、`deployed_models`、撤去失敗時の登録保持。
+  - `src/cogs/vc_handler.py`, `src/cache_manager.py`, `src/cache_prewarm.py`, `src/resource_manager.py` ほか: 後続音声の失敗時の二度読み、利用回数の水増し、メモリ監視対象、未使用コードの整理。
+  - `tests/test_modal_reliability.py` を新設。
+- **検証・本番反映**: ネットワーク遮断コンテナで全ユニットテスト **505 / 505 PASS**。`./update.sh --build --skip-git` 完了、マイグレーション 2 カラム適用。Modal 再デプロイ後の実機確認で 3 エンジンとも合成成功（起動 35.2 秒、コンテナ内合成: VOICEVOX 211ms / COEIROINK 4,421ms（初回） / SHAREVOX 166ms）。

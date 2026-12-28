@@ -19,7 +19,7 @@ from pathlib import Path
 import aiohttp
 from src.utils.worker_auth import agent_auth_headers
 
-from src.utils.security import validate_safe_worker_ip, validate_safe_path, is_safe_identifier, sanitize_filename
+from src.utils.security import validate_safe_path, sanitize_filename
 from src.utils.log_handler import compress_archive_worker
 
 logger = logging.getLogger(__name__)

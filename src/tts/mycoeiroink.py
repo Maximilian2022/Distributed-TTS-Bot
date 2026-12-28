@@ -14,7 +14,7 @@ import zipfile
 import asyncio
 import logging
 from pathlib import Path
-from typing import Dict, Any, List, Optional, Tuple, Set
+from typing import Dict, Any, List, Optional, Set
 import urllib.parse
 import aiohttp
 

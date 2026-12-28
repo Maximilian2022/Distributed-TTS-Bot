@@ -5,8 +5,7 @@ import shutil
 import subprocess
 import asyncio
 import logging
-from typing import Optional, Dict, Set, Tuple, List, Any
-from pathlib import Path
+from typing import Optional, Dict, Set, Tuple, Any
 from src.tts.node_pool import register_dynamic_coeiroink_models
 
 logger = logging.getLogger(__name__)

@@ -6,7 +6,7 @@ import asyncio
 import collections
 import logging
 import time
-from typing import Dict, Any, List, Set, Optional
+from typing import Dict, Any, Optional
 import aiohttp
 import discord
 
@@ -14,8 +14,7 @@ from src.disaster.parser import (
     parse_earthquake_event,
     parse_eew_event,
     parse_tsunami_event,
-    parse_weather_warning_item,
-    format_scale_name
+    parse_weather_warning_item
 )
 
 logger = logging.getLogger(__name__)

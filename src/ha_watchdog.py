@@ -23,7 +23,6 @@ import urllib.parse
 import urllib.request
 import urllib.error
 import threading
-import http.client
 import py_compile
 import shutil
 import socket
@@ -272,16 +271,6 @@ class DockerSocketClient:
             return True
         logger.warning(f"⚠️ [Docker Socket] Failed to stop container {container_id[:12]} (HTTP {status}): {body.decode('utf-8', errors='ignore').strip()}")
         return False
-
-    def inspect_container(self, container_id: str) -> Optional[dict]:
-        """コンテナの詳細設定（環境変数、ネットワーク等）を取得"""
-        status, body = self._send_request("GET", f"/containers/{container_id}/json")
-        if status != 200:
-            return None
-        try:
-            return json.loads(body.decode("utf-8"))
-        except Exception:
-            return None
 
     def remove_container(self, container_id: str, force: bool = True) -> bool:
         """コンテナを削除"""

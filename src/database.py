@@ -759,11 +759,30 @@ class Database:
                     status TEXT NOT NULL DEFAULT 'registered',
                     last_error TEXT NOT NULL DEFAULT '',
                     last_deploy_log TEXT NOT NULL DEFAULT '',
+                    deployed_template_version TEXT NOT NULL DEFAULT '',
+                    status_before_job TEXT NOT NULL DEFAULT '',
+                    deployed_models_json TEXT DEFAULT NULL,
                     last_deployed_at TIMESTAMP,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )
             """)
+            async with db.execute("PRAGMA table_info(modal_workers)") as cur:
+                mw_cols = {row[1] for row in await cur.fetchall()}
+            if "deployed_template_version" not in mw_cols:
+                await db.execute("ALTER TABLE modal_workers ADD COLUMN deployed_template_version TEXT NOT NULL DEFAULT ''")
+                logger.info("Migrated modal_workers: added deployed_template_version column")
+            if "status_before_job" not in mw_cols:
+                await db.execute("ALTER TABLE modal_workers ADD COLUMN status_before_job TEXT NOT NULL DEFAULT ''")
+                logger.info("Migrated modal_workers: added status_before_job column")
+            if "deployed_models_json" not in mw_cols:
+                await db.execute("ALTER TABLE modal_workers ADD COLUMN deployed_models_json TEXT DEFAULT NULL")
+                # この列の追加と同時に last_deployed_at を現地時刻からほかの列と同じ UTC へそろえる
+                await db.execute(
+                    "UPDATE modal_workers SET deployed_models_json = synced_models_json, "
+                    "last_deployed_at = datetime(last_deployed_at, 'utc') WHERE last_deployed_at IS NOT NULL"
+                )
+                logger.info("Migrated modal_workers: added deployed_models_json column")
             await db.execute("CREATE INDEX IF NOT EXISTS idx_modal_workers_owner ON modal_workers(discord_user_id);")
 
             # Modal 月間推定稼働秒数・消費コスト集計 (UTC YYYY-MM)
@@ -2817,8 +2836,6 @@ class Database:
         キャッシュエクスプローラー用: 検索・ソート・ページネーション付きでメタデータ一覧を取得。
         target: 'cloud' (azure/google/edge等) または 'local' (voicevox/sharevox/coeiroink/openjtalk等)
         """
-        local_providers = ('voicevox', 'sharevox', 'coeiroink', 'openjtalk')
-        
         # ターゲット条件
         if target == "local":
             target_filter = "provider IN ('voicevox', 'sharevox', 'coeiroink', 'openjtalk') OR provider LIKE 'vv_%'"
@@ -3395,7 +3412,6 @@ class Database:
         owner_user_id: Optional[int] = None
     ) -> None:
         async with self.get_connection() as db:
-            updates = []
             vals = [node_key, idle_policy, int(idle_minutes), int(updated_by)]
             cols = ["node_key", "idle_policy", "idle_minutes", "updated_by"]
             if owner_name is not None:
@@ -3934,6 +3950,9 @@ class Database:
         "status",
         "last_error",
         "last_deploy_log",
+        "deployed_template_version",
+        "status_before_job",
+        "deployed_models_json",
         "last_deployed_at",
     })
 
@@ -3965,6 +3984,10 @@ class Database:
                 synced_models = []
         except Exception:
             synced_models = []
+        try:
+            deployed_models = json.loads(row_dict.get("deployed_models_json") or "null")
+        except Exception:
+            deployed_models = None
 
         out: Dict[str, Any] = {
             "worker_id": str(row_dict.get("worker_id") or ""),
@@ -3981,6 +4004,7 @@ class Database:
             "engines": [str(e).lower() for e in engines],
             "coeiroink_sync_mode": str(row_dict.get("coeiroink_sync_mode") or "all"),
             "synced_models": [str(m) for m in synced_models],
+            "deployed_models": [str(m) for m in deployed_models] if isinstance(deployed_models, list) else None,
             "gpu_type": str(row_dict.get("gpu_type") or "T4"),
             "scaledown_seconds": int(row_dict.get("scaledown_seconds") or 90),
             "max_containers": int(row_dict.get("max_containers") or 1),
@@ -3990,8 +4014,10 @@ class Database:
             "exclusive_guild_id": str(row_dict["exclusive_guild_id"]) if row_dict.get("exclusive_guild_id") else None,
             "enabled": bool(row_dict.get("enabled", 1)),
             "status": str(row_dict.get("status") or "registered"),
+            "status_before_job": str(row_dict.get("status_before_job") or ""),
             "last_error": str(row_dict.get("last_error") or ""),
             "last_deploy_log": str(row_dict.get("last_deploy_log") or ""),
+            "deployed_template_version": str(row_dict.get("deployed_template_version") or ""),
             "last_deployed_at": row_dict.get("last_deployed_at"),
             "created_at": row_dict.get("created_at"),
             "updated_at": row_dict.get("updated_at"),
@@ -4185,6 +4211,8 @@ class Database:
                 prepared["engines_json"] = json.dumps([str(e).lower() for e in v])
             elif k == "synced_models" and isinstance(v, list):
                 prepared["synced_models_json"] = json.dumps([str(m) for m in v])
+            elif k == "deployed_models" and isinstance(v, list):
+                prepared["deployed_models_json"] = json.dumps([str(m) for m in v])
             elif k == "enabled":
                 prepared["enabled"] = 1 if v else 0
             elif k == "auto_resume_monthly":
@@ -4375,8 +4403,21 @@ class Database:
             )
             await db.commit()
 
-    async def resume_monthly_budget_paused_modal_workers(self, current_year_month: str) -> List[str]:
-        """翌月 UTC 切替後などで当月推定消費額が予算未満の自動復帰対象ワーカーを deployed に戻す"""
+    async def clear_modal_budget_paused(self, worker_id: str, year_month: str) -> None:
+        """予算停止の記録を解除する (再デプロイ完了時)"""
+        async with self.get_connection() as db:
+            await db.execute(
+                "UPDATE modal_usage_monthly SET budget_paused = 0, budget_paused_at = NULL, updated_at = CURRENT_TIMESTAMP "
+                "WHERE worker_id = ? AND year_month = ?",
+                (str(worker_id), str(year_month)),
+            )
+            await db.commit()
+
+    async def list_resumable_modal_workers(self, current_year_month: str) -> List[str]:
+        """予算停止中で、当月の消費額が予算未満になった自動復帰対象ワーカーを返す
+
+        停止時に Modal アプリを止めているため、状態の書き換えだけでは復帰しない。呼び出し側で再デプロイする。
+        """
         ym = str(current_year_month)
         async with self.get_connection() as db:
             async with db.execute(
@@ -4394,24 +4435,20 @@ class Database:
                 (ym,),
             ) as cur:
                 rows = await cur.fetchall()
-            resumed_ids = [str(r[0]) for r in rows if r and r[0]]
-            if resumed_ids:
-                placeholders = ",".join("?" for _ in resumed_ids)
-                await db.execute(
-                    f"UPDATE modal_workers SET status = 'deployed', updated_at = CURRENT_TIMESTAMP WHERE worker_id IN ({placeholders})",
-                    tuple(resumed_ids),
-                )
-                await db.commit()
-            return resumed_ids
+            return [str(r[0]) for r in rows if r and r[0]]
 
     async def recover_interrupted_modal_deployments(self) -> int:
-        """プロセス再起動時に中断した deploying / syncing_models レコードを error 状態へ安全復旧"""
+        """プロセス再起動時に中断した deploying / syncing_models レコードを作業前の状態 (初回デプロイ中なら error) へ戻す"""
         msg = "サーバー再起動により処理が中断されました。再度「デプロイ」または「モデル同期」を実行してください。"
         async with self.get_connection() as db:
             cur = await db.execute(
                 """
                 UPDATE modal_workers
-                SET status = 'error', last_error = ?, updated_at = CURRENT_TIMESTAMP
+                SET status = CASE
+                        WHEN status_before_job IN ('deployed', 'stopped', 'budget_paused') THEN status_before_job
+                        ELSE 'error'
+                    END,
+                    status_before_job = '', last_error = ?, updated_at = CURRENT_TIMESTAMP
                 WHERE status IN ('deploying', 'syncing_models')
                 """,
                 (msg,),

@@ -1,5 +1,3 @@
-import asyncio
-import os
 import re
 import logging
 from typing import Optional, List, Tuple, Any, Dict, Sequence
@@ -981,57 +979,6 @@ class CommandsCog(commands.Cog):
 
         view = WebDashboardButtonView(self.bot)
         await interaction.response.send_message(embed=embed, view=view)
-
-    @app_commands.command(name="help", description="全スラッシュコマンド一覧と便利な使い方を表示します。")
-    async def help_cmd(self, interaction: discord.Interaction):
-        dashboard_url = getattr(self.config, "web_dashboard_url", "http://localhost:8088") or "http://localhost:8088"
-        embed = discord.Embed(
-            title="📖 Distributed-TTS-Bot コマンド & 使い方ガイド",
-            description=(
-                "超低遅延読み上げ (TTS) ＆ 早耳 Live リアルタイム音声認識・翻訳 (STT) 対応 Bot です。\n"
-                f"🌐 **[Webダッシュボード]({dashboard_url})** では全話者の試聴・辞書管理・詳細設定が行えます。"
-            ),
-            color=discord.Color.blurple(),
-        )
-        embed.add_field(
-            name="🔊 VC・再生制御",
-            value=(
-                "• `/join` — 参加中のVCへBotを呼び出し、このチャンネルを読み上げます\n"
-                "• `/leave` — VCからBotを退出させます\n"
-                "• `/skip` — 現在再生中・準備中の読み上げを即座にスキップします"
-            ),
-            inline=False,
-        )
-        embed.add_field(
-            name="🎙️ 声質・辞書・モデレーション",
-            value=(
-                "• `/voice` — 声色（話者）・速度・ピッチを変更します\n"
-                "• `/userdict add|delete|list` — **あなた個人の専用単語辞書**を管理します\n"
-                "• `/dict add|delete|list` — サーバー共有の単語辞書（変更は管理者/指定ロール）\n"
-                "• `/ng add|delete|list|preset` — NGワードのピー音置換設定（変更は管理者/指定ロール）\n"
-                "• `/ignore list|add|delete|set|reset` — 読み上げスキップ開始文字（既定 `;`）の設定\n"
-                "• 💡 発言に **❌ リアクション** を付けると AI が誤読箇所を推論しワンクリック登録を提案します"
-            ),
-            inline=False,
-        )
-        embed.add_field(
-            name="🌍 リアルタイム音声認識 (STT) & 多言語翻訳",
-            value=(
-                "• `/stt start|stop|status` — VC音声のリアルタイム文字起こし・翻訳・ゲームPC連携\n"
-                "• `/translate status|set` — 投稿チャットの双方向自動翻訳リプライ設定"
-            ),
-            inline=False,
-        )
-        embed.add_field(
-            name="🚨 防災速報・クレジット情報",
-            value=(
-                "• `/disaster status|test|set` — 緊急地震速報・津波・気象警報の割り込み速報設定\n"
-                "• `/info` — 搭載エンジン一覧・キャラクター利用規約・クレジット表記"
-            ),
-            inline=False,
-        )
-        view = WebDashboardButtonView(self.bot, label="Webダッシュボードを開く")
-        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
 
     # --- NGワードコマンド (/ng) ---
 

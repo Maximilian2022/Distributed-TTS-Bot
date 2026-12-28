@@ -13,7 +13,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from aiohttp import web
 from aiohttp.test_utils import AioHTTPTestCase
 
-from src.cloud.modal_app_template import build_modal_deploy_bundle, normalize_modal_engines
+from src.cloud.modal_app_template import (
+    MODAL_APP_TEMPLATE_VERSION,
+    build_modal_deploy_bundle,
+    normalize_modal_engines,
+)
 from src.cloud.modal_deployer import (
     ModalDeployer,
     format_friendly_modal_error,
@@ -109,14 +113,15 @@ class TestModalDatabase(unittest.IsolatedAsyncioTestCase):
         await self.db.mark_modal_budget_paused(wid, "2026-12")
         self.assertEqual((await self.db.get_modal_worker(wid))["status"], "budget_paused")
         # 同月または使用量0の翌月: 2027-01 なら自動復帰
-        resumed = await self.db.resume_monthly_budget_paused_modal_workers("2027-01")
-        self.assertEqual(resumed, [wid])
-        self.assertEqual((await self.db.get_modal_worker(wid))["status"], "deployed")
+        # (アプリは停止済みなので、状態は再デプロイが終わるまで budget_paused のまま)
+        resumable = await self.db.list_resumable_modal_workers("2027-01")
+        self.assertEqual(resumable, [wid])
+        self.assertEqual((await self.db.get_modal_worker(wid))["status"], "budget_paused")
 
         # auto_resume_monthly=0 は復帰しない
         await self.db.update_modal_worker(wid, {"auto_resume_monthly": False})
         await self.db.mark_modal_budget_paused(wid, "2027-01")
-        self.assertEqual(await self.db.resume_monthly_budget_paused_modal_workers("2027-02"), [])
+        self.assertEqual(await self.db.list_resumable_modal_workers("2027-02"), [])
 
         # 削除
         self.assertTrue(await self.db.delete_modal_worker(wid, discord_user_id=10001))
@@ -348,13 +353,18 @@ class TestModalTemplateAndDeployer(unittest.IsolatedAsyncioTestCase):
         self.assertIn(".entrypoint([])", b_vv["modal_app.py"])
         self.assertNotIn("gosu", b_vv["modal_app.py"])
         self.assertIn("enable_gpu_snapshot", b_vv["modal_app.py"])
+        self.assertIn("MEMORY_SPEC = (2048, 8192)", b_vv["modal_app.py"])
+        self.assertIn("memory=MEMORY_SPEC", b_vv["modal_app.py"])
+        self.assertNotIn("max_inputs=", b_vv["modal_app.py"])
 
-        # 既定 VOICEVOX + COEIROINK: CUDA 12.8 5パッケージ + Volume マウント + gosu無し
+        # 既定 VOICEVOX + COEIROINK: CUDA 12.8 5パッケージ + Volume マウント + gosu無し + (4096, 12288)
         b_def = build_modal_deploy_bundle("ttsbot-modal-def1", "ttsbot-ci-def1", engines=None)
         self.assertIn("Dockerfile", b_def)
         self.assertIn("libnccl2=2.28.9-1+cuda12.9", b_def["Dockerfile"])
         self.assertIn("libcusparselt0-cuda-12", b_def["Dockerfile"])
         self.assertIn("modal.Volume.from_name", b_def["modal_app.py"])
+        self.assertIn("MEMORY_SPEC = (4096, 12288)", b_def["modal_app.py"])
+        self.assertNotIn("max_inputs=", b_def["modal_app.py"])
         self.assertNotIn("gosu", b_def["Dockerfile"])
 
         # 3 エンジン相乗り
@@ -367,6 +377,30 @@ class TestModalTemplateAndDeployer(unittest.IsolatedAsyncioTestCase):
             normalize_modal_engines(["invalid_engine"])
         with self.assertRaises(ValueError):
             build_modal_deploy_bundle("BAD NAME!", "ttsbot-ci-ok")
+
+        # 案 B: 無料ローカル NVMe (/tmp) キャッシュ + 不正ピン留めサニタイズ + 生成コード構文検証
+        b_nvme = build_modal_deploy_bundle(
+            "ttsbot-modal-nvme1",
+            "ttsbot-ci-nvme1",
+            engines=["voicevox", "coeiroink"],
+            pinned_coeiroink_models=[
+                "lilin-2.1.0",
+                "3c37646f-3881-5374-2a83-149267990abc",
+                "../evil_traversal",
+                "bad;injection()",
+            ],
+        )
+        app_src = b_nvme["modal_app.py"]
+        compile(app_src, "<modal_app>", "exec")
+        self.assertIn("/tmp/coeiroink_nvme_cache", app_src)
+        self.assertIn("_promote_coeiroink_model_to_nvme", app_src)
+        self.assertIn("os.replace", app_src)
+        self.assertIn("ci_nvme_prewarm", app_src)
+        self.assertIn('"lilin-2.1.0"', app_src)
+        self.assertIn(f"TEMPLATE_VERSION = {MODAL_APP_TEMPLATE_VERSION!r}", app_src)
+        self.assertIn("X-Modal-Template-Version", app_src)
+        self.assertNotIn("evil_traversal", app_src)
+        self.assertNotIn("bad;injection", app_src)
 
     def test_masking_and_friendly_errors(self):
         out = sanitize_modal_output("id=ak-1234567890 sec=as-abcdefghij key=wk-00001111 ws-22223333")
@@ -529,6 +563,9 @@ class TestModalTemplateAndDeployer(unittest.IsolatedAsyncioTestCase):
             return _FakeProc(0, b"https://light-squall--ttsbot-modal-abc-ttsbotmodalnode-api.us-east.modal.run\n")
 
         with patch("asyncio.create_subprocess_exec", side_effect=_fake_exec):
+            dep_logs = []
+            async def _cap_log(msg):
+                dep_logs.append(msg)
             res = await deployer.deploy_worker({
                 "token_id": "ak-1234567890",
                 "token_secret": "as-1234567890",
@@ -538,12 +575,14 @@ class TestModalTemplateAndDeployer(unittest.IsolatedAsyncioTestCase):
                 "gpu_type": "T4",
                 "scaledown_seconds": 90,
                 "max_containers": 1,
-            })
+            }, log_cb=_cap_log)
 
         self.assertEqual(
             res["endpoint_url"],
             "https://light-squall--ttsbot-modal-abc-ttsbotmodalnode-api.us-east.modal.run",
         )
+        self.assertEqual(res["template_version"], MODAL_APP_TEMPLATE_VERSION)
+        self.assertTrue(any(f"template=v{MODAL_APP_TEMPLATE_VERSION}" in m for m in dep_logs))
         self.assertEqual(captured_envs[0].get("COLUMNS"), "400")
         self.assertEqual(len(captured_envs), 2)
 
@@ -732,6 +771,32 @@ class TestModalWebAPISecurity(AioHTTPTestCase):
             stopped_cb.assert_awaited_once()
             self.assertEqual((await self.db.get_modal_worker(wid))["status"], "budget_paused")
             await live_node.close()
+
+    async def test_template_version_update_badge_flag(self):
+        alice = {"user_id": "1001", "username": "alice"}
+        with patch.object(self.web_server.auth, "get_current_user", return_value=alice), \
+             patch.object(self.web_server, "_is_admin_user", new=AsyncMock(return_value=False)):
+            r_create = await self.client.post(
+                "/api/modal/workers",
+                json={
+                    "label": "Version Node",
+                    "token_id": "ak-alice123456",
+                    "token_secret": "as-alice654321",
+                },
+            )
+            wid = (await r_create.json())["worker"]["worker_id"]
+            await self.db.update_modal_worker(wid, {
+                "status": "deployed",
+                "endpoint_url": "https://ver.modal.run",
+                "deployed_template_version": "2026.12.28.1",
+            })
+            w_old = (await (await self.client.get("/api/modal/workers")).json())["workers"][0]
+            self.assertEqual(w_old["latest_template_version"], MODAL_APP_TEMPLATE_VERSION)
+            self.assertTrue(w_old["template_update_available"])
+
+            await self.db.update_modal_worker(wid, {"deployed_template_version": MODAL_APP_TEMPLATE_VERSION})
+            w_new = (await (await self.client.get("/api/modal/workers")).json())["workers"][0]
+            self.assertFalse(w_new["template_update_available"])
 
 
 if __name__ == "__main__":

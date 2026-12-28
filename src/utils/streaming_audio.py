@@ -11,11 +11,9 @@ import wave
 import array
 import math
 import struct
-import asyncio
 import functools
 import logging
 import threading
-from typing import Optional, List, Dict, Any
 
 import discord
 

@@ -2,7 +2,7 @@
 防災情報（地震・津波・気象警報）のパースおよび日本語読み上げ・表示テキスト生成ユーティリティ
 """
 
-from typing import Dict, Any, Optional, Tuple, List
+from typing import Dict, Any, Optional
 
 # P2P地震情報の震度スケール変換
 SCALE_MAP = {
@@ -295,7 +295,6 @@ def parse_tsunami_event(data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
 def parse_weather_warning_item(item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """気象庁 map.json の単一要素から警報・特別警報の発表を抽出"""
-    info_type = item.get("infoType", "")
     headline = item.get("headlineText", "")
     office = item.get("publishingOffice", "")
     report_time = item.get("reportDatetime", "")

@@ -7,7 +7,7 @@ import asyncio
 import urllib.parse
 from urllib.parse import urlparse
 from pathlib import Path
-from typing import Optional, Dict, Any, List, Tuple, Sequence
+from typing import Optional, Dict, Any, List, Tuple, Sequence, Callable, Awaitable
 from collections import deque
 from dataclasses import asdict
 import aiosqlite
@@ -19,7 +19,7 @@ import wave
 import shutil
 import base64
 import secrets
-from datetime import datetime
+from datetime import datetime, timezone
 import socket
 import io
 import tarfile
@@ -41,7 +41,7 @@ VOICEVOX_ENGINE_IMAGE_CPU = f"voicevox/voicevox_engine:cpu-{VOICEVOX_ENGINE_VERS
 from aiohttp import web
 import discord
 
-from src.config import AppConfig, save_yaml_config, reload_config, TTSNodeConfig
+from src.config import AppConfig, reload_config, TTSNodeConfig
 from src.stt.hayamimi_client import normalize_hayamimi_lang
 from src.database import (
     Database, clamp_max_silence, normalize_auto_join_pairs, VOLUNTEER_TOKEN_PREFIX,
@@ -62,7 +62,6 @@ from src.utils.text_cleaner import TextCleaner
 from src.cogs.vc_handler import QueueItem
 import src.tts.node_pool as node_pool
 from src.tts.node_pool import (
-    scan_local_coeiroink_models,
     register_dynamic_coeiroink_models,
     DRAINING_HOSTS,
     get_all_tier_routing_orders,
@@ -74,6 +73,7 @@ from src.tts.node_pool import (
 from src.tts.ws_node_adapter import WSWorkerNode
 from src.tts.modal_node import (
     ModalServerlessNode,
+    current_utc_year_month,
     ALLOWED_MODAL_ENGINES,
     ALLOWED_MODAL_GPUS,
     ALLOWED_ROUTING_MODES,
@@ -82,10 +82,11 @@ from src.tts.modal_node import (
     DEFAULT_MONTHLY_BUDGET_USD,
     validate_modal_endpoint_url,
 )
-from src.cloud.modal_deployer import ModalDeployer, format_friendly_modal_error, sanitize_modal_output
+from src.cloud.modal_app_template import MODAL_APP_TEMPLATE_VERSION
+from src.cloud.modal_deployer import ModalDeployer, sanitize_modal_output
 from src.tts.protocols.worker_protocol import unpack_binary_chunk, HeartbeatMessage
 from src.utils.avatar_manager import get_avatar_path, has_avatar
-from src.utils.security import validate_safe_worker_ip, sanitize_worker_ip, validate_safe_path, is_safe_identifier, is_safe_model_name, safe_json_for_html_script, sanitize_filename, is_private_or_local_ip
+from src.utils.security import validate_safe_worker_ip, sanitize_worker_ip, validate_safe_path, is_safe_model_name, sanitize_filename, is_private_or_local_ip
 from src.utils.system_info import get_host_system_info
 from .auth import DiscordAuth
 
@@ -193,6 +194,10 @@ class WebServer:
         self.volunteer_ws_by_token: Dict[str, set] = {}
         self.modal_deployer = ModalDeployer()
         self._modal_deploy_tasks: Dict[str, asyncio.Task] = {}
+        self._modal_jobs: set = set()  # デプロイ・同期・停止・撤去の実行中ワーカー (二重実行防止)
+        self._modal_resume_attempts: Dict[str, float] = {}
+        if tts_manager is not None:
+            tts_manager.modal_resume_handler = self.resume_budget_paused_modal_workers
         self._worker_settings_cache: Optional[Dict[str, Dict[str, Any]]] = None
         # Master → Agent 呼び出しに付与する共有トークン (入れ替えに追従するため設定から都度取得)
         configure_agent_auth(lambda: getattr(self.config, "worker_shared_secret", ""))
@@ -3985,7 +3990,7 @@ class WebServer:
 
     async def api_get_ai_suggestions(self, request: web.Request) -> web.Response:
         """AI提案単語リストを取得 (認証必須)"""
-        user = self._require_auth(request)
+        self._require_auth(request)
         guild, _ = await self._get_guild_and_perms(request, request.query.get("guild_id"))
         status = request.query.get("status", "pending")
         suggestions = await self.db.get_ai_suggestions(guild.id, status=status)
@@ -3996,7 +4001,7 @@ class WebServer:
 
     async def api_approve_ai_suggestion(self, request: web.Request) -> web.Response:
         """AI提案を承認して本辞書へ登録 (管理者または担当ロールのみ)"""
-        user = self._require_auth(request)
+        self._require_auth(request)
         try:
             s_id = int(request.match_info.get("id", 0))
         except ValueError:
@@ -4020,7 +4025,7 @@ class WebServer:
 
     async def api_reject_ai_suggestion(self, request: web.Request) -> web.Response:
         """AI提案を却下 (管理者または担当ロールのみ)"""
-        user = self._require_auth(request)
+        self._require_auth(request)
         try:
             s_id = int(request.match_info.get("id", 0))
         except ValueError:
@@ -4041,7 +4046,7 @@ class WebServer:
 
     async def api_delete_ai_suggestion(self, request: web.Request) -> web.Response:
         """AI提案を物理削除 (管理者または担当ロールのみ)"""
-        user = self._require_auth(request)
+        self._require_auth(request)
         try:
             s_id = int(request.match_info.get("id", 0))
         except ValueError:
@@ -4098,7 +4103,7 @@ class WebServer:
 
     async def api_import_dict_batch(self, request: web.Request) -> web.Response:
         """単語辞書テキスト一括インポート (単語:読み方リスト)"""
-        user = self._require_auth(request)
+        self._require_auth(request)
         data = await request.json()
         guild, perms = await self._get_guild_and_perms(request, data.get("guild_id"))
 
@@ -5038,7 +5043,7 @@ class WebServer:
 
     async def api_get_mycoeiroink_list(self, request: web.Request) -> web.Response:
         """MYCOEIROINK配布者リストの取得 (検索・ページネーション・導入状況判定)"""
-        user = self._require_auth(request)
+        self._require_auth(request)
         q = request.query.get("q", "")
         try:
             page = int(request.query.get("page", 1))
@@ -5077,7 +5082,7 @@ class WebServer:
 
     async def api_get_mycoeiroink_character(self, request: web.Request) -> web.Response:
         """指定UUIDのMYCOEIROINK配布キャラクター詳細（任意取得）"""
-        user = self._require_auth(request)
+        self._require_auth(request)
         uuid = request.match_info.get("uuid", "")
         char = await self.mycoeiroink.get_speaker_by_uuid(uuid)
         if not char:
@@ -5284,7 +5289,7 @@ class WebServer:
 
     async def api_trigger_disaster_test(self, request: web.Request) -> web.Response:
         """防災速報のテスト発信"""
-        user = self._require_auth(request)
+        self._require_auth(request)
         try:
             data = await request.json()
         except Exception:
@@ -5308,7 +5313,7 @@ class WebServer:
 
     async def api_update_disaster_config(self, request: web.Request) -> web.Response:
         """ギルドの防災速報設定の更新"""
-        user = self._require_auth(request)
+        self._require_auth(request)
         try:
             data = await request.json()
         except Exception:
@@ -9051,13 +9056,73 @@ class WebServer:
             tsec = rec.get("token_secret") or ""
             app_name = rec.get("app_name") or ""
             if tid and tsec and app_name:
-                ok, msg = await self.modal_deployer.stop_worker(tid, tsec, app_name)
+                async with self.modal_deployer.get_worker_lock(worker_id):
+                    # デプロイの完了を待つ間に復帰していたら止めない
+                    latest = await self.db.get_modal_worker(worker_id)
+                    if not latest or latest.get("status") != "budget_paused":
+                        return
+                    ok, msg = await self.modal_deployer.stop_worker(tid, tsec, app_name)
                 if ok:
                     logger.info(f"🛑 [Modal Budget Breaker] Stopped Modal app '{app_name}' ({worker_id}).")
                 else:
                     logger.warning(f"⚠️ [Modal Budget Breaker] Stop failed for '{app_name}': {msg}")
         except Exception as e:
             logger.warning(f"⚠️ [Modal Budget Breaker] Exception stopping {worker_id}: {e}")
+
+    _MODAL_STABLE_STATUSES = ("deployed", "stopped", "budget_paused", "registered", "error")
+    _MODAL_BUSY_MESSAGE = "現在デプロイ・モデル同期・停止のいずれかが実行中です。完了後にもう一度お試しください。"
+
+    def _reserve_modal_job(self, worker_id: str) -> bool:
+        """このワーカーへの操作を 1 つに限定する (await を挟まず判定と予約を行う)"""
+        if worker_id in self._modal_jobs or self.modal_deployer.get_worker_lock(worker_id).locked():
+            return False
+        self._modal_jobs.add(worker_id)
+        return True
+
+    @classmethod
+    def _modal_status_before_job(cls, rec: Dict[str, Any]) -> str:
+        """処理中の表示に書き換わる前の状態"""
+        for key in ("status", "status_before_job"):
+            if rec.get(key) in cls._MODAL_STABLE_STATUSES:
+                return str(rec[key])
+        return "error"
+
+    async def _start_modal_job(self, worker_id: str, rec: Dict[str, Any], status: str, run: Callable[[str], Awaitable[None]]) -> None:
+        """予約済みワーカーの作業前状態を保存し、バックグラウンド処理を始める"""
+        async def runner() -> None:
+            try:
+                await run(worker_id)
+            finally:
+                self._modal_jobs.discard(worker_id)
+
+        try:
+            await self.db.update_modal_worker(
+                worker_id,
+                {"status": status, "status_before_job": self._modal_status_before_job(rec), "last_error": ""},
+            )
+            self._modal_deploy_tasks[worker_id] = safe_create_task(runner(), name=f"modal_{status}_{worker_id}")
+        except BaseException:
+            self._modal_jobs.discard(worker_id)
+            raise
+
+    async def resume_budget_paused_modal_workers(self, year_month: str) -> List[str]:
+        """月替わりや予算増額で使えるようになったワーカーを再デプロイして復帰させる (失敗時は 1 時間後に再試行)"""
+        started: List[str] = []
+        for worker_id in await self.db.list_resumable_modal_workers(year_month):
+            now = time.monotonic()
+            if now - self._modal_resume_attempts.get(worker_id, float("-inf")) < 3600.0:
+                continue
+            if not self._reserve_modal_job(worker_id):
+                continue
+            self._modal_resume_attempts[worker_id] = now
+            rec = await self.db.get_modal_worker(worker_id)
+            if not rec:
+                self._modal_jobs.discard(worker_id)
+                continue
+            logger.info(f"🌅 [Modal] Redeploying budget-paused worker '{worker_id}' for {year_month}.")
+            await self._start_modal_job(worker_id, rec, "deploying", self._run_modal_deploy_task)
+            started.append(worker_id)
+        return started
 
     def _register_modal_worker_record(self, rec: Dict[str, Any]) -> Optional[ModalServerlessNode]:
         """DB レコード (include_secrets=True) から ModalServerlessNode を構築・プール登録"""
@@ -9078,7 +9143,10 @@ class WebServer:
         return node
 
     async def restore_modal_workers_to_pool(self) -> int:
-        """起動時に DB 上の deployed 状態 Modal ワーカーを TTSNodePool へ復元登録"""
+        """起動時に DB 上の deployed 状態 Modal ワーカーを TTSNodePool へ復元登録
+
+        中断した作業の復旧も行うため、稼働系になってから呼ぶ (待機系から呼ぶと稼働系の作業中の状態を壊す)
+        """
         if not self.db or not self.tts_manager:
             return 0
         try:
@@ -9136,6 +9204,7 @@ class WebServer:
             return
         async with lock:
             log_lines: List[str] = []
+            prev_status = "error"
 
             async def append_log(msg: str) -> None:
                 ts = datetime.now().strftime("%H:%M:%S")
@@ -9147,12 +9216,12 @@ class WebServer:
                 rec = await self.db.get_modal_worker(worker_id, include_secrets=True)
                 if not rec:
                     return
+                prev_status = self._modal_status_before_job(rec)
                 tid = rec.get("token_id") or ""
                 tsec = rec.get("token_secret") or ""
                 if not tid or not tsec:
                     raise RuntimeError("保存済みの Modal API トークンを復号できませんでした。トークンを再登録してください。")
 
-                await self.db.update_modal_worker(worker_id, {"status": "deploying", "last_error": ""})
                 await append_log("Proxy Auth トークンを確認・準備中...")
                 proxy_info = await self.modal_deployer.ensure_proxy_token(
                     tid,
@@ -9196,32 +9265,51 @@ class WebServer:
 
                 await self.db.update_modal_worker(worker_id, {"status": "deploying"})
                 rec_latest = await self.db.get_modal_worker(worker_id, include_secrets=True) or rec
-                deploy_res = await self.modal_deployer.deploy_worker(rec_latest, log_cb=append_log)
+                nvme_pins = await self._get_pinned_coeiroink_dirs() if "coeiroink" in (rec_latest.get("engines") or []) else None
+                deploy_res = await self.modal_deployer.deploy_worker(rec_latest, pinned_models=nvme_pins, log_cb=append_log)
                 endpoint_url = deploy_res["endpoint_url"]
                 full_log = sanitize_modal_output(
                     "\n".join(log_lines) + "\n\n--- Modal Deploy Output ---\n" + str(deploy_res.get("log") or ""),
                     secrets_to_mask=(tid, tsec, proxy_info["proxy_key"], proxy_info["proxy_secret"]),
                 )
+                over_budget = float(rec_latest.get("effective_cost_usd") or 0.0) >= float(rec_latest.get("monthly_budget_usd") or 28.0)
                 await self.db.update_modal_worker(
                     worker_id,
                     {
                         "endpoint_url": endpoint_url,
-                        "status": "deployed",
+                        "status": "budget_paused" if over_budget else "deployed",
+                        "status_before_job": "",
+                        "deployed_models": synced_models,
                         "last_error": "",
                         "last_deploy_log": full_log,
-                        "last_deployed_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        "deployed_template_version": str(deploy_res.get("template_version") or MODAL_APP_TEMPLATE_VERSION),
+                        "last_deployed_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
                     },
                 )
+                if over_budget:
+                    # デプロイ中に上限へ達した場合は、使える状態にせず止める
+                    await self.modal_deployer.stop_worker(tid, tsec, rec_latest.get("app_name") or "")
+                    logger.warning(f"🛑 [Modal] Worker '{worker_id}' reached its budget during deploy. Stopped.")
+                    return
+                await self.db.clear_modal_budget_paused(worker_id, current_utc_year_month())
+                self._modal_resume_attempts.pop(worker_id, None)
                 final_rec = await self.db.get_modal_worker(worker_id, include_secrets=True)
                 if final_rec and final_rec.get("enabled"):
                     self._register_modal_worker_record(final_rec)
-                logger.info(f"☁️ [Modal] Deployed worker '{worker_id}' -> {endpoint_url}")
+                logger.info(
+                    f"☁️ [Modal] Deployed worker '{worker_id}' (template=v{deploy_res.get('template_version') or MODAL_APP_TEMPLATE_VERSION}) -> {endpoint_url}"
+                )
             except Exception as e:
                 err_msg = sanitize_modal_output(str(e))
                 await append_log(f"ERROR: {err_msg}")
                 await self.db.update_modal_worker(
                     worker_id,
-                    {"status": "error", "last_error": err_msg[:500]},
+                    {
+                        # 失敗しても以前のアプリは残っているため、作業前の状態へ戻す
+                        "status": prev_status if prev_status in ("deployed", "stopped", "budget_paused") else "error",
+                        "status_before_job": "",
+                        "last_error": err_msg[:500],
+                    },
                 )
                 logger.warning(f"⚠️ [Modal] Deploy failed for worker '{worker_id}': {err_msg[:300]}")
             finally:
@@ -9234,7 +9322,7 @@ class WebServer:
             return
         async with lock:
             log_lines: List[str] = []
-            prev_status = "deployed"
+            prev_status = "error"
 
             async def append_log(msg: str) -> None:
                 ts = datetime.now().strftime("%H:%M:%S")
@@ -9245,10 +9333,9 @@ class WebServer:
                 rec = await self.db.get_modal_worker(worker_id, include_secrets=True)
                 if not rec:
                     return
-                prev_status = rec.get("status") or "registered"
+                prev_status = self._modal_status_before_job(rec)
                 tid = rec.get("token_id") or ""
                 tsec = rec.get("token_secret") or ""
-                await self.db.update_modal_worker(worker_id, {"status": "syncing_models", "last_error": ""})
                 model_dir = Path(os.getenv("COEIROINK_MODEL_DIR", "/app/coeiroink_models"))
                 pins = await self._get_pinned_coeiroink_dirs() if rec.get("coeiroink_sync_mode") == "pinned" else None
                 async def on_model_synced(latest_list: List[str]) -> None:
@@ -9265,21 +9352,32 @@ class WebServer:
                     progress_cb=append_log,
                     on_model_synced=on_model_synced,
                 )
-                restore_status = prev_status if prev_status in ("deployed", "stopped", "registered", "budget_paused") else "registered"
+                # 追加したモデルは再デプロイで初めてコンテナから使えるため、稼働中ノードの対応モデルは変えない
                 await self.db.update_modal_worker(
                     worker_id,
-                    {"synced_models": sync_res["synced_models"], "status": restore_status, "last_error": ""},
+                    {
+                        "synced_models": sync_res["synced_models"],
+                        "status": prev_status,
+                        "status_before_job": "",
+                        "last_error": "",
+                    },
                 )
-                if self.tts_manager and worker_id in self.tts_manager.modal_worker_nodes:
-                    self.tts_manager.modal_worker_nodes[worker_id].synced_models = [
-                        str(m).lower() for m in sync_res["synced_models"]
-                    ]
+                if prev_status == "deployed" and self._modal_models_pending(await self.db.get_modal_worker(worker_id) or {}):
+                    await append_log("追加したモデルは「再デプロイ」後に使えるようになります。")
             except Exception as e:
                 err_msg = sanitize_modal_output(str(e))
                 await append_log(f"ERROR: {err_msg}")
-                await self.db.update_modal_worker(worker_id, {"status": prev_status if prev_status == "deployed" else "error", "last_error": err_msg[:500]})
+                await self.db.update_modal_worker(worker_id, {"status": prev_status, "status_before_job": "", "last_error": err_msg[:500]})
             finally:
                 self._modal_deploy_tasks.pop(worker_id, None)
+
+    @staticmethod
+    def _modal_models_pending(rec: Dict[str, Any]) -> int:
+        """同期済みだが、再デプロイするまで使えないモデルの数"""
+        deployed = rec.get("deployed_models")
+        if not isinstance(deployed, list) or "coeiroink" not in (rec.get("engines") or []):
+            return 0
+        return len(set(rec.get("synced_models") or []) - set(deployed))
 
     async def api_modal_workers_list(self, request: web.Request) -> web.Response:
         """Modal ワーカー一覧 (管理者は ?all=1 で全件、一般ユーザーは自分のみ)"""
@@ -9302,6 +9400,12 @@ class WebServer:
                     w["api_synced_at"] = getattr(node, "api_synced_at", w.get("api_synced_at"))
                     w["billing_source"] = "api_hybrid"
             w["synced_models_count"] = len(w.get("synced_models") or [])
+            w["models_pending_redeploy"] = self._modal_models_pending(w) if w.get("status") == "deployed" else 0
+            w["latest_template_version"] = MODAL_APP_TEMPLATE_VERSION
+            w["template_update_available"] = bool(
+                w.get("status") == "deployed"
+                and (w.get("deployed_template_version") or "") != MODAL_APP_TEMPLATE_VERSION
+            )
             w["is_owner"] = int(w.get("discord_user_id") or 0) == int(user["user_id"])
         return web.json_response({"status": "ok", "workers": workers, "is_admin": is_sys_admin})
 
@@ -9381,10 +9485,24 @@ class WebServer:
                 or str(updated.get("gpu_type") or "T4").upper() != prev_gpu
                 or int(updated.get("scaledown_seconds") or 90) != prev_scaledown
                 or int(updated.get("max_containers") or 1) != prev_max_c
+                or "token_id" in validated
+                or "token_secret" in validated
             )
         )
 
-        if self.tts_manager and worker_id in self.tts_manager.modal_worker_nodes and updated:
+        in_pool = bool(self.tts_manager and worker_id in self.tts_manager.modal_worker_nodes)
+        if validated.get("enabled") and updated and updated.get("status") == "deployed" and not in_pool:
+            # 無効のまま起動した場合など、プールに居ないワーカーを有効化した
+            full_rec = await self.db.get_modal_worker(worker_id, include_secrets=True)
+            if full_rec:
+                self._register_modal_worker_record(full_rec)
+        if "monthly_budget_usd" in validated and updated and updated.get("status") == "budget_paused":
+            # 予算を上げた場合は、前回の失敗による待ち時間を挟まず復帰を試みる
+            self._modal_resume_attempts.pop(worker_id, None)
+            await self.resume_budget_paused_modal_workers(current_utc_year_month())
+            updated = await self.db.get_modal_worker(worker_id, include_secrets=False)
+
+        if in_pool and worker_id in self.tts_manager.modal_worker_nodes and updated:
             live_node = self.tts_manager.modal_worker_nodes[worker_id]
             safe_live_patch = dict(updated)
             # 再デプロイが必要な項目は実稼働コンテナと乖離しないよう安全反映
@@ -9398,6 +9516,9 @@ class WebServer:
             safe_live_patch.pop("gpu_type", None)
             safe_live_patch.pop("scaledown_seconds", None)
             safe_live_patch.pop("max_containers", None)
+            # - status 等は DB 側の作業状態 (同期中など)。稼働中のコンテナは動き続けているので反映しない
+            for key in ("status", "endpoint_url"):
+                safe_live_patch.pop(key, None)
             live_node.update_from_record(safe_live_patch)
 
         return web.json_response({"status": "ok", "worker": updated, "needs_redeploy": needs_redeploy})
@@ -9408,11 +9529,15 @@ class WebServer:
         rec, err_resp, _ = await self._get_modal_worker_with_auth(request, worker_id, include_secrets=False)
         if err_resp or not rec:
             return err_resp or web.json_response({"status": "error"}, status=404)
-        if self.modal_deployer.get_worker_lock(worker_id).locked():
-            return web.json_response({"status": "error", "message": "現在デプロイまたはモデル同期が実行中です。"}, status=409)
-        await self.db.update_modal_worker(worker_id, {"status": "deploying", "last_error": ""})
-        task = safe_create_task(self._run_modal_deploy_task(worker_id), name=f"modal_deploy_{worker_id}")
-        self._modal_deploy_tasks[worker_id] = task
+        budget = float(rec.get("monthly_budget_usd") or 28.0)
+        if float(rec.get("effective_cost_usd") or 0.0) >= budget:
+            return web.json_response(
+                {"status": "error", "message": f"今月の消費額が予算上限 (${budget:.2f}) に達しています。上限を上げてからデプロイしてください。"},
+                status=409,
+            )
+        if not self._reserve_modal_job(worker_id):
+            return web.json_response({"status": "error", "message": self._MODAL_BUSY_MESSAGE}, status=409)
+        await self._start_modal_job(worker_id, rec, "deploying", self._run_modal_deploy_task)
         return web.json_response({"status": "accepted", "worker_id": worker_id, "message": "Modal デプロイを開始しました。"}, status=202)
 
     async def api_modal_workers_sync_models(self, request: web.Request) -> web.Response:
@@ -9423,16 +9548,38 @@ class WebServer:
             return err_resp or web.json_response({"status": "error"}, status=404)
         if "coeiroink" not in (rec.get("engines") or []):
             return web.json_response({"status": "error", "message": "このワーカーでは COEIROINK が有効化されていません。"}, status=400)
-        if self.modal_deployer.get_worker_lock(worker_id).locked():
-            return web.json_response({"status": "error", "message": "現在デプロイまたはモデル同期が実行中です。"}, status=409)
-        await self.db.update_modal_worker(worker_id, {"status": "syncing_models", "last_error": ""})
-        task = safe_create_task(self._run_modal_sync_task(worker_id), name=f"modal_sync_{worker_id}")
-        self._modal_deploy_tasks[worker_id] = task
+        if not self._reserve_modal_job(worker_id):
+            return web.json_response({"status": "error", "message": self._MODAL_BUSY_MESSAGE}, status=409)
+        await self._start_modal_job(worker_id, rec, "syncing_models", self._run_modal_sync_task)
         return web.json_response({"status": "accepted", "worker_id": worker_id, "message": "COEIROINK モデル差分同期を開始しました。"}, status=202)
 
-    async def sync_modal_worker_billing(self, worker_id: str) -> Dict[str, Any]:
+    @staticmethod
+    def _modal_workspace_key(rec: Dict[str, Any]) -> str:
+        """請求がまとめられる単位 (ワークスペース)。URL は https://<workspace>--<app>...modal.run の形"""
+        host = str(rec.get("endpoint_url") or "").partition("://")[2]
+        workspace, sep, _ = host.partition("--")
+        return f"ws:{workspace.lower()}" if sep and workspace else f"token:{rec.get('token_id') or rec.get('worker_id')}"
+
+    async def _modal_billing_share(self, rec: Dict[str, Any]) -> float:
+        """公式の請求額はワークスペース合計なので、同居するワーカー間で推定利用額に応じて分ける"""
+        key = self._modal_workspace_key(rec)
+        siblings = [
+            w for w in await self.db.list_modal_workers(discord_user_id=None, include_secrets=True)
+            if self._modal_workspace_key(w) == key or w.get("token_id") == rec.get("token_id")
+        ]
+        if len(siblings) <= 1:
+            return 1.0
+        total = sum(float(w.get("est_cost_usd") or 0.0) for w in siblings)
+        if total <= 0.0:
+            return 1.0 / len(siblings)
+        return float(rec.get("est_cost_usd") or 0.0) / total
+
+    async def sync_modal_worker_billing(
+        self,
+        worker_id: str,
+        summary_cache: Optional[Dict[str, Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
         """Modal 公式 billing summary を取得して DB・稼働中ノードへハイブリッド反映する"""
-        from src.tts.modal_node import current_utc_year_month
         rec = await self.db.get_modal_worker(worker_id, include_secrets=True)
         if not rec:
             raise RuntimeError("Modal ワーカーが見つかりません。")
@@ -9442,7 +9589,13 @@ class WebServer:
             raise RuntimeError("保存済みの Modal API トークンを復号できませんでした。")
 
         ym = current_utc_year_month()
-        summary = await self.modal_deployer.fetch_billing_summary(tid, tsec, year_month=ym)
+        cache_key = self._modal_workspace_key(rec)
+        summary = (summary_cache or {}).get(cache_key)
+        if summary is None:
+            summary = await self.modal_deployer.fetch_billing_summary(tid, tsec, year_month=ym)
+            if summary_cache is not None:
+                summary_cache[cache_key] = summary
+        share = await self._modal_billing_share(rec)
 
         node = getattr(self.tts_manager, "modal_worker_nodes", {}).get(worker_id) if self.tts_manager else None
         last_synth = float(getattr(node, "_last_synth_monotonic", 0.0)) if node else 0.0
@@ -9451,9 +9604,9 @@ class WebServer:
         synced = await self.db.sync_modal_billing_summary(
             worker_id=worker_id,
             year_month=ym,
-            metered_cost_usd=summary["metered_cost_usd"],
-            billed_cost_usd=summary["billed_cost_usd"],
-            credits_usd=summary["credits_usd"],
+            metered_cost_usd=summary["metered_cost_usd"] * share,
+            billed_cost_usd=summary["billed_cost_usd"] * share,
+            credits_usd=summary["credits_usd"] * share,
             idle_reset=idle_reset,
         )
         breaker_triggered = False
@@ -9478,6 +9631,7 @@ class WebServer:
             logger.debug(f"[Modal Billing Sync] list error: {e}")
             return 0
         synced_count = 0
+        summary_cache: Dict[str, Dict[str, Any]] = {}
         for w in workers:
             if not w.get("enabled"):
                 continue
@@ -9485,7 +9639,7 @@ class WebServer:
             if not wid:
                 continue
             try:
-                await self.sync_modal_worker_billing(wid)
+                await self.sync_modal_worker_billing(wid, summary_cache)
                 synced_count += 1
             except Exception as e:
                 logger.warning(f"⚠️ [Modal Billing Sync] Failed for worker '{wid}': {sanitize_modal_output(str(e))[:200]}")
@@ -9532,23 +9686,56 @@ class WebServer:
         rec, err_resp, user = await self._get_modal_worker_with_auth(request, worker_id, include_secrets=True)
         if err_resp or not rec:
             return err_resp or web.json_response({"status": "error"}, status=404)
-        if self.tts_manager:
-            self.tts_manager.unregister_modal_worker_node(worker_id)
-        ok, msg = await self.modal_deployer.stop_worker(rec.get("token_id") or "", rec.get("token_secret") or "", rec.get("app_name") or "")
-        await self.db.update_modal_worker(worker_id, {"status": "stopped", "last_error": "" if ok else sanitize_modal_output(msg)[:300]})
+        if not self._reserve_modal_job(worker_id):
+            return web.json_response({"status": "error", "message": self._MODAL_BUSY_MESSAGE}, status=409)
+        try:
+            async with self.modal_deployer.get_worker_lock(worker_id):
+                if self.tts_manager:
+                    self.tts_manager.unregister_modal_worker_node(worker_id)
+                ok, msg = await self.modal_deployer.stop_worker(rec.get("token_id") or "", rec.get("token_secret") or "", rec.get("app_name") or "")
+                await self.db.update_modal_worker(
+                    worker_id,
+                    {"status": "stopped", "status_before_job": "", "last_error": "" if ok else sanitize_modal_output(msg)[:300]},
+                )
+        finally:
+            self._modal_jobs.discard(worker_id)
         logger.info(f"🛑 [Modal] Stopped worker '{worker_id}' (by user {user['user_id']}, ok={ok})")
         return web.json_response({"status": "ok" if ok else "error", "message": "Modal アプリを停止しました。" if ok else msg}, status=200 if ok else 500)
 
     async def api_modal_workers_delete(self, request: web.Request) -> web.Response:
-        """完全撤去: プール除外 + アプリ停止 + Proxy Token 削除 + DB/暗号化トークン削除"""
+        """完全撤去: プール除外 + アプリ停止 + Proxy Token 削除 + DB/暗号化トークン削除
+
+        Modal 側の後始末に失敗したら、やり直せるよう登録を残す (?force=1 なら登録だけでも削除する)
+        """
         worker_id = request.match_info.get("worker_id", "")
         rec, err_resp, user = await self._get_modal_worker_with_auth(request, worker_id, include_secrets=True)
         if err_resp or not rec:
             return err_resp or web.json_response({"status": "error"}, status=404)
-        if self.tts_manager:
-            self.tts_manager.unregister_modal_worker_node(worker_id)
-        teardown = await self.modal_deployer.teardown_worker(rec)
-        await self.db.delete_modal_worker(worker_id)
+        force = request.query.get("force") == "1"
+        if not self._reserve_modal_job(worker_id):
+            return web.json_response({"status": "error", "message": self._MODAL_BUSY_MESSAGE}, status=409)
+        try:
+            async with self.modal_deployer.get_worker_lock(worker_id):
+                if self.tts_manager:
+                    self.tts_manager.unregister_modal_worker_node(worker_id)
+                teardown = await self.modal_deployer.teardown_worker(rec)
+                if teardown.get("warnings") and not force:
+                    detail = sanitize_modal_output(" / ".join(str(m) for m in teardown["warnings"]))[:400]
+                    await self.db.update_modal_worker(
+                        worker_id, {"status": "error", "status_before_job": "", "last_error": f"撤去失敗: {detail}"}
+                    )
+                    return web.json_response(
+                        {
+                            "status": "error",
+                            "can_force": True,
+                            "teardown": teardown,
+                            "message": f"Modal 側の撤去に失敗したため、登録を残しました: {detail}",
+                        },
+                        status=502,
+                    )
+                await self.db.delete_modal_worker(worker_id)
+        finally:
+            self._modal_jobs.discard(worker_id)
         logger.info(f"🗑️ [Modal] Removed worker '{worker_id}' (by user {user['user_id']}, teardown={teardown})")
         return web.json_response({"status": "ok", "teardown": teardown})
 

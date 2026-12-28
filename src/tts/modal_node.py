@@ -3,7 +3,7 @@ Modal サーバーレス GPU ノードアダプタ (ModalServerlessNode)
 - TTSNode を継承し、TTSNodePool と完全互換
 - 1 往復統合エンドポイント (/tts) + wav_gzip (compresslevel=1) + Keep-Alive 接続再利用
 - Mecari 事前計算クエリ (precomputed_query / prosodyDetail) 完全透過
-- 安全係数 1.15x 付き推定 GPU 稼働秒数・月額予算オートブレーカー (既定 $28.0 / 月)
+- 安全係数付き推定 GPU 稼働秒数・月額予算オートブレーカー (既定 $28.0 / 月)
 - scale_to_zero = True (定期ヘルスチェック・ハートビートタイムアウト・通常プリウォーム対象外)
 """
 
@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 import aiohttp
 
 from src.config import TTSNodeConfig
-from src.tts.base import TTSConnectionError, TTSError
+from src.tts.base import EngineScopedTTSError, TTSConnectionError, TTSError
 from src.tts.node_pool import TTSNode
 from src.utils.alert_service import (
     CATEGORY_WORKER,
@@ -30,13 +30,23 @@ from src.utils.async_task import safe_create_task
 
 logger = logging.getLogger(__name__)
 
-# Modal サーバーレス GPU 単価 ($/秒、us-east 基準)
+# Modal サーバーレス GPU 単価 ($/秒、2026-12 時点の公式価格)
 MODAL_GPU_RATES_PER_SEC: Dict[str, float] = {
-    "T4": 0.000164,
-    "L4": 0.000222,
-    "A10G": 0.000306,
+    "T4": 0.000150,
+    "L4": 0.000206,
+    "A10G": 0.000275,
 }
-MODAL_SAFETY_MULTIPLIER: float = 1.15
+# GPU とは別に課金される CPU・メモリの分を含めて多めに見積もる係数
+MODAL_SAFETY_MULTIPLIER: float = 1.25
+
+# 未起動コンテナの起動待ち。初回はモデル読み込みとスナップショット作成で数分かかることがある
+MODAL_BOOT_TIMEOUT_SECONDS: float = 180.0
+DEFAULT_COLD_START_MS: float = 30000.0
+# 連続失敗時の隔離時間 (起動し続けるだけで課金されるため段階的に延ばす)
+FAILURE_BACKOFF_SECONDS = (25.0, 60.0, 180.0, 600.0, 1800.0)
+BOOT_FAILURE_COOLDOWN_SECONDS: float = 600.0
+ENGINE_MISSING_COOLDOWN_SECONDS: float = 1800.0
+DRAIN_TIMEOUT_SECONDS: float = 60.0
 ALLOWED_MODAL_GPUS = frozenset(MODAL_GPU_RATES_PER_SEC.keys())
 ALLOWED_MODAL_ENGINES = ("voicevox", "coeiroink", "sharevox")
 DEFAULT_MODAL_ENGINES = ["voicevox", "coeiroink"]
@@ -153,12 +163,7 @@ class ModalServerlessNode(TTSNode):
         else:
             self.supported_engines = list(DEFAULT_MODAL_ENGINES)
 
-        raw_models = worker_record.get("synced_models")
-        self.synced_models: List[str] = (
-            [str(m).strip().lower() for m in raw_models if str(m).strip()]
-            if isinstance(raw_models, list)
-            else []
-        )
+        self.synced_models: List[str] = self._usable_models(worker_record) or []
         self.coeiroink_sync_mode: str = str(worker_record.get("coeiroink_sync_mode") or "all")
         self.gpu_type: str = gpu_type
         self.scaledown_seconds: int = max(20, min(300, int(worker_record.get("scaledown_seconds") or 90)))
@@ -186,8 +191,14 @@ class ModalServerlessNode(TTSNode):
         self.usage_year_month: str = str(worker_record.get("usage_year_month") or current_utc_year_month())
 
         self._warm_until_monotonic: float = 0.0
-        self._billed_until_monotonic: float = 0.0
+        # コンテナごとの [最後の要求の終了時刻, 課金済み時刻] (同時に動いた台数分を計上する)
+        self._billing_slots: List[List[float]] = []
         self._last_synth_monotonic: float = 0.0
+        self._cold_start_ms: float = DEFAULT_COLD_START_MS
+        self._consecutive_failures: int = 0
+        self._engine_failures: Dict[str, int] = {}
+        self._engine_unhealthy_until: Dict[str, float] = {}
+        self._warmup_task: Optional[asyncio.Task] = None
         self._billing_lock = asyncio.Lock()
         self._db = db
         self._on_budget_exceeded = on_budget_exceeded
@@ -222,8 +233,23 @@ class ModalServerlessNode(TTSNode):
         return time.monotonic() < self._warm_until_monotonic
 
     @property
+    def cold_start_penalty_ms(self) -> float:  # type: ignore[override]
+        return 0.0 if self.is_warm else self._cold_start_ms
+
+    @staticmethod
+    def _usable_models(worker_record: Dict[str, Any]) -> Optional[List[str]]:
+        """稼働中コンテナで使える COEIROINK モデル (同期済みでも再デプロイ前のものは含めない)"""
+        raw = worker_record.get("deployed_models")
+        if not isinstance(raw, list):
+            raw = worker_record.get("synced_models")
+        if not isinstance(raw, list):
+            return None
+        return [str(m).strip().lower() for m in raw if str(m).strip()]
+
+    @property
     def is_available(self) -> bool:
-        if not self.enabled or self.draining or not self.is_healthy:
+        # ハートビートを送らないノードなので is_healthy では判定せず、隔離時間が過ぎたら再試行を許す
+        if not self.enabled or self.draining:
             return False
         if self.budget_paused or self.status != "deployed":
             return False
@@ -256,6 +282,8 @@ class ModalServerlessNode(TTSNode):
         eng = str(engine or "").strip().lower()
         if eng not in self.supported_engines:
             return False
+        if time.time() < self._engine_unhealthy_until.get(eng, 0.0):
+            return False
         if eng != "coeiroink" or not model_name:
             return True
         if not self.synced_models:
@@ -283,7 +311,52 @@ class ModalServerlessNode(TTSNode):
             self._http_session = aiohttp.ClientSession(connector=connector)
         return self._http_session
 
+    @staticmethod
+    def _backoff_seconds(failures: int) -> float:
+        return FAILURE_BACKOFF_SECONDS[min(max(1, failures), len(FAILURE_BACKOFF_SECONDS)) - 1]
+
+    def mark_success(self, latency_ms: float = 0.0) -> None:
+        self._consecutive_failures = 0
+        super().mark_success(latency_ms)
+
+    def mark_failed(
+        self,
+        cooldown_seconds: float = 25.0,
+        reason: str = "",
+        details: Optional[str] = None,
+        engine_name: Optional[str] = None,
+    ) -> None:
+        """ノード全体の失敗。連続するほど隔離を延ばし、時間が過ぎれば自動で再試行する"""
+        if time.time() >= self.unhealthy_until:
+            self._consecutive_failures += 1
+        super().mark_failed(
+            cooldown_seconds=max(cooldown_seconds, self._backoff_seconds(self._consecutive_failures)),
+            reason=reason,
+            details=details,
+            engine_name=engine_name,
+        )
+
+    def mark_engine_failed(self, engine_name: str, reason: str = "", cooldown_seconds: Optional[float] = None) -> None:
+        """1 エンジンだけを一時的に外す (相乗りしているほかのエンジンは使い続ける)"""
+        eng = str(engine_name or "").strip().lower()
+        now = time.time()
+        if now >= self._engine_unhealthy_until.get(eng, 0.0):
+            self._engine_failures[eng] = self._engine_failures.get(eng, 0) + 1
+        self.failed_requests += 1
+        cooldown = cooldown_seconds if cooldown_seconds else self._backoff_seconds(self._engine_failures.get(eng, 1))
+        self._engine_unhealthy_until[eng] = max(self._engine_unhealthy_until.get(eng, 0.0), now + cooldown)
+        logger.warning(f"⚠️ [Modal] '{self.label}' の {eng.upper()} を {cooldown:.0f} 秒外します: {reason[:300]}")
+
+    async def drain_and_close(self, timeout: float = DRAIN_TIMEOUT_SECONDS) -> None:
+        """プールから外した後、処理中の要求が終わるのを待って閉じる"""
+        deadline = time.monotonic() + timeout
+        while self.active_count > 0 and time.monotonic() < deadline:
+            await asyncio.sleep(0.2)
+        await self.close()
+
     async def close(self) -> None:
+        if self._warmup_task is not None and not self._warmup_task.done():
+            self._warmup_task.cancel()
         if self._http_session and not self._http_session.closed:
             try:
                 await self._http_session.close()
@@ -312,8 +385,9 @@ class ModalServerlessNode(TTSNode):
                 for e in worker_record["engines"]
                 if str(e).strip().lower() in ALLOWED_MODAL_ENGINES
             ]
-        if "synced_models" in worker_record and isinstance(worker_record["synced_models"], list):
-            self.synced_models = [str(m).strip().lower() for m in worker_record["synced_models"] if str(m).strip()]
+        usable_models = self._usable_models(worker_record)
+        if usable_models is not None:
+            self.synced_models = usable_models
         if "gpu_type" in worker_record:
             gt = str(worker_record["gpu_type"]).upper()
             if gt in ALLOWED_MODAL_GPUS:
@@ -344,10 +418,7 @@ class ModalServerlessNode(TTSNode):
             self._proxy_secret = str(worker_record["proxy_secret"])
         if "max_containers" in worker_record:
             self.max_containers = max(1, min(3, int(worker_record["max_containers"])))
-            new_conc = max(1, min(4, self.max_containers * 2))
-            if new_conc != self.max_concurrent:
-                self.max_concurrent = new_conc
-                self.semaphore = asyncio.Semaphore(new_conc)
+            self.set_max_concurrent(min(4, self.max_containers * 2))
 
     @property
     def effective_cost_usd(self) -> float:
@@ -364,6 +435,7 @@ class ModalServerlessNode(TTSNode):
         """公式 billing summary の同期結果をメモリへ反映し、上限到達時は即座にブレーカーを発動する"""
         async with self._billing_lock:
             now_ym = current_utc_year_month()
+            self.roll_month(now_ym)
             if sync_result.get("api_metered_cost_usd") is not None:
                 self.api_metered_cost_usd = float(sync_result["api_metered_cost_usd"])
             if sync_result.get("api_billed_cost_usd") is not None:
@@ -372,37 +444,72 @@ class ModalServerlessNode(TTSNode):
                 self.api_credits_usd = float(sync_result["api_credits_usd"])
             self.est_delta_since_sync_usd = float(sync_result.get("est_delta_since_sync_usd") or 0.0)
             self.api_synced_at = sync_result.get("api_synced_at") or self.api_synced_at
-            self.usage_year_month = now_ym
             if (not self.budget_paused) and self.effective_cost_usd >= self.monthly_budget_usd:
                 await self._trigger_budget_breaker(now_ym)
                 return True
             return False
 
-    async def _record_billing_window(self, req_start_mono: float, req_end_mono: float, synth_ms: float) -> None:
+    def roll_month(self, year_month: str) -> bool:
+        """月が替わっていたら当月の利用額を 0 から数え直す"""
+        if year_month == self.usage_year_month:
+            return False
+        self.usage_year_month = year_month
+        self.est_gpu_seconds = 0.0
+        self.est_cost_usd = 0.0
+        self.api_metered_cost_usd = None
+        self.api_billed_cost_usd = None
+        self.api_credits_usd = None
+        self.est_delta_since_sync_usd = 0.0
+        self.api_synced_at = None
+        self.request_count = 0
+        self._billing_slots.clear()
+        return True
+
+    def _consume_billing_window(self, start: float, end: float) -> float:
+        """要求 [start, end] で新たに課金される秒数。重なった要求は別コンテナとして数える"""
+        window_end = end + float(self.scaledown_seconds)
+        free = [s for s in self._billing_slots if s[0] <= start]
+        if free:
+            slot = max(free, key=lambda s: s[1])
+        elif len(self._billing_slots) < self.max_containers:
+            slot = [0.0, 0.0]
+            self._billing_slots.append(slot)
+        else:
+            slot = min(self._billing_slots, key=lambda s: s[0])
+        delta = max(0.0, window_end - max(start, slot[1]))
+        slot[0] = max(slot[0], end)
+        slot[1] = max(slot[1], window_end)
+        return delta
+
+    def _bill_aborted(self, req_start_mono: float, was_warm: bool) -> None:
+        """取り消した要求もコンテナは動くため、費用だけ計上する (呼び出し側の取り消しを妨げない)"""
+        safe_create_task(
+            self._record_billing_window(req_start_mono, time.monotonic(), synth_ms=0.0, mark_warm=was_warm),
+            name=f"modal_bill_aborted_{self.worker_id}",
+        )
+
+    async def _record_billing_window(
+        self,
+        req_start_mono: float,
+        req_end_mono: float,
+        synth_ms: float,
+        mark_warm: bool = True,
+    ) -> None:
         """
         scaledown_window 込みの連続稼働課金窓を差分集計し、
-        安全係数 1.15x 付きで DB へ永続記録。月額予算上限到達時は即座にオートブレーカーを発動する。
+        安全係数付きで DB へ永続記録。月額予算上限到達時は即座にオートブレーカーを発動する。
         """
         async with self._billing_lock:
             now_ym = current_utc_year_month()
-            if now_ym != self.usage_year_month:
-                self.usage_year_month = now_ym
-                self.est_gpu_seconds = 0.0
-                self.est_cost_usd = 0.0
-                self.api_metered_cost_usd = None
-                self.api_billed_cost_usd = None
-                self.api_credits_usd = None
-                self.est_delta_since_sync_usd = 0.0
-                self.api_synced_at = None
-                self.request_count = 0
-                self._billed_until_monotonic = 0.0
-
-            window_end = req_end_mono + float(self.scaledown_seconds)
-            effective_start = max(req_start_mono, self._billed_until_monotonic)
-            delta_sec = max(0.0, window_end - effective_start)
-            self._billed_until_monotonic = max(self._billed_until_monotonic, window_end)
-            self._warm_until_monotonic = req_end_mono + max(5.0, float(self.scaledown_seconds) - 5.0)
-            self._last_synth_monotonic = req_end_mono
+            self.roll_month(now_ym)
+            delta_sec = self._consume_billing_window(req_start_mono, req_end_mono)
+            req_inc = 1 if synth_ms > 0.0 else 0
+            if mark_warm:
+                self._warm_until_monotonic = max(
+                    self._warm_until_monotonic,
+                    req_end_mono + max(5.0, float(self.scaledown_seconds) - 5.0),
+                )
+            self._last_synth_monotonic = max(self._last_synth_monotonic, req_end_mono)
 
             rate = MODAL_GPU_RATES_PER_SEC.get(self.gpu_type, MODAL_GPU_RATES_PER_SEC["T4"])
             delta_cost = delta_sec * rate * MODAL_SAFETY_MULTIPLIER
@@ -421,18 +528,18 @@ class ModalServerlessNode(TTSNode):
                     if usage.get("api_metered_cost_usd") is not None:
                         self.api_metered_cost_usd = float(usage["api_metered_cost_usd"])
                     self.est_delta_since_sync_usd = float(usage.get("est_delta_since_sync_usd", self.est_delta_since_sync_usd + delta_cost))
-                    self.request_count = int(usage.get("request_count", self.request_count + 1))
+                    self.request_count = int(usage.get("request_count", self.request_count + req_inc))
                 except Exception as e:
                     logger.warning(f"⚠️ [Modal] Failed to persist usage for {self.worker_id}: {e}")
                     self.est_gpu_seconds += delta_sec
                     self.est_cost_usd += delta_cost
                     self.est_delta_since_sync_usd += delta_cost
-                    self.request_count += 1
+                    self.request_count += req_inc
             else:
                 self.est_gpu_seconds += delta_sec
                 self.est_cost_usd += delta_cost
                 self.est_delta_since_sync_usd += delta_cost
-                self.request_count += 1
+                self.request_count += req_inc
 
             if (not self.budget_paused) and self.effective_cost_usd >= self.monthly_budget_usd:
                 await self._trigger_budget_breaker(now_ym)
@@ -476,25 +583,74 @@ class ModalServerlessNode(TTSNode):
         """VC 入室時等の事前ウォームアップ (primary_gpu モードのみ許可し burst_only は起こさない)"""
         if self.routing_mode != "primary_gpu" or not self.is_available:
             return False
+        return await self._ensure_warm("VC 参加")
+
+    def kick_cold_start(self, reason: str) -> bool:
+        """未起動なら裏で起動を始める (ルーティングのあふれ時用。待たない)"""
+        if self.is_warm or not self.is_available:
+            return False
+        if self._warmup_task is not None and not self._warmup_task.done():
+            return False
+        self._warmup_task = safe_create_task(self._boot(reason), name=f"modal_boot_{self.worker_id}")
+        return True
+
+    async def _ensure_warm(self, reason: str) -> bool:
         if self.is_warm:
             return True
+        if self._warmup_task is None or self._warmup_task.done():
+            self._warmup_task = safe_create_task(self._boot(reason), name=f"modal_boot_{self.worker_id}")
+        return bool(await asyncio.shield(self._warmup_task))
+
+    async def _boot(self, reason: str) -> bool:
+        """/ping でコンテナを起動し、使えるエンジンを確認する。結果は必ずログに残す"""
         if not validate_modal_endpoint_url(self.endpoint_url):
             return False
+        logger.info(f"⏳ [Modal Warmup] '{self.label}' の起動を開始しました ({reason})。")
         req_start = time.monotonic()
+        failure = ""
+        app_responded = False
         try:
             session = await self._get_http_session()
-            timeout = aiohttp.ClientTimeout(total=30.0, connect=5.0)
+            timeout = aiohttp.ClientTimeout(total=MODAL_BOOT_TIMEOUT_SECONDS, connect=5.0)
             async with session.get(f"{self.endpoint_url}/ping", headers=self._auth_headers(), timeout=timeout) as resp:
                 if resp.status == 200:
-                    req_end = time.monotonic()
-                    self.last_heartbeat = time.time()
-                    await self._record_billing_window(req_start, req_end, synth_ms=0.0)
-                    logger.info(f"⚡ [Modal Warmup] '{self.label}' pre-warmed ({(req_end - req_start):.2f}s).")
-                    return True
-                logger.debug(f"[Modal Warmup] '{self.label}' returned HTTP {resp.status}.")
+                    app_responded = True
+                    try:
+                        self._apply_ping_result(await resp.json())
+                    except (ValueError, aiohttp.ClientError):
+                        pass
+                else:
+                    failure = f"HTTP {resp.status}: {(await resp.text())[:200]}"
+        except asyncio.CancelledError:
+            self._bill_aborted(req_start, False)
+            raise
+        except asyncio.TimeoutError:
+            failure = f"{MODAL_BOOT_TIMEOUT_SECONDS:.0f} 秒以内に起動しませんでした"
         except Exception as e:
-            logger.debug(f"[Modal Warmup] '{self.label}' failed: {e}")
+            failure = f"{type(e).__name__}: {e}"
+
+        req_end = time.monotonic()
+        elapsed = req_end - req_start
+        if elapsed >= 3.0 or app_responded:
+            # 接続拒否など即時の失敗はコンテナが動いていないので計上しない
+            await self._record_billing_window(req_start, req_end, synth_ms=0.0, mark_warm=app_responded)
+        if app_responded:
+            if elapsed >= 3.0:
+                self._cold_start_ms = min(MODAL_BOOT_TIMEOUT_SECONDS, elapsed) * 1000.0
+            self.mark_success()
+            logger.info(f"⚡ [Modal Warmup] '{self.label}' pre-warmed ({elapsed:.2f}s, {reason}).")
+            return True
+        logger.warning(f"⚠️ [Modal Warmup] '{self.label}' の起動に失敗しました ({elapsed:.1f}s, {reason}): {failure}")
+        self.mark_failed(cooldown_seconds=BOOT_FAILURE_COOLDOWN_SECONDS, reason=f"Modal 起動失敗: {failure}")
         return False
+
+    def _apply_ping_result(self, data: Any) -> None:
+        """/ping が報告した起動失敗エンジンを外す"""
+        failed = data.get("failed_engines") if isinstance(data, dict) else None
+        if not isinstance(failed, dict):
+            return
+        for eng, msg in failed.items():
+            self.mark_engine_failed(str(eng), f"コンテナ内で起動していません: {msg}", ENGINE_MISSING_COOLDOWN_SECONDS)
 
     async def synthesize(
         self,
@@ -542,33 +698,49 @@ class ModalServerlessNode(TTSNode):
         target_url = f"{self.endpoint_url}/tts"
 
         req_start = time.monotonic()
+        was_warm = self.is_warm
         try:
             async with session.post(target_url, json=payload, headers=self._auth_headers(), timeout=req_timeout) as resp:
                 if resp.status == 200:
                     body = await resp.read()
                     req_end = time.monotonic()
-                    synth_ms = (req_end - req_start) * 1000.0
+                    await self._record_billing_window(req_start, req_end, synth_ms=(req_end - req_start) * 1000.0)
                     fmt = (resp.headers.get("X-Audio-Format") or "").lower()
                     if fmt == "wav_gzip" or (len(body) >= 2 and body[0] == 0x1F and body[1] == 0x8B):
                         wav_bytes = await asyncio.to_thread(gzip.decompress, body)
                     else:
                         wav_bytes = body
                     if len(wav_bytes) < 44:
-                        raise TTSError(f"Modal worker '{self.label}' returned empty WAV ({len(wav_bytes)} bytes).")
+                        raise EngineScopedTTSError(f"Modal worker '{self.label}' returned empty WAV ({len(wav_bytes)} bytes).")
                     self.last_heartbeat = time.time()
-                    await self._record_billing_window(req_start, req_end, synth_ms=synth_ms)
+                    self._engine_failures.pop(eng, None)
+                    self._engine_unhealthy_until.pop(eng, None)
                     return wav_bytes
 
                 err_text = (await resp.text())[:300]
                 if resp.status in (401, 403):
-                    self.unhealthy_until = time.time() + 60.0
                     raise TTSConnectionError(f"Modal authentication failed (HTTP {resp.status}) on '{self.label}'.")
-                if resp.status in (404, 422, 400):
-                    raise TTSError(f"Modal synthesis error HTTP {resp.status} on '{self.label}': {err_text}")
+                if "modal-http" in err_text.lower():
+                    # アプリ停止中など、コンテナに届く前に Modal 側が返したエラー
+                    raise TTSConnectionError(f"Modal endpoint HTTP {resp.status} on '{self.label}': {err_text}")
+                # ここから先はコンテナが応答している: 費用を計上し、失敗したエンジンだけを外す
+                await self._record_billing_window(req_start, time.monotonic(), synth_ms=0.0)
+                if resp.status in (400, 404, 422, 502, 503):
+                    raise EngineScopedTTSError(
+                        f"Modal synthesis error HTTP {resp.status} on '{self.label}': {err_text}",
+                        cooldown_seconds=ENGINE_MISSING_COOLDOWN_SECONDS if resp.status == 503 else None,
+                    )
                 raise TTSConnectionError(f"Modal synthesis HTTP {resp.status} on '{self.label}': {err_text}")
+        except asyncio.CancelledError:
+            self._bill_aborted(req_start, was_warm)
+            raise
         except asyncio.TimeoutError:
+            self._bill_aborted(req_start, was_warm)
             raise TTSConnectionError(f"Modal synthesis timed out on '{self.label}' after {eff_timeout:.1f}s")
+        except aiohttp.ClientConnectorError as e:
+            raise TTSConnectionError(f"Modal network error on '{self.label}': {type(e).__name__}: {e}")
         except aiohttp.ClientError as e:
+            self._bill_aborted(req_start, was_warm)
             raise TTSConnectionError(f"Modal network error on '{self.label}': {type(e).__name__}: {e}")
 
     def to_dict(self) -> Dict[str, Any]:

@@ -6,7 +6,6 @@ Dockerバージョン、およびローカルIP（LAN/プライベートIP）候
 """
 
 import os
-import sys
 import time
 import socket
 import json

@@ -262,7 +262,7 @@ class TestAuditRemediationAsync(unittest.IsolatedAsyncioTestCase):
 
         mock_cache = MagicMock()
         # 全フレーズがキャッシュヒットする状態をシミュレート
-        mock_cache.get = AsyncMock(return_value="/tmp/cached.wav")
+        mock_cache.exists = AsyncMock(return_value=True)
 
         mock_db = MagicMock()
         mock_db.get_frequent_phrases_for_prewarm = AsyncMock(

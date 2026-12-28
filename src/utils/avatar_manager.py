@@ -4,13 +4,12 @@ Discord CDN からアバターを取得し、ffmpeg (libaom-av1) で 128x128 の
 """
 
 import os
-import sys
 import asyncio
 import logging
 import tempfile
 import uuid
 from pathlib import Path
-from typing import Optional, Any, Dict, Set
+from typing import Optional, Any, Set
 
 import aiohttp
 

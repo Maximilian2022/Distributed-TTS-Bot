@@ -1,7 +1,6 @@
 import asyncio
 import logging
 from pathlib import Path
-from typing import Optional, Dict, Any, Tuple
 from src.tts.base import BaseTTSClient, TTSError
 
 logger = logging.getLogger(__name__)

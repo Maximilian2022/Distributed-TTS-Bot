@@ -1,6 +1,5 @@
 import time
 import logging
-import re
 from urllib.parse import urlparse
 from typing import Dict, Any, Optional, Tuple, List
 
@@ -403,7 +402,6 @@ class EngineLatencyProfiler:
             elif "cpu" in eng_prior and not any(p.has_gpu for p in self._profiles.values()):
                 prior = eng_prior["cpu"]
             else:
-                has_any_gpu = any(p.has_gpu for p in self._profiles.values())
                 prior = eng_prior.get("gpu_gen") or eng_prior.get("cpu", {"base_ms": 150.0, "ms_per_char": 30.0})
         else:
             prior = {"base_ms": 120.0, "ms_per_char": 20.0}
@@ -521,7 +519,6 @@ class EngineLatencyProfiler:
             elif "cpu" in eng_prior and not any(p.has_gpu for p in self._profiles.values()):
                 prior = eng_prior["cpu"]
             else:
-                has_any_gpu = any(p.has_gpu for p in self._profiles.values())
                 prior = eng_prior.get("gpu_gen") or eng_prior.get("cpu", {"base_ms": 150.0, "ms_per_char": 30.0})
 
             avail_ms = max(0.0, eff_target_budget_ms - prior["base_ms"])

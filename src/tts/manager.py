@@ -25,7 +25,7 @@ from src.utils.mecari_bridge import (
 from src.utils.async_task import safe_create_task
 from src.utils.latency_profiler import latency_profiler
 from src.utils.alert_service import alert_service, CATEGORY_MASTER_ENGINE, SEVERITY_WARNING, SEVERITY_CRITICAL
-from .base import BaseTTSClient, NothingToSpeakError, RateLimitError, TTSConnectionError, TTSError
+from .base import NothingToSpeakError, RateLimitError, TTSConnectionError, TTSError
 from .azure_tts import AzureTTSClient
 from .google_tts import GoogleTTSClient
 from .voicevox_tts import VoicevoxTTSClient
@@ -33,7 +33,7 @@ from .sharevox_tts import SharevoxTTSClient
 from .coeiroink_tts import CoeiroinkTTSClient, build_coeiroink_warmup_payload
 from .edge_tts import EdgeTTSClient
 from .openjtalk_tts import OpenJTalkTTSClient
-from .node_pool import TTSNodePool, scan_local_coeiroink_models
+from .node_pool import TTSNodePool, pool_has_ready_node, scan_local_coeiroink_models
 from src.resource_manager import HighLoadFallbackException, SynthesisTimeoutException
 
 logger = logging.getLogger(__name__)
@@ -87,6 +87,8 @@ class TTSManager:
         self.coeiroink_pool = TTSNodePool("coeiroink", getattr(config, "coeiroink_nodes", []))
         self.ws_worker_nodes: Dict[str, Any] = {}
         self.modal_worker_nodes: Dict[str, Any] = {}
+        # 予算停止中の Modal ワーカーを再デプロイする処理 (WebServer が設定する)
+        self.modal_resume_handler: Optional[Callable[[str], Awaitable[List[str]]]] = None
         self._last_modal_year_month: str = ""
 
         # 各TTSクライアントの初期化
@@ -579,7 +581,7 @@ class TTSManager:
             for pool in (self.voicevox_pool, self.coeiroink_pool, self.sharevox_pool):
                 pool.remove_node(modal_node.id)
             try:
-                safe_create_task(modal_node.close(), name=f"close_modal_worker_{worker_id}")
+                safe_create_task(modal_node.drain_and_close(), name=f"close_modal_worker_{worker_id}")
             except Exception:
                 pass
             logger.info(f"🔌 [TTSManager] Modal Worker '{worker_id}' unregistered from pools.")
@@ -588,7 +590,6 @@ class TTSManager:
         """全TTSノードプールおよびボランティアノードの定期ハートビート監視ループ"""
         logger.info("🩺 [TTSManager] Node heartbeat monitor loop started.")
         from src.tts.modal_node import current_utc_year_month
-        self._last_modal_year_month = current_utc_year_month()
         while True:
             try:
                 await asyncio.sleep(interval_sec)
@@ -608,24 +609,12 @@ class TTSManager:
                     logger.warning(f"⚠️ [TTSManager] WS Worker '{dead_id}' heartbeat timed out or WS closed. Auto-unregistering.")
                     self.unregister_ws_worker_node(dead_id)
 
-                # 3. Modal 月替わり (UTC 1日 0:00) 自動復帰チェック
+                # 3. Modal: 月替わりの集計リセットと、予算停止中ワーカーの復帰
                 cur_ym = current_utc_year_month()
-                has_paused = any(getattr(n, "budget_paused", False) for n in self.modal_worker_nodes.values())
-                if cur_ym != self._last_modal_year_month or has_paused:
-                    self._last_modal_year_month = cur_ym
-                    if self.db and hasattr(self.db, "resume_monthly_budget_paused_modal_workers"):
-                        resumed_ids = await self.db.resume_monthly_budget_paused_modal_workers(cur_ym)
-                        for rid in resumed_ids:
-                            m_node = self.modal_worker_nodes.get(rid)
-                            if m_node:
-                                m_node.budget_paused = False
-                                m_node.status = "deployed"
-                                m_node.usage_year_month = cur_ym
-                                m_node.est_cost_usd = 0.0
-                                m_node.est_gpu_seconds = 0.0
-                                m_node.request_count = 0
-                                m_node._billed_until_monotonic = 0.0
-                                logger.info(f"🌅 [Modal] Auto-resumed budget-paused worker '{rid}' for {cur_ym}.")
+                for m_node in list(self.modal_worker_nodes.values()):
+                    m_node.roll_month(cur_ym)
+                if self.modal_resume_handler is not None:
+                    await self.modal_resume_handler(cur_ym)
 
             except asyncio.CancelledError:
                 break
@@ -968,7 +957,12 @@ class TTSManager:
             route_kwargs["post_phoneme_length"] = post_phoneme_length
 
         # 外部GPUノードが稼働している場合は、Master自機コンテナ起動とホスト排他ロックをバイパスして即時並行実行
-        if pool.has_active_external_gpu_node():
+        model_name = str(style_val) if engine_name == "coeiroink" and style_val else None
+        has_ready_gpu = pool.has_active_external_gpu_node(guild_id, model_name)
+        if not has_ready_gpu:
+            # 使える GPU が無いので、未起動の Modal があれば裏で起動を始めておく
+            pool.kick_cold_nodes(guild_id, model_name)
+        if has_ready_gpu:
             try:
                 return await client.synthesize(
                     text=text,
@@ -982,9 +976,9 @@ class TTSManager:
                 logger.warning(f"{engine_name.upper()} external GPU chunk synthesis failed: {e}")
 
         # 外部ノードプールに利用可能なノードが1台もいない場合、Master自機コンテナの起動を試行
-        if self.resource_manager and not any(n.is_available for n in pool.nodes):
+        if self.resource_manager and not pool_has_ready_node(pool, guild_id):
             ready = await self.resource_manager.start_engine(engine_name, wait_healthy=True, timeout=25.0)
-            if not ready:
+            if not ready and not pool_has_ready_node(pool, guild_id, include_cold=True):
                 return None
         slot_ctx = self.resource_manager.acquire_synthesis_slot(engine_name) if self.resource_manager else self._local_synthesis_lock
         try:
@@ -2269,11 +2263,12 @@ class TTSManager:
         }
 
         # 5. インメモリWAV連結 (無音ギャップ自動挿入)
-        valid_wavs = [w for w in chunk_results if w]
+        valid_parts = [(w, chunk.pause_after_ms) for w, chunk in zip(chunk_results, chunks) if w]
+        valid_wavs = [w for w, _ in valid_parts]
         if not valid_wavs:
             # チャンク合成は有効音声か例外のどちらかを返すため、ここに来るのは空キャッシュ等の異常のみ
             raise TTSError(f"No valid audio for any chunk (corrupted chunk cache?): {text[:30]!r}")
-        pause_durations = [chunk.pause_after_ms for chunk in chunks]
+        pause_durations = [pause for _, pause in valid_parts]
         final_wav_bytes = self.concatenate_wavs(valid_wavs, pause_durations)
 
         # 6. 全文キャッシュとして保存して返却 (メタデータ付き)
@@ -2461,7 +2456,7 @@ class TTSManager:
                 # ローカルエンジンの場合、外部ノードプールおよびローカルコンテナの起動確認
                 if prov in ("voicevox", "sharevox", "coeiroink"):
                     pool = getattr(self, f"{prov}_pool", None)
-                    node_ready = bool(pool and any(n.is_available for n in pool.nodes))
+                    node_ready = pool_has_ready_node(pool)
                     if not node_ready and pool and hasattr(pool, "wake_up_nodes"):
                         node_ready = await pool.wake_up_nodes(wait_healthy=True, timeout=25.0)
                     if not node_ready and self.resource_manager and prov in self.resource_manager.LOCAL_ENGINES:

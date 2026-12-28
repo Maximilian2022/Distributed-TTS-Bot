@@ -262,8 +262,70 @@ def engine_start_timeout(engine: str) -> float:
     return ENGINE_START_TIMEOUTS.get(str(engine).lower(), DEFAULT_ENGINE_START_TIMEOUT)
 
 
+class ResizableSemaphore(asyncio.Semaphore):
+    """貸出中でも上限を変更できるセマフォ (減らした分は返却時に回収し、上限超過を防ぐ)"""
+
+    def __init__(self, value: int = 1):
+        super().__init__(value)
+        self._debt = 0
+
+    def resize(self, delta: int) -> None:
+        if delta < 0:
+            shrink = -delta
+            take = min(self._value, shrink)
+            self._value -= take
+            self._debt += shrink - take
+            return
+        for _ in range(delta):
+            self.release()
+
+    def release(self) -> None:
+        if self._debt > 0:
+            self._debt -= 1
+            return
+        super().release()
+
+
+def is_cold_node(node: Any) -> bool:
+    """起動していないサーバーレスノードか (最初の 1 件が起動待ちになる)"""
+    return bool(getattr(node, "is_modal", False)) and not bool(getattr(node, "is_warm", False))
+
+
+def is_node_accessible(node: Any, guild_id: Optional[Any] = None) -> bool:
+    """このギルドから利用できるノードか (guild_id 省略時は全体共有ノードのみ)"""
+    if not node.is_available:
+        return False
+    ex_gid = getattr(node, "exclusive_guild_id", None)
+    # テスト用モック等の文字列以外は専用設定なしとみなす
+    if not isinstance(ex_gid, (str, int)) or not ex_gid:
+        return True
+    return guild_id is not None and str(guild_id).strip() == str(ex_gid)
+
+
+def pool_has_ready_node(
+    pool: Any,
+    guild_id: Optional[Any] = None,
+    engine: Optional[str] = None,
+    model_name: Optional[str] = None,
+    include_cold: bool = False,
+) -> bool:
+    """すぐ合成できるノードがプールにあるか (他ギルド専用と、既定では未起動のサーバーレスを除く)"""
+    for n in getattr(pool, "nodes", None) or []:
+        if not is_node_accessible(n, guild_id):
+            continue
+        if not include_cold and is_cold_node(n):
+            continue
+        if engine and hasattr(n, "supports_model") and not n.supports_model(engine, model_name):
+            continue
+        return True
+    return False
+
+
 class TTSNode:
     """単一の TTS エンジンノード（コンピュートワーカー）を管理"""
+
+    # 投入時に上乗せする起動待ち (サーバーレスの未起動時のみ正の値になる)
+    cold_start_penalty_ms: float = 0.0
 
     def __init__(self, config: TTSNodeConfig, specs: Optional[Dict[str, Any]] = None, hostname: str = ""):
         self.config = config
@@ -281,7 +343,7 @@ class TTSNode:
         elif isinstance(self.specs.get("installed_models"), dict):
             register_dynamic_coeiroink_models(self.specs["installed_models"])
 
-        self.semaphore = asyncio.Semaphore(self.max_concurrent)
+        self.semaphore = ResizableSemaphore(self.max_concurrent)
         self.active_count = 0
         self.pending_est_ms = 0.0  # 処理中リクエストの推定合成時間の合計 (完了予測用)
         self.is_healthy = True
@@ -579,6 +641,13 @@ class TTSNode:
             return True
         return style_id in self._style_ids
 
+    def set_max_concurrent(self, value: int) -> None:
+        """同時実行数を変更する (処理中の貸出を保ったまま枠だけ増減)"""
+        new_value = max(1, int(value))
+        if new_value != self.max_concurrent:
+            self.semaphore.resize(new_value - self.max_concurrent)
+            self.max_concurrent = new_value
+
     def mark_success(self, latency_ms: float = 0.0):
         """リクエスト成功時の状態更新"""
         self.is_healthy = True
@@ -788,6 +857,10 @@ class NodeLease:
                 if self.text_len > 0:
                     latency_profiler.record_synth(self.node, self.text_len, latency_ms, engine_name=self.pool.engine_name)
             elif exc_type is asyncio.CancelledError:
+                logger.info(
+                    f"↩️ [NodePool] {self.pool.engine_name.upper()} の合成を取り消し: "
+                    f"worker={self.node.summary_label} | 経過 {latency_ms:.0f}ms"
+                )
                 # 投機負け等でキャンセルされても、隔離はせず経過時間を下限観測として控えめに学習する
                 if self.text_len > 0:
                     updated = latency_profiler.record_synth_lower_bound(
@@ -798,6 +871,13 @@ class NodeLease:
             elif isinstance(exc_val, UnsupportedStyleError):
                 # エンジン自体は正常に応答しているため隔離・障害通知はしない
                 self.node.learn_style_ids(exc_val.style_ids)
+            elif getattr(exc_val, "engine_scoped", False) and hasattr(self.node, "mark_engine_failed"):
+                # 複数エンジン相乗りノードで 1 エンジンだけが失敗: ほかのエンジンは使い続ける
+                self.node.mark_engine_failed(
+                    self.pool.engine_name,
+                    reason=str(exc_val),
+                    cooldown_seconds=getattr(exc_val, "cooldown_seconds", None),
+                )
             else:
                 if isinstance(exc_val, (aiohttp.ClientError, asyncio.TimeoutError, ConnectionError, TTSConnectionError, TTSError, OSError)):
                     self.node.mark_failed(
@@ -848,10 +928,7 @@ class TTSNodePool:
             if hostname:
                 existing.hostname = hostname
             existing.update_heartbeat()
-            # 同時実行数の変更があればセマフォ更新
-            if existing.max_concurrent != config.max_concurrent:
-                existing.max_concurrent = max(1, config.max_concurrent)
-                existing.semaphore = asyncio.Semaphore(existing.max_concurrent)
+            existing.set_max_concurrent(config.max_concurrent)
             logger.info(f"🔄 [NodePool] Node '{config.id}' updated in pool '{self.engine_name}'.")
             target = existing
         else:
@@ -872,7 +949,8 @@ class TTSNodePool:
         existing = next((n for n in self.nodes if n.id == node.id), None)
         if existing:
             self.nodes.remove(existing)
-            if existing is not node and not getattr(existing, "is_ws", False):
+            # Modal は複数プールで共有するため、処理中の要求を待って閉じる役目は TTSManager が持つ
+            if existing is not node and not getattr(existing, "is_ws", False) and not getattr(existing, "is_modal", False):
                 try:
                     asyncio.get_running_loop().create_task(existing.close())
                 except RuntimeError:
@@ -891,7 +969,7 @@ class TTSNodePool:
         target = next((n for n in self.nodes if n.id == node_id), None)
         if target:
             self.nodes.remove(target)
-            if not getattr(target, "is_ws", False):
+            if not getattr(target, "is_ws", False) and not getattr(target, "is_modal", False):
                 try:
                     asyncio.get_running_loop().create_task(target.close())
                 except RuntimeError:
@@ -932,9 +1010,33 @@ class TTSNodePool:
                     except Exception as e:
                         logger.debug(f"Alert notify error in check_heartbeat_timeout: {e}")
 
-    def has_active_external_gpu_node(self) -> bool:
-        """健全で利用可能な外部 GPU ノードが存在するか判定"""
-        return any(n.is_available and n.is_external and n.has_gpu for n in self.nodes)
+    def has_active_external_gpu_node(self, guild_id: Optional[Any] = None, model_name: Optional[str] = None) -> bool:
+        """このギルドがすぐ使える外部 GPU ノードが存在するか判定"""
+        return any(
+            is_node_accessible(n, guild_id)
+            and not is_cold_node(n)
+            and n.is_external
+            and n.has_gpu
+            and n.supports_model(self.engine_name, model_name)
+            for n in self.nodes
+        )
+
+    def kick_cold_nodes(self, guild_id: Optional[Any] = None, model_name: Optional[str] = None) -> bool:
+        """すぐ使える GPU が埋まっているとき、未起動のサーバーレスを 1 台だけ裏で起動し始める"""
+        for n in self.nodes:
+            if (
+                is_cold_node(n)
+                and is_node_accessible(n, guild_id)
+                and n.supports_model(self.engine_name, model_name)
+            ):
+                return bool(n.kick_cold_start(f"{self.engine_name} の空き GPU なし"))
+        return False
+
+    @staticmethod
+    def _exclude_cold_nodes(available: List[TTSNode]) -> List[TTSNode]:
+        """未起動のサーバーレスは数十秒かかるため、ほかに候補がある間は割り当てない"""
+        ready = [n for n in available if not is_cold_node(n)]
+        return ready or available
 
     def get_primary_url(self) -> str:
         """最も優先度が高く利用可能なHTTPノードのURLを取得 (WS仮想URL・Modal統合APIは除外)"""
@@ -961,7 +1063,7 @@ class TTSNodePool:
         いずれか1台のノードがヘルスチェックOK（is_available）になった瞬間に即座に復帰する。
         GPU候補が存在する場合は下位CPUノードを同時起動せず、GPUが一定時間内に起動しない場合のみCPUへ段階展開する。
         """
-        if any(n.is_available for n in self.nodes):
+        if pool_has_ready_node(self):
             return True
 
         candidates = [
@@ -990,12 +1092,12 @@ class TTSNodePool:
                 launched_tasks.append(asyncio.create_task(n.try_remote_start(timeout=timeout)))
 
         if not wait_healthy:
-            return any(n.is_available for n in self.nodes)
+            return pool_has_ready_node(self)
 
         start_t = time.time()
         secondary_launched = False
         while time.time() - start_t < timeout:
-            if any(n.is_available for n in self.nodes):
+            if pool_has_ready_node(self):
                 logger.info(f"✨ [NodePool] At least one node for '{self.engine_name}' is ready (took {time.time() - start_t:.2f}s)")
                 return True
             # GPU候補のみで12秒経過または全失敗した場合、予備CPU候補も追加起動
@@ -1130,13 +1232,20 @@ class TTSNodePool:
 
     def predict_eta_ms(self, node: TTSNode, text_len: int) -> float:
         """今このノードに投入した場合の完了予測 (ms)。エンジンは実質直列 (CPU 実測) とみなし、処理中見込みを前に積む"""
-        return node.pending_est_ms + self.estimate_node_ms(node, text_len)
+        return (
+            node.pending_est_ms
+            + float(getattr(node, "cold_start_penalty_ms", 0.0))
+            + self.estimate_node_ms(node, text_len)
+        )
 
     def _earliest_finish_candidates(self, available: List[TTSNode], model_name: Optional[str]) -> List[TTSNode]:
         """モデルをRAMに保持するノードがあればそれに限定 (SSDロードの見積り外れを避ける)"""
         if model_name:
             in_ram = [n for n in available if n.has_model_in_ram(model_name)]
             if in_ram:
+                if all(n.semaphore.locked() for n in in_ram):
+                    # RAM 保持ノードが満杯のときは、起動済みサーバーレスへのあふれも候補に含める
+                    return in_ram + [n for n in available if getattr(n, "is_modal", False) and not is_cold_node(n) and n not in in_ram]
                 return in_ram
         return available
 
@@ -1224,7 +1333,7 @@ class TTSNodePool:
                     available.append(n)
             else:
                 available.append(n)
-        return available
+        return self._exclude_cold_nodes(available)
 
     def peek_best_node(
         self,
@@ -1248,7 +1357,7 @@ class TTSNodePool:
                 available.append(n)
         if not available:
             return None
-        ordered = self._order_available_nodes(available, is_longest_chunk=is_longest_chunk, model_name=model_name)
+        ordered = self._order_available_nodes(self._exclude_cold_nodes(available), is_longest_chunk=is_longest_chunk, model_name=model_name)
         return ordered[0] if ordered else None
 
     async def acquire_node(
@@ -1348,7 +1457,12 @@ class TTSNodePool:
                     # 全体共有ノード: 全リクエストに提供可能
                     filtered_nodes.append(n)
 
-            available = filtered_nodes
+            available = self._exclude_cold_nodes(filtered_nodes)
+            if len(available) < len(filtered_nodes) and not any(
+                n.has_gpu and not n.semaphore.locked() for n in available
+            ):
+                # あふれ始めたので裏で起動し、起動済みになった要求から使う
+                self.kick_cold_nodes(guild_id, model_name)
             if not available:
                 # 起動試行中またはタイムアウト内にクールダウン復帰する条件一致ノードが1台も無ければ無駄に待たず即座にフォールバック
                 deadline_ts = start + timeout

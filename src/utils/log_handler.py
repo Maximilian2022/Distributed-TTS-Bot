@@ -7,14 +7,13 @@
 
 import os
 import sys
-import time
 import shutil
 import logging
 import threading
 import subprocess
 from datetime import datetime
 from pathlib import Path
-from typing import Optional, List, Dict
+from typing import Dict
 
 # 標準ライブラリの zstd (Python 3.14+ の compression.zstd) を使用。
 # libzstd 無しでビルドされた Python など利用できない環境では外部 zstd コマンドへフォールバックする

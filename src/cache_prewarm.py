@@ -4,11 +4,14 @@ import asyncio
 import time
 import logging
 from datetime import datetime, timezone, timedelta
-from typing import Optional, List, Dict, Any
-from pathlib import Path
+from typing import Optional, List, Dict, Any, Tuple
 from src.cache_manager import CacheManager
+from src.tts.node_pool import pool_has_ready_node
 
 logger = logging.getLogger(__name__)
+
+# 固定フレーズが全件そろった後、削除されていないかを確認し直す間隔
+COMPLETE_RECHECK_SECONDS = 3600.0
 
 # 日常頻出フレーズ（相槌・挨拶・短文）
 COMMON_PHRASES: List[str] = [
@@ -62,6 +65,8 @@ class IntelligentPrewarmService:
         self.last_speculative_run_time: Optional[float] = None
         self.last_speculative_stats: Dict[str, Any] = {}
         self._last_speculative_date: str = ""
+        self._complete_key: Optional[Tuple[str, ...]] = None  # 固定フレーズがそろっていると確認した話者の組
+        self._complete_at: float = 0.0
 
     def record_user_speech(self) -> None:
         """ユーザー発言時に呼び出してアイドルタイマーをリセットし、実行中の事前合成を即時中断 (マルチBot参照カウント対応)"""
@@ -131,18 +136,27 @@ class IntelligentPrewarmService:
                 if not target_speakers:
                     continue
 
+                # 全件そろっていることを確認済みなら、対象が変わるか一定時間たつまで何もしない
+                check_key = tuple(target_speakers)
+                if self._complete_key == check_key and (now - self._complete_at) < COMPLETE_RECHECK_SECONDS:
+                    continue
+                all_cached = True
+
                 # 頻出固定フレーズを1つずつチェックし、未キャッシュのものをゆっくり事前合成
                 for phrase in COMMON_PHRASES:
                     if not self._running or self._speculative_running:
+                        all_cached = False
                         break
                     if self._busy or (time.time() - self._last_user_speech_time) < self.idle_threshold_seconds:
+                        all_cached = False
                         break
 
                     for spk in target_speakers:
                         if not self._running or self._speculative_running or self._busy or (time.time() - self._last_user_speech_time) < self.idle_threshold_seconds:
+                            all_cached = False
                             break
 
-                        # キャッシュ有無を高速確認 (TTSManager保存時と同じ resolve_cache_text を通してキー一致させる)
+                        # 利用回数には数えずにキャッシュの有無だけを確認 (TTSManager保存時と同じ resolve_cache_text を通してキー一致させる)
                         voice_cfg = getattr(self.tts, "_get_voice_config", lambda s: None)(spk)
                         provider = voice_cfg.provider if voice_cfg else "edge"
                         eff_phrase = (
@@ -152,11 +166,12 @@ class IntelligentPrewarmService:
                         )
                         cache_key = CacheManager.generate_cache_key(spk, "0", 1.0, eff_phrase, user_id=0)
 
-                        cached = await self.cache.get(cache_key, provider=provider)
-                        if cached is not None:
+                        cached = await self.cache.exists(cache_key, provider=provider)
+                        if cached:
                             continue  # 既に存在すればスキップ
 
                         # 未キャッシュの場合のみ低優先度で1件事前合成
+                        all_cached = False
                         try:
                             logger.info(f"🌱 [Intelligent Pre-cache] Auto-warming frequent phrase '{phrase}' for speaker '{spk}'")
                             await self.tts.get_audio_path(
@@ -171,6 +186,10 @@ class IntelligentPrewarmService:
                         except Exception as e:
                             logger.debug(f"[Intelligent Pre-cache] Skipped '{phrase}' for {spk}: {e}")
                             await asyncio.sleep(5.0)
+
+                if all_cached:
+                    self._complete_key = check_key
+                    self._complete_at = time.time()
 
             except asyncio.CancelledError:
                 break
@@ -252,8 +271,8 @@ class IntelligentPrewarmService:
                     )
                     for spk in prov_speakers:
                         cache_key = CacheManager.generate_cache_key(spk, "0", 1.0, eff_phrase, user_id=0)
-                        cached = await self.cache.get(cache_key, provider=prov)
-                        if cached is not None:
+                        cached = await self.cache.exists(cache_key, provider=prov)
+                        if cached:
                             skipped_count += 1
                         else:
                             uncached_tasks_by_provider.setdefault(prov, []).append((phrase, spk))
@@ -296,7 +315,7 @@ class IntelligentPrewarmService:
                 # ローカルプロバイダー処理直前の再確認（外部ノード・自機コンテナの健全化待機）
                 if prov in ("voicevox", "coeiroink", "sharevox"):
                     pool = getattr(self.tts, f"{prov}_pool", None)
-                    is_ready = bool(pool and any(n.is_available for n in pool.nodes))
+                    is_ready = pool_has_ready_node(pool)
                     if not is_ready:
                         logger.info(f"⚡ [Speculative Prewarm] Waiting for '{prov}' nodes to become healthy before synthesis...")
                         if pool and hasattr(pool, "wake_up_nodes"):
@@ -318,8 +337,8 @@ class IntelligentPrewarmService:
                         else phrase
                     )
                     cache_key = CacheManager.generate_cache_key(spk, "0", 1.0, eff_phrase, user_id=0)
-                    cached = await self.cache.get(cache_key, provider=prov)
-                    if cached is not None:
+                    cached = await self.cache.exists(cache_key, provider=prov)
+                    if cached:
                         skipped_count += 1
                         continue
 

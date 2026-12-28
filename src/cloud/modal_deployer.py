@@ -17,6 +17,8 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple
 
 from src.cloud.modal_app_template import (
+    MODAL_APP_TEMPLATE_SUMMARY,
+    MODAL_APP_TEMPLATE_VERSION,
     build_modal_deploy_bundle,
     normalize_modal_engines,
     validate_modal_name,
@@ -171,18 +173,20 @@ class ModalDeployer:
             and existing_proxy_key
             and existing_proxy_secret
         ):
-            # 既存トークンの main 環境許可を念のため再適用
-            await self._run_modal_cli(
+            # 既存トークンの main 環境許可を再適用。失敗 = 別アカウントへ切り替えた等で無効なので発行し直す
+            rc_existing, out_existing = await self._run_modal_cli(
                 ["workspace", "proxy-tokens", "allow", existing_proxy_token_id, "main"],
                 token_id,
                 token_secret,
                 timeout=30.0,
             )
-            return {
-                "proxy_token_id": existing_proxy_token_id,
-                "proxy_key": existing_proxy_key,
-                "proxy_secret": existing_proxy_secret,
-            }
+            if rc_existing == 0:
+                return {
+                    "proxy_token_id": existing_proxy_token_id,
+                    "proxy_key": existing_proxy_key,
+                    "proxy_secret": existing_proxy_secret,
+                }
+            logger.warning(f"⚠️ [Modal] Existing proxy token is not usable, issuing a new one: {out_existing[-200:]}")
 
         short = re.sub(r"[^a-z0-9]", "", str(worker_id).lower())[-10:] or "worker"
         tok_name = f"ttsbot-{short}"
@@ -220,7 +224,15 @@ class ModalDeployer:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
             )
-            stdout_bytes, _ = await asyncio.wait_for(proc.communicate(), timeout=45.0)
+            try:
+                stdout_bytes, _ = await asyncio.wait_for(proc.communicate(), timeout=45.0)
+            except asyncio.TimeoutError:
+                try:
+                    proc.kill()
+                    await proc.wait()
+                except Exception:
+                    pass
+                raise RuntimeError("Proxy Auth トークン発行がタイムアウトしました。")
             rc = int(proc.returncode or 0)
             raw_out = (stdout_bytes or b"").decode("utf-8", errors="replace")
 
@@ -246,6 +258,8 @@ class ModalDeployer:
         )
         if rc_allow != 0:
             logger.warning(f"⚠️ [Modal] proxy-tokens allow failed for {proxy_key}: {out_allow}")
+            # 使えないトークンを Modal 側に残さない
+            await self.delete_proxy_token(tid, tsec, proxy_key)
             raise RuntimeError(f"Proxy Auth トークンの環境許可 (allow main) に失敗しました: {format_friendly_modal_error(out_allow)}")
 
         return {
@@ -493,6 +507,7 @@ class ModalDeployer:
     async def deploy_worker(
         self,
         worker_record: Dict[str, Any],
+        pinned_models: Optional[Sequence[str]] = None,
         log_cb: Optional[Callable[[str], Awaitable[None]]] = None,
     ) -> Dict[str, Any]:
         """選択エンジンの相乗り Modal アプリをビルド・デプロイし、検証済みエンドポイント URL を返却"""
@@ -512,10 +527,16 @@ class ModalDeployer:
             gpu_type=gpu_type,
             scaledown_seconds=scaledown,
             max_containers=max_c,
+            pinned_coeiroink_models=pinned_models,
+            synced_models=worker_record.get("synced_models"),
         )
 
         if log_cb is not None:
-            await log_cb(f"Modal アプリデプロイ開始: app={app_name}, gpu={gpu_type}, engines={','.join(engines)}")
+            pin_info = f", nvme_pins={len(pinned_models)}" if ("coeiroink" in engines and pinned_models) else ""
+            await log_cb(
+                f"Modal アプリデプロイ開始: template=v{MODAL_APP_TEMPLATE_VERSION} ({MODAL_APP_TEMPLATE_SUMMARY}), "
+                f"app={app_name}, gpu={gpu_type}, engines={','.join(engines)}{pin_info}"
+            )
 
         with tempfile.TemporaryDirectory(prefix="ttsbot-modal-deploy-") as deploy_dir:
             for fname, content in bundle.items():
@@ -549,10 +570,11 @@ class ModalDeployer:
             raise RuntimeError(f"デプロイは完了しましたが、有効な .modal.run エンドポイント URL を検出できませんでした。\n{out[-1000:]}")
 
         if log_cb is not None:
-            await log_cb(f"Modal デプロイ成功: {endpoint_url}")
+            await log_cb(f"Modal デプロイ成功 (template=v{MODAL_APP_TEMPLATE_VERSION}): {endpoint_url}")
 
         return {
             "endpoint_url": endpoint_url,
+            "template_version": MODAL_APP_TEMPLATE_VERSION,
             "log": out,
         }
 
@@ -562,7 +584,7 @@ class ModalDeployer:
         rc, out = await self._run_modal_cli(["app", "stop", safe_app, "--yes"], token_id, token_secret, timeout=60.0)
         if rc == 0:
             return True, out
-        if "not found" in out.lower() or "already stopped" in out.lower():
+        if any(m in out.lower() for m in ("not found", "already stopped", "could not find", "no app with")):
             return True, out
         return False, format_friendly_modal_error(out)
 

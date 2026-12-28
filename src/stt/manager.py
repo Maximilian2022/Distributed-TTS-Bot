@@ -1,4 +1,3 @@
-import asyncio
 import json
 import logging
 from typing import Dict, Optional, Set, Tuple
@@ -7,7 +6,7 @@ from aiohttp import web
 
 from src.config import AppConfig
 from src.database import Database
-from src.stt.dispatcher import SpeechDispatcher, GameClientConnection
+from src.stt.dispatcher import SpeechDispatcher
 import src.stt.voice_receiver
 
 logger = logging.getLogger(__name__)

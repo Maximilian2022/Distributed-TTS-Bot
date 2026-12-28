@@ -7,7 +7,6 @@ import json
 import time
 import logging
 from dataclasses import dataclass, asdict
-from pathlib import Path
 from typing import Optional, Dict, List, Set, Any, Tuple, Sequence
 import discord
 from discord.ext import commands
@@ -1627,11 +1626,11 @@ class VCHandlerCog(commands.Cog):
                         t_synth_end = time.time()
                         meta = getattr(self.tts_manager, "last_synthesis_meta", {}) or {}
 
-                        state.play_finished_event.clear()
-                        def after_playing(error):
+                        finished_ev = state.play_finished_event = asyncio.Event()
+                        def after_playing(error, finished_ev=finished_ev):
                             if error:
                                 logger.error(f"Fallback playback error in guild {guild.id}: {error}")
-                            self.bot.loop.call_soon_threadsafe(state.play_finished_event.set)
+                            self.bot.loop.call_soon_threadsafe(finished_ev.set)
 
                         audio_source = discord.FFmpegPCMAudio(
                             str(audio_path),
@@ -1681,7 +1680,7 @@ class VCHandlerCog(commands.Cog):
                         except Exception as lat_err:
                             logger.warning(f"Failed to record fallback playback latency: {lat_err}")
 
-                        await state.play_finished_event.wait()
+                        await finished_ev.wait()
 
                 except asyncio.CancelledError:
                     raise
@@ -1730,7 +1729,8 @@ class VCHandlerCog(commands.Cog):
         min_buffer_remaining_ms = float('inf')
         preroll_wait_ms = 0.0
 
-        state.play_finished_event.clear()
+        # 発話ごとに新しいイベントを使う (前の再生の終了通知が遅れて届いても、この発話を終わらせない)
+        finished_ev = state.play_finished_event = asyncio.Event()
         abort_ev = getattr(state, "abort_current_event", None)
         if abort_ev is not None:
             abort_ev.clear()
@@ -1739,7 +1739,7 @@ class VCHandlerCog(commands.Cog):
         def after_playing(error):
             if error:
                 logger.error(f"Streaming playback error in guild {guild.id}: {error}")
-            self.bot.loop.call_soon_threadsafe(state.play_finished_event.set)
+            self.bot.loop.call_soon_threadsafe(finished_ev.set)
 
         # 話者定義からエンジン（プロバイダー）を特定
         engine_name = None
@@ -2269,8 +2269,9 @@ class VCHandlerCog(commands.Cog):
             timeline.t_play = t_play_start
 
             # 残りの後続チャンクを完了次第、パイプライン逐次投入 (/skip や防災速報での中断時は残タスクを待たず即時終了)
-            for task in remaining_tasks:
-                if abort_ev.is_set() or state.play_finished_event.is_set():
+            first_idx = len(all_chunks) - len(remaining_tasks)
+            for chunk_idx, task in enumerate(remaining_tasks, start=first_idx):
+                if abort_ev.is_set() or finished_ev.is_set():
                     break
                 abort_w = asyncio.create_task(abort_ev.wait())
                 try:
@@ -2283,30 +2284,36 @@ class VCHandlerCog(commands.Cog):
                         abort_w.cancel()
                 if abort_ev.is_set() or task not in done_t:
                     break
-                ch, b, p, w, c, t_s, t_e, is_fb, failed_provs = task.result()
-
                 # チャンクfeed前のバッファ余裕度 (正=余裕, 負=ギャップ/アンダーラン)
                 elapsed_play = time.time() - t_play_start
                 buffer_remaining_s = total_audio_duration - elapsed_play
                 buffer_remaining_ms = buffer_remaining_s * 1000
-                min_buffer_remaining_ms = min(min_buffer_remaining_ms, buffer_remaining_ms)
 
-                if getattr(ch, "is_beep", False):
-                    dur = stream_source.feed_raw_pcm(b, pause_after_ms=ch.pause_after_ms)
-                else:
-                    dur = stream_source.feed_wav_bytes(
-                        b,
-                        pause_after_ms=ch.pause_after_ms,
-                        is_followed_by_beep=getattr(ch, "is_followed_by_beep", False)
-                    )
+                try:
+                    ch, b, p, w, c, t_s, t_e, is_fb, failed_provs = task.result()
+                    if getattr(ch, "is_beep", False):
+                        dur = stream_source.feed_raw_pcm(b, pause_after_ms=ch.pause_after_ms)
+                    else:
+                        dur = stream_source.feed_wav_bytes(
+                            b,
+                            pause_after_ms=ch.pause_after_ms,
+                            is_followed_by_beep=getattr(ch, "is_followed_by_beep", False)
+                        )
+                except Exception as part_err:
+                    # 再生開始後は全文の読み直しに切り替えない (同じ文を二度読んでしまうため、失敗した部分だけ飛ばす)
+                    logger.warning(f"後続パーツの合成に失敗したため、その部分を飛ばして続けます (guild {guild.id}): {part_err}")
+                    timeline.mark_fed(chunk_idx, 0.0)
+                    continue
+
+                min_buffer_remaining_ms = min(min_buffer_remaining_ms, buffer_remaining_ms)
                 total_audio_duration += dur
-                timeline.mark_fed(len(chunks_meta), dur)
+                timeline.mark_fed(chunk_idx, dur)
 
                 task_synth_dur = round((t_e - t_s) * 1000, 1)
                 task_audio_dur = round(dur * 1000, 1)
                 buf_rem_rounded = round(buffer_remaining_ms, 1)
                 chunks_meta.append({
-                    "chunk_index": len(chunks_meta),
+                    "chunk_index": chunk_idx,
                     "text": ch.text if not getattr(ch, "is_beep", False) else "🚫 [自主規制ピー音]",
                     "char_count": len(ch.text) if not getattr(ch, "is_beep", False) else 3,
                     "role": "beep" if getattr(ch, "is_beep", False) else "body",
@@ -2349,7 +2356,7 @@ class VCHandlerCog(commands.Cog):
                 masking_ratio = 100.0 if total_synth_ms > 0 else 0.0
 
             # 再生終了を待機 (アンダーラン集計が確定する)
-            await state.play_finished_event.wait()
+            await finished_ev.wait()
 
             # メトリクス記録
             try:

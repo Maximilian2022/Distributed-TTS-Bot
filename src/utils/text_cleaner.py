@@ -12,7 +12,7 @@ from pathlib import Path
 import emoji
 import logging
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import List, Tuple, Optional, Dict, Any
 import discord
 from src.utils.streaming_audio import calc_beep_duration

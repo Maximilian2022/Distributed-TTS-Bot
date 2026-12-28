@@ -2,7 +2,6 @@ import asyncio
 import logging
 import time
 from typing import Any, Dict, List, Optional, Set
-import aiohttp
 from aiohttp import web
 import discord
 

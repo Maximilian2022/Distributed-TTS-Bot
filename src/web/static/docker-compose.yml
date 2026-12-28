@@ -66,6 +66,8 @@ services:
   app:
     <<: *bot-base
     restart: unless-stopped
+    labels:
+      - "com.centurylinklabs.watchtower.enable=false"
     ports:
       - "${HOST_WEB_PORT:-8088}:${WEB_PORT:-8080}"
     networks:
@@ -81,6 +83,8 @@ services:
   tunnel:
     image: cloudflare/cloudflared:latest
     restart: unless-stopped
+    labels:
+      - "com.centurylinklabs.watchtower.enable=false"
     profiles:
       - tunnel
     command: tunnel --no-autoupdate run

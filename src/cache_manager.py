@@ -149,9 +149,7 @@ def validate_wav_bytes(audio_data: bytes) -> Tuple[bool, str]:
     try:
         audio_data = fix_wav_header(audio_data)
         with wave.open(io.BytesIO(audio_data), 'rb') as r:
-            nchannels = r.getnchannels()
             sampwidth = r.getsampwidth()
-            framerate = r.getframerate()
             nframes = r.getnframes()
 
             if nframes == 0:
@@ -426,6 +424,24 @@ class CacheManager:
 
         return await self._get_disk_file(cache_key, provider)
 
+    async def exists(self, cache_key: str, provider: str = "azure") -> bool:
+        """有効なキャッシュがあるかだけを調べる (利用回数・最終利用時刻は更新しない)"""
+        if self._get_l1(cache_key) is not None:
+            return True
+        paths = [self.get_file_path(cache_key, provider)]
+        paths += [d / cache_key for d in (self.cache_dir, self.voicevox_cache_dir) if d / cache_key not in paths]
+
+        def _check() -> bool:
+            for p in paths:
+                try:
+                    if p.stat().st_size > 44:
+                        return True
+                except OSError:
+                    continue
+            return False
+
+        return await asyncio.to_thread(_check)
+
     async def get_bytes(self, cache_key: str, provider: str = "azure") -> Optional[bytes]:
         """キャッシュが存在すればバイト列を高速返却（L1メモリキャッシュ優先、L1ミス時は直接ディスク探索）"""
         l1_entry = self._get_l1(cache_key)
@@ -651,7 +667,7 @@ class CacheManager:
                 if not dir_path.exists():
                     return 0
                 for entry in dir_path.iterdir():
-                    if entry.is_file() and (entry.suffix == ".wav" or entry.suffix == ".tmp"):
+                    if entry.is_file() and (entry.suffix == ".wav" or ".tmp" in entry.suffixes):
                         try:
                             entry.unlink(missing_ok=True)
                             count += 1

@@ -12,10 +12,9 @@ import asyncio
 import time
 import logging
 import traceback
-from logging.handlers import RotatingFileHandler
 import discord
 from discord.ext import commands
-from typing import Optional, List, Tuple, Dict, Any
+from typing import Optional, Any
 
 from src.config import load_config, AppConfig
 from src.database import Database
@@ -416,12 +415,6 @@ async def main():
     except Exception as e:
         logging.error(f"Failed to start WebUI server: {e}")
 
-    # Modal サーバーレス GPU ワーカーの中断復旧 & プール復元
-    try:
-        await web_server.restore_modal_workers_to_pool()
-    except Exception as e:
-        logging.warning(f"Failed to restore Modal serverless workers: {e}")
-
     # トークン確認 (0件でも即終了せずWebUIでのセットアップを案内)
     tokens = config.get_discord_tokens()
     if not tokens:
@@ -465,6 +458,8 @@ async def main():
         """Active昇格時または通常起動時にバックグラウンド監視・事前ウォームタスクを開始"""
         resource_manager.set_standby_mode(False)
         resource_manager.start_idle_monitor()
+        # Modal ワーカーの中断復旧とプール復元 (待機系で行うと稼働系の作業中の状態を壊すため、稼働系になってから)
+        safe_create_task(web_server.restore_modal_workers_to_pool(), name="restore_modal_workers")
         safe_create_task(broadcast_pinned_models_to_workers(), name="broadcast_pinned_models_to_workers")
         safe_create_task(delayed_precache_previews(), name="delayed_precache_previews")
         safe_create_task(tts_manager.start_heartbeat_monitor(), name="tts_heartbeat_monitor")

@@ -7,7 +7,7 @@ Discord API レートリミット（429）を完全回避しながら未キャ�
 import asyncio
 import logging
 import time
-from typing import Optional, List, Dict, Any
+from typing import Optional, Any
 
 import discord
 from discord.ext import commands
@@ -15,9 +15,7 @@ from discord.ext import commands
 from src.database import Database
 from src.utils.async_task import safe_create_task
 from src.utils.avatar_manager import (
-    cache_member_info_and_avatar,
-    download_and_save_avatar,
-    has_avatar
+    cache_member_info_and_avatar
 )
 
 logger = logging.getLogger("MemberCacheUpdater")

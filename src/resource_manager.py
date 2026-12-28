@@ -23,11 +23,13 @@ except ImportError:
 from src.utils.async_task import safe_create_task
 from src.tts.coeiroink_ram_manager import get_dynamic_pin_limit
 from src.tts.coeiroink_tts import build_coeiroink_warmup_payload
-from src.tts.node_pool import engine_start_timeout
+from src.tts.node_pool import engine_start_timeout, pool_has_ready_node
 
 logger = logging.getLogger(__name__)
 
 DOCKER_SOCKET_PATH = "/var/run/docker.sock"
+# Bot 本体のコンテナ名の候補 (先に見つかったものを使う)
+BOT_CONTAINER_NAMES = ("ttsbot-app-1", "ttsbot_app_1", "ttsbot-app", "discord-tts-bot")
 
 # 現在のホストIP解決 (未指定時は 127.0.0.1)
 _CURRENT_NODE = os.getenv("TTSBOT_NODE", "master").lower()
@@ -304,7 +306,7 @@ class LocalEngineResourceManager:
         """Workerノードプールまたはコンテナが起動中かどうか"""
         if self.tts_manager:
             pool = getattr(self.tts_manager, f"{provider}_pool", None)
-            if pool and any(n.is_available for n in pool.nodes):
+            if pool and pool_has_ready_node(pool):
                 return True
         status = await self.get_container_status(provider)
         return status == "running"
@@ -313,7 +315,7 @@ class LocalEngineResourceManager:
         """Workerノードプールまたはコンテナが起動しており、かつAPIエンドポイントが応答するか"""
         if self.tts_manager:
             pool = getattr(self.tts_manager, f"{provider}_pool", None)
-            if pool and any(n.is_available for n in pool.nodes):
+            if pool and pool_has_ready_node(pool):
                 return True
         if provider not in LOCAL_ENGINES:
             return True
@@ -334,7 +336,7 @@ class LocalEngineResourceManager:
         """
         if self.tts_manager:
             pool = getattr(self.tts_manager, f"{provider}_pool", None)
-            if pool and any(n.is_available for n in pool.nodes):
+            if pool and pool_has_ready_node(pool):
                 return True
 
         if not self.is_docker_available or provider not in LOCAL_ENGINES:
@@ -507,7 +509,8 @@ class LocalEngineResourceManager:
 
         # 1. 自機ローカルエンジンの停止
         for prov in LOCAL_ENGINES:
-            if await self.is_engine_running(prov):
+            # 外部ワーカーの稼働は含めず、自機コンテナの状態だけで判断する
+            if await self.get_container_status(prov) == "running":
                 logger.info(f"🛑 [{reason}] Stopping running engine '{prov}' to free memory...")
                 await self.stop_engine(prov)
 
@@ -648,8 +651,13 @@ class LocalEngineResourceManager:
 
     async def get_tts_containers_memory_bytes(self) -> Dict[str, int]:
         """TTS関連コンテナ群（Bot本体および各ローカルエンジン）のメモリ使用量を取得"""
-        targets = ["discord-tts-bot"] + [cfg["container_name"] for cfg in LOCAL_ENGINES.values()]
+        targets = [cfg["container_name"] for cfg in LOCAL_ENGINES.values()]
         results = {}
+        for cname in BOT_CONTAINER_NAMES:
+            mem = await self.get_container_memory_bytes(cname)
+            if mem is not None:
+                results[cname] = mem
+                break
         for cname in targets:
             mem = await self.get_container_memory_bytes(cname)
             if mem is not None:
@@ -667,7 +675,7 @@ class LocalEngineResourceManager:
         停止中のローカルエンジンの先行起動および話者モデルの先行ロード（ウォームアップ）を実行。
         同一話者の重複排除、15分以内のウォームアップ済みスキップを徹底。
         """
-        if not self.is_docker_available or not self.db or not self.config:
+        if not self.db or not self.config:
             return
 
         needed_providers: Set[str] = set()
@@ -707,7 +715,7 @@ class LocalEngineResourceManager:
             return
 
         # 1. 必要なエンジンの先行起動（非同期・起動済みならスキップ）
-        for prov in needed_providers:
+        for prov in needed_providers if self.is_docker_available else ():
             if not await self.is_engine_running(prov):
                 logger.info(f"Pre-warming local engine container '{prov}' for active VC members in guild {guild_id}")
                 safe_create_task(
@@ -726,6 +734,8 @@ class LocalEngineResourceManager:
                     name=f"ram_promote_{vid}"
                 )
 
+            if not self.is_docker_available:
+                continue
             if not self.is_model_warmed("local", vid):
                 safe_create_task(
                     self.warmup_speaker_model(vcfg),
@@ -1481,7 +1491,7 @@ class LocalEngineResourceManager:
         # 2. 各コンテナ統計
         containers_stats: Dict[str, Any] = {}
         targets = [
-            ("bot", ["ttsbot-app-1", "ttsbot_app_1", "ttsbot-app", "discord-tts-bot"], "Bot本体"),
+            ("bot", list(BOT_CONTAINER_NAMES), "Bot本体"),
             ("voicevox", ["ttsworker-voicevox", "ttsbot-voicevox"], "VOICEVOX"),
             ("sharevox", ["ttsworker-sharevox", "ttsbot-sharevox"], "SHAREVOX"),
             ("coeiroink", ["ttsworker-coeiroink", "ttsbot-coeiroink"], "COEIROINK"),
@@ -1541,8 +1551,9 @@ class LocalEngineResourceManager:
         bot_stat = containers_stats.get("bot")
         if not bot_stat or bot_stat.get("status") != "running" or (bot_stat.get("mem_mb", 0) == 0 and bot_stat.get("cpu_percent", 0) == 0):
             try:
-                if psutil is not None:
-                    cur_proc = psutil.Process(os.getpid())
+                if psutil is None:
+                    raise RuntimeError("psutil is not installed")
+                cur_proc = psutil.Process(os.getpid())
                 proc_mem_bytes = cur_proc.memory_info().rss
                 for child in cur_proc.children(recursive=True):
                     try:

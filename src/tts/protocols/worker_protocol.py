@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import struct
 import time
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field
 from typing import Dict, Any, Optional, List, Union, Tuple
 
 PROTOCOL_VERSION = "2.0.0"

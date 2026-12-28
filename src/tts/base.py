@@ -1,4 +1,5 @@
 from abc import ABC, abstractmethod
+from typing import Optional
 
 class TTSError(Exception):
     """TTS共通エラー"""
@@ -11,6 +12,15 @@ class RateLimitError(TTSError):
 class TTSConnectionError(TTSError):
     """TTS接続エラー・タイムアウト"""
     pass
+
+class EngineScopedTTSError(TTSError):
+    """複数エンジン相乗りノードで 1 エンジンだけが失敗したエラー (ノード全体は隔離しない)"""
+
+    engine_scoped = True
+
+    def __init__(self, message: str, cooldown_seconds: Optional[float] = None):
+        super().__init__(message)
+        self.cooldown_seconds = cooldown_seconds
 
 class NothingToSpeakError(TTSError):
     """読み上げ可能な文字が無いテキスト (記号・絵文字・空白のみ等)。無音が正しい結果なのでエラー扱いしない"""

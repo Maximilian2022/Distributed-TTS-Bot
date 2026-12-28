@@ -10,7 +10,7 @@ import time
 import logging
 import uuid
 from dataclasses import asdict
-from typing import Dict, Any, Optional, List, Union
+from typing import Dict, Any, Optional, List
 from aiohttp import web
 
 from src.config import TTSNodeConfig
@@ -18,10 +18,7 @@ from src.tts.base import TTSError, TTSConnectionError
 from src.tts.node_pool import TTSNode
 from src.tts.protocols.worker_protocol import (
     SynthesizeRequest,
-    RegisterAckMessage,
-    HeartbeatMessage,
-    HeartbeatAckMessage,
-    PROTOCOL_VERSION
+    HeartbeatMessage
 )
 
 logger = logging.getLogger(__name__)
