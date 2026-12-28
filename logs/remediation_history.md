@@ -735,3 +735,9 @@
   - `src/cogs/vc_handler.py`, `src/cache_manager.py`, `src/cache_prewarm.py`, `src/resource_manager.py` ほか: 後続音声の失敗時の二度読み、利用回数の水増し、メモリ監視対象、未使用コードの整理。
   - `tests/test_modal_reliability.py` を新設。
 - **検証・本番反映**: ネットワーク遮断コンテナで全ユニットテスト **505 / 505 PASS**。`./update.sh --build --skip-git` 完了、マイグレーション 2 カラム適用。Modal 再デプロイ後の実機確認で 3 エンジンとも合成成功（起動 35.2 秒、コンテナ内合成: VOICEVOX 211ms / COEIROINK 4,421ms（初回） / SHAREVOX 166ms）。
+
+## 2026-12-29 00:29 リリース `Distributed-TTS-Bot-v2026.12.28.158` 公開完了
+- **コミット / タグ**: `b2ee23c` / `Distributed-TTS-Bot-v2026.12.28.158`（`BUILD_VERSION = v2026.12.29-0026`）
+- **GitHub Release**: https://github.com/Maximilian2022/Distributed-TTS-Bot/releases/tag/Distributed-TTS-Bot-v2026.12.28.158
+- **CI (`docker-publish.yml`)**: Run ID `52325820853`（2m30s）成功、`madpiero/ttsbot:latest` 公開完了。
+- **リリース前最終検証**: シークレット漏洩検査クリーン、全ユニットテスト **505 / 505 PASS**。
