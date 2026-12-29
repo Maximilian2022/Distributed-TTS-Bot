@@ -26,6 +26,12 @@ from src.utils.mecari_bridge import (
 from src.utils.async_task import safe_create_task
 from src.utils.latency_profiler import latency_profiler
 from src.utils.alert_service import alert_service, CATEGORY_MASTER_ENGINE, SEVERITY_WARNING, SEVERITY_CRITICAL
+from src.utils.voice_clone_crypto import (
+    CLONE_PROVIDER,
+    is_clone_owner,
+    is_clone_speaker_id,
+)
+from src.utils.voice_clone_policy import CloneGrant, authorize_clone_use
 from .base import NothingToSpeakError, RateLimitError, TTSConnectionError, TTSError
 from .azure_tts import AzureTTSClient
 from .google_tts import GoogleTTSClient
@@ -34,6 +40,7 @@ from .sharevox_tts import SharevoxTTSClient
 from .coeiroink_tts import CoeiroinkTTSClient, build_coeiroink_warmup_payload
 from .edge_tts import EdgeTTSClient
 from .openjtalk_tts import OpenJTalkTTSClient
+from .voice_clone_client import VoiceCloneClient
 from .node_pool import (
     TTSNodePool,
     background_synthesis,
@@ -97,6 +104,8 @@ class TTSManager:
         self.modal_worker_nodes: Dict[str, Any] = {}
         # 予算停止中の Modal ワーカーを再デプロイする処理 (WebServer が設定する)
         self.modal_resume_handler: Optional[Callable[[str], Awaitable[List[str]]]] = None
+        # 仕事終了・スリープ後の Modal ワーカーを自動更新する処理 (WebServer が設定する)
+        self.modal_idle_update_handler: Optional[Callable[[], Awaitable[List[str]]]] = None
 
         # 各TTSクライアントの初期化
         self.azure_client = AzureTTSClient(
@@ -134,6 +143,7 @@ class TTSManager:
             dic_dir=config.openjtalk_dic_dir,
             timeout_seconds=config.openjtalk_timeout_seconds
         )
+        self.voice_clone_client = VoiceCloneClient(config=config)
 
         # ローカルニューラルエンジン専用の直列化排他ロック (CPU競合・遅延急増の完全防止)
         self._local_synthesis_lock = asyncio.Lock()
@@ -512,6 +522,11 @@ class TTSManager:
         await self.coeiroink_client.close()
         await self.edge_client.close()
         await self.openjtalk_client.close()
+        if getattr(self, "voice_clone_client", None) is not None:
+            try:
+                await self.voice_clone_client.close()
+            except Exception:
+                pass
         for ws_node in list(self.ws_worker_nodes.values()):
             try:
                 await ws_node.close()
@@ -625,14 +640,57 @@ class TTSManager:
                         m_node.roll_month(cur_ym)
                 if self.modal_resume_handler is not None:
                     await self.modal_resume_handler(cur_ym)
+                if self.modal_idle_update_handler is not None:
+                    await self.modal_idle_update_handler()
 
             except asyncio.CancelledError:
                 break
             except Exception as e:
                 logger.error(f"Error in TTSManager heartbeat monitor: {e}", exc_info=True)
 
-    def _get_voice_config(self, speaker_id: str) -> VoiceConfig:
-        """話者IDからボイス定義を取得"""
+    def _get_voice_config(
+        self,
+        speaker_id: str,
+        user_id: Optional[int] = None,
+        clone_grant: Optional[CloneGrant] = None,
+    ) -> VoiceConfig:
+        """話者IDからボイス定義を取得 (clone_grant 認可済みまたは本人一致時のみ許可、不一致時は既定話者へフォールバック)"""
+        if is_clone_speaker_id(speaker_id):
+            grant_ok = (
+                clone_grant is not None
+                and f"clone:{clone_grant.owner_id}" == str(speaker_id).strip()
+            )
+            if grant_ok or is_clone_owner(speaker_id, user_id):
+                fallback_voice_id = self.config.default_speaker
+                fallback_cfg = self.config.voices.get(fallback_voice_id)
+                fb_provider = fallback_cfg.provider if fallback_cfg else self.config.tts_primary
+                desc = "共有ボイスクローン (合成音声)" if (clone_grant and not clone_grant.is_owner) else "本人限定ボイスクローン (合成音声)"
+                return VoiceConfig(
+                    id=speaker_id,
+                    name="マイボイス (合成音声)" if not (clone_grant and not clone_grant.is_owner) else "共有ボイス (合成音声)",
+                    gender="custom",
+                    description=desc,
+                    provider=CLONE_PROVIDER,
+                    voice_name=speaker_id,
+                    fallback_provider=fb_provider,
+                    fallback_voice=fallback_voice_id,
+                    hidden=True,
+                )
+            logger.warning(
+                f"🚫 [VoiceClone] Blocked unauthorized or unauthenticated access to '{speaker_id}' "
+                f"(requester user_id={user_id}). Falling back to default speaker."
+            )
+            if self.config.default_speaker in self.config.voices:
+                return self.config.voices[self.config.default_speaker]
+            return VoiceConfig(
+                id=self.config.default_speaker or "nanami",
+                name="Nanami",
+                gender="female",
+                description="デフォルト話者",
+                azure_voice="ja-JP-NanamiNeural",
+                google_voice="ja-JP-Neural2-B",
+                provider="azure",
+            )
         if speaker_id in self.config.voices:
             return self.config.voices[speaker_id]
         if self.config.default_speaker in self.config.voices:
@@ -661,6 +719,7 @@ class TTSManager:
             "azure": self.azure_client,
             "google": self.google_client,
             "openjtalk": self.openjtalk_client,
+            CLONE_PROVIDER: getattr(self, "voice_clone_client", None),
         }
         client = client_map.get(provider)
         if client:
@@ -1077,6 +1136,9 @@ class TTSManager:
         precomputed_prosody_detail: Optional[List[Any]] = None,
         pre_phoneme_length: Optional[float] = None,
         post_phoneme_length: Optional[float] = None,
+        user_id: int = 0,
+        clone_epoch: Optional[int] = None,
+        clone_grant: Optional[CloneGrant] = None,
     ) -> Tuple[bytes, str, str]:
         """
         単一のテキストパーツを合成。
@@ -1091,7 +1153,13 @@ class TTSManager:
         - Google 95% (950,000文字) 到達時は課金防止のため自動バイパス
         - 障害時は Azure ➔ Google ➔ VOICEVOX の多層セーフティネットで自動フォールバック
         """
-        voice_cfg = self._get_voice_config(speaker_id)
+        voice_cfg = (
+            self._get_voice_config(speaker_id, user_id=user_id, clone_grant=clone_grant)
+            if is_clone_speaker_id(speaker_id)
+            else self._get_voice_config(speaker_id)
+        )
+        if is_clone_speaker_id(speaker_id) and voice_cfg.provider != CLONE_PROVIDER:
+            speaker_id = voice_cfg.id
         primary_provider = voice_cfg.provider
 
         # ローカルTTS専用: 事前解決済みテキストがあれば再利用して二重Sudachi解析を排除
@@ -1368,7 +1436,66 @@ class TTSManager:
             ],
         }
 
-        chain = fallback_chains.get(primary_provider) or fallback_chains["azure"]
+        if primary_provider == CLONE_PROVIDER:
+            vc_client = getattr(self, "voice_clone_client", None)
+            if vc_client is not None and vc_client.is_available() and self.db is not None:
+                t_vc_start = time.time()
+                try:
+                    data_dir = getattr(self.config, "data_dir", str(Path(self.config.db_path).parent))
+                    effective_owner = clone_grant.owner_id if clone_grant is not None else user_id
+                    allow_cloud = bool(clone_grant.cloud_inference_allowed) if clone_grant is not None else False
+                    wav_bytes, _ep = await vc_client.synthesize_for_user(
+                        db=self.db,
+                        data_dir=data_dir,
+                        user_id=user_id,
+                        text=text,
+                        speed=speed,
+                        expected_epoch=clone_epoch,
+                        owner_id=effective_owner,
+                        allow_cloud=allow_cloud,
+                    )
+                    if wav_bytes and _is_valid_wav(wav_bytes):
+                        dur_ms = (time.time() - t_vc_start) * 1000.0
+                        cur_ctx = dict(_CTX_WORKER_LABELS.get() or {})
+                        cur_ctx[CLONE_PROVIDER] = getattr(vc_client, "last_worker_label", "VoiceClone")
+                        _CTX_WORKER_LABELS.set(cur_ctx)
+                        self._store_chunk_meta(
+                            text=text,
+                            speaker_id=speaker_id,
+                            original_provider=primary_provider,
+                            used_provider=CLONE_PROVIDER,
+                            failed_providers=[],
+                            pure_synth_ms=dur_ms,
+                            worker_label=cur_ctx[CLONE_PROVIDER],
+                        )
+                        return wav_bytes, CLONE_PROVIDER, speaker_id
+                except PermissionError:
+                    # 同意撤回・epoch 不一致・無効時はフォールバックして安全に継続または呼び出し側で破棄
+                    logger.info(f"[VoiceClone] Access denied/revoked for user {user_id}; falling back to default speaker.")
+                    _mark_prov_failed(CLONE_PROVIDER)
+                except FileNotFoundError:
+                    logger.info(f"[VoiceClone] Reference audio missing on this node for user {user_id}; falling back.")
+                    _mark_prov_failed(CLONE_PROVIDER)
+                except Exception as vc_err:
+                    logger.warning(f"[VoiceClone] Synthesis failed for user {user_id} ({vc_err}); falling back.")
+                    _mark_prov_failed(CLONE_PROVIDER)
+            else:
+                _mark_prov_failed(CLONE_PROVIDER)
+
+            voices_map = getattr(self.config, "voices", None) or {}
+            default_spk = getattr(self.config, "default_speaker", "nanami")
+            clone_fallback_cfg = voices_map.get(default_spk)
+            clone_fb_provider = clone_fallback_cfg.provider if clone_fallback_cfg else "azure"
+            clone_fb_voice = clone_fallback_cfg.get_primary_voice() if clone_fallback_cfg else "ja-JP-NanamiNeural"
+            chain = [
+                (clone_fb_provider, clone_fb_voice),
+                ("azure", "ja-JP-NanamiNeural"),
+                ("google", google_fallback_voice),
+                ("edge", edge_fallback_voice),
+                ("openjtalk", "ojt_mei_normal"),
+            ]
+        else:
+            chain = fallback_chains.get(primary_provider) or fallback_chains["azure"]
 
         # 投機的デュアルストリーミング (Speculative Dual-Streaming) (IDEA-2):
         # プライマリがローカルエンジンの場合、締切までにローカルが完了しなければクラウド (Azure) に並行投機リクエストを発行
@@ -2013,8 +2140,26 @@ class TTSManager:
         戻り値: (audio_bytes, provider, worker_label, is_cached)
         """
         _CTX_WORKER_LABELS.set({})
-        voice_cfg = self._get_voice_config(speaker_id)
+        voice_cfg = (
+            self._get_voice_config(speaker_id, user_id=user_id)
+            if is_clone_speaker_id(speaker_id)
+            else self._get_voice_config(speaker_id)
+        )
+        if is_clone_speaker_id(speaker_id) and voice_cfg.provider != CLONE_PROVIDER:
+            speaker_id = voice_cfg.id
         provider = voice_cfg.provider
+        is_clone = (provider == CLONE_PROVIDER)
+        active_clone_epoch: Optional[int] = None
+        if is_clone and self.db and hasattr(self.db, "is_voice_clone_active_for_epoch"):
+            active_ok, active_ep = await self.db.is_voice_clone_active_for_epoch(user_id)
+            if not active_ok:
+                fallback_spk = getattr(self.config, "default_speaker", "nanami")
+                speaker_id = fallback_spk
+                voice_cfg = self._get_voice_config(speaker_id)
+                provider = voice_cfg.provider
+                is_clone = False
+            else:
+                active_clone_epoch = active_ep
         is_local = self._is_local_provider(provider)
         if pre_resolved_local_text and is_local and local_tts_kanji_reading:
             cache_text = pre_resolved_local_text
@@ -2031,7 +2176,9 @@ class TTSManager:
             else None
         )
         cache_key_text = f"{cache_text}\x1f#ps:{prosody_sig}" if prosody_sig else cache_text
-        cache_key = CacheManager.generate_cache_key(speaker_id, pitch, speed, cache_key_text, user_id=user_id)
+        cache_key = CacheManager.generate_cache_key(
+            speaker_id, pitch, speed, cache_key_text, user_id=user_id, clone_epoch=active_clone_epoch
+        )
 
         # 1. キャッシュ確認
         cached_bytes = await self.cache_manager.get_bytes(cache_key, provider=provider)
@@ -2046,7 +2193,7 @@ class TTSManager:
                 worker_label="L1/L2 キャッシュ",
                 is_cached=True,
             )
-            if self.db:
+            if self.db and not is_clone:
                 safe_create_task(
                     self.db.record_cache_hit(len(text), is_local=is_local),
                     name="record_cache_hit_chunk"
@@ -2065,14 +2212,15 @@ class TTSManager:
             precomputed_prosody_detail=precomputed_prosody_detail if is_local else None,
             pre_phoneme_length=pre_phoneme_length if is_local else None,
             post_phoneme_length=post_phoneme_length if is_local else None,
+            user_id=user_id,
+            clone_epoch=active_clone_epoch,
         )
         worker_lbl = self._get_worker_label_for_provider(used_provider)
         is_fb = (used_provider != provider)
 
         # 3. キャッシュ保存 & 利用量記録
-        # Speculative TTSまたはフォールバックでクラウドが採用された場合 (used_provider != provider):
+        # Speculative TTSまたはフォールバックで別プロバイダーが採用された場合 (used_provider != provider):
         # 元のモデル (provider) のキャッシュキー・ローカルキャッシュには絶対に保存しない。
-        # 実際に合成されたクラウド話者 (used_param) のキーでクラウドキャッシュ (used_provider) として保存する。
         if is_fb:
             fb_cache_key = CacheManager.generate_cache_key(used_param, pitch, speed, text, user_id=user_id)
             safe_create_task(
@@ -2088,6 +2236,10 @@ class TTSManager:
                 name="save_chunk_cache_fallback"
             )
         else:
+            if is_clone and self.db and hasattr(self.db, "is_voice_clone_active_for_epoch"):
+                active_ok, _ = await self.db.is_voice_clone_active_for_epoch(user_id, expected_epoch=active_clone_epoch)
+                if not active_ok:
+                    raise PermissionError("Voice clone revoked during chunk synthesis")
             speaker_name = voice_cfg.name if voice_cfg else speaker_id
             safe_create_task(
                 self.cache_manager.save(
@@ -2122,6 +2274,8 @@ class TTSManager:
         local_tts_kanji_reading: bool = True,
         guild_id: Optional[Any] = None,
         local_only: bool = False,
+        clone_epoch: Optional[int] = None,
+        clone_share_epoch: Optional[int] = None,
     ) -> Path:
         """
         スマートパーツ分割・並列合成・ゼロ遅延WAV結合による音声ファイル取得。
@@ -2132,12 +2286,128 @@ class TTSManager:
         5. インメモリWAV連結 (自然な無音ギャップ自動挿入)
         6. 全文キャッシュ保存 & 返却
         """
-        voice_cfg = self._get_voice_config(speaker_id)
+        clone_grant: Optional[CloneGrant] = None
+        if is_clone_speaker_id(speaker_id):
+            if self.db is not None:
+                clone_grant = await authorize_clone_use(
+                    self.db,
+                    speaker_id,
+                    user_id,
+                    guild_id=guild_id,
+                    expected_epoch=clone_epoch,
+                    expected_share_epoch=clone_share_epoch,
+                )
+            if clone_grant is None and not (self.db is None and is_clone_owner(speaker_id, user_id)):
+                fallback_spk = getattr(self.config, "default_speaker", "nanami")
+                speaker_id = fallback_spk
+                voice_cfg = self._get_voice_config(speaker_id)
+                clone_epoch = None
+                clone_share_epoch = None
+            else:
+                voice_cfg = self._get_voice_config(speaker_id, user_id=user_id, clone_grant=clone_grant)
+                if clone_grant is not None:
+                    clone_epoch = clone_grant.epoch
+                    clone_share_epoch = clone_grant.share_epoch
+        else:
+            voice_cfg = self._get_voice_config(speaker_id)
+
         provider = voice_cfg.provider
+        is_clone = (provider == CLONE_PROVIDER)
+        is_shared_clone = bool(is_clone and clone_grant is not None and not clone_grant.is_owner)
+
+        # U1-A: 共有クローン再生は発言者名プレフィックスを既定話者で別合成し、本文のクローン音声と連結
+        if is_shared_clone and clone_grant is not None:
+            fallback_spk = getattr(self.config, "default_speaker", "nanami")
+            prefix_text = (author_prefix or "共有発言、").strip()
+            shared_key = CacheManager.generate_cache_key(
+                speaker_id,
+                pitch,
+                speed,
+                f"{prefix_text}|{text}",
+                user_id=user_id,
+                clone_epoch=clone_grant.epoch,
+                clone_share_epoch=clone_grant.share_epoch,
+                is_shared_clone=True,
+            )
+            if self.db and hasattr(self.db, "record_voice_clone_share_usage") and clone_grant.guild_id:
+                within_limit, _cnt = await self.db.record_voice_clone_share_usage(
+                    clone_grant.owner_id,
+                    user_id,
+                    clone_grant.guild_id,
+                    daily_limit=50,
+                )
+                if not within_limit:
+                    logger.warning(f"[VoiceClone] Daily share limit exceeded for grantee={user_id} owner={clone_grant.owner_id}")
+                    return await self.get_audio_path(
+                        user_id=user_id,
+                        speaker_id=fallback_spk,
+                        pitch=pitch,
+                        speed=speed,
+                        text=text,
+                        author_prefix=author_prefix,
+                        local_tts_kanji_reading=local_tts_kanji_reading,
+                        guild_id=guild_id,
+                        local_only=local_only,
+                    )
+            cached_shared = await self.cache_manager.get(shared_key, provider=provider)
+            if cached_shared is not None:
+                self.last_synthesis_meta = {
+                    "worker": "L1/L2 キャッシュ (共有合成)",
+                    "is_cached": True,
+                    "is_fallback": False,
+                    "provider": provider,
+                }
+                return cached_shared
+
+            prefix_wav, _p_prov, _p_lbl = await self._synthesize_single_chunk(
+                prefix_text,
+                fallback_spk,
+                pitch,
+                speed,
+                local_tts_kanji_reading=local_tts_kanji_reading,
+                guild_id=guild_id,
+                user_id=user_id,
+            )
+            body_wav, used_prov, _b_lbl = await self._synthesize_single_chunk(
+                text,
+                speaker_id,
+                pitch,
+                speed,
+                is_longest_chunk=True,
+                local_tts_kanji_reading=local_tts_kanji_reading,
+                guild_id=guild_id,
+                user_id=user_id,
+                clone_epoch=clone_grant.epoch,
+                clone_grant=clone_grant,
+            )
+            still_ok = await authorize_clone_use(
+                self.db,
+                speaker_id,
+                user_id,
+                guild_id=guild_id,
+                expected_epoch=clone_grant.epoch,
+                expected_share_epoch=clone_grant.share_epoch,
+            )
+            if still_ok is None:
+                raise PermissionError("Shared voice clone was revoked during synthesis")
+            combined_wav = self.concatenate_wavs([prefix_wav, body_wav], pause_durations_ms=[120])
+            used_fb = (used_prov != CLONE_PROVIDER)
+            self.last_synthesis_meta = {
+                "worker": getattr(getattr(self, "voice_clone_client", None), "last_worker_label", "VoiceClone (共有)"),
+                "is_cached": False,
+                "is_fallback": used_fb,
+                "provider": used_prov,
+            }
+            if not used_fb:
+                return await self.cache_manager.save(shared_key, combined_wav, provider=provider)
+            fb_key = CacheManager.generate_cache_key(fallback_spk, pitch, speed, f"{prefix_text}{text}")
+            return await self.cache_manager.save(fb_key, combined_wav, provider=used_prov)
 
         full_text = f"{author_prefix}{text}" if author_prefix else text
         full_cache_text = self.resolve_cache_text(full_text, provider, local_tts_kanji_reading=local_tts_kanji_reading)
-        full_cache_key = CacheManager.generate_cache_key(speaker_id, pitch, speed, full_cache_text, user_id=user_id)
+        full_cache_key = CacheManager.generate_cache_key(
+            speaker_id, pitch, speed, full_cache_text, user_id=user_id, clone_epoch=clone_epoch
+        )
 
         # 1. 全文キャッシュ確認 (超高速パス)
         cached_file = await self.cache_manager.get(full_cache_key, provider=provider)
@@ -2149,29 +2419,44 @@ class TTSManager:
                 "is_fallback": False,
                 "provider": provider
             }
-            if self.db:
+            if self.db and not is_clone:
                 safe_create_task(self.db.record_cache_hit(len(full_text), is_local=self._is_local_provider(provider)), name="record_cache_hit_full")
             return cached_file
 
         # 2. チャンクの取得 (未指定なら split_into_chunks で自動分割: 各マシン×各エンジン推論性能に適応)
         if chunks is None:
-            chunks = await TextCleaner.split_into_chunks_async(
-                text,
-                author_prefix=author_prefix,
-                engine=provider,
-                speaker_id=speaker_id
-            )
+            if is_clone:
+                # A-5: ボイスクローンは全文合成後再生のため、正規化後200文字以内なら1チャンク一括合成
+                from src.tts.voice_clone_client import normalize_for_chatterbox_ja
+                norm_full = normalize_for_chatterbox_ja(full_text)
+                if norm_full and len(norm_full) <= 200:
+                    chunks = [TextChunk(text=full_text)]
+                else:
+                    chunks = await TextCleaner.split_into_chunks_async(
+                        text,
+                        author_prefix=author_prefix,
+                        engine=provider,
+                        speaker_id=speaker_id
+                    )
+            else:
+                chunks = await TextCleaner.split_into_chunks_async(
+                    text,
+                    author_prefix=author_prefix,
+                    engine=provider,
+                    speaker_id=speaker_id
+                )
 
         if not chunks:
             # 記号・絵文字・空白のみ等で読み上げる文字が無い (空 WAV を作って保存エラーにしない)
             raise NothingToSpeakError(f"No speakable text: {text[:30]!r}")
 
-        voice_cfg = self.config.voices.get(speaker_id)
         speaker_name = voice_cfg.name if voice_cfg else speaker_id
 
-        # 単一チャンクかつプレフィックス無し・非ピー音の場合はシンプル処理
+        # 単一チャンクかつプレフィックス無し・非ピー音の場合はシンプル処理 (クローン1チャンク一括合成もここを通過)
         is_local = self._is_local_provider(provider)
-        if len(chunks) == 1 and not author_prefix and not getattr(chunks[0], "is_beep", False) and chunks[0].text == text:
+        if len(chunks) == 1 and not getattr(chunks[0], "is_beep", False) and (
+            (not author_prefix and chunks[0].text == text) or (is_clone and chunks[0].text == full_text)
+        ):
             single_chunk = chunks[0]
             chunk_cache_key = full_cache_key
             cached_bytes = await self.cache_manager.get_bytes(chunk_cache_key, provider=provider)
@@ -2182,7 +2467,7 @@ class TTSManager:
                     "is_fallback": False,
                     "provider": provider
                 }
-                if self.db:
+                if self.db and not is_clone:
                     safe_create_task(self.db.record_cache_hit(len(single_chunk.text), is_local=is_local), name="record_cache_hit_single")
                 return self.cache_manager.get_file_path(chunk_cache_key, provider=provider)
 
@@ -2192,6 +2477,9 @@ class TTSManager:
                 pre_resolved_local_text=full_cache_text if is_local else None,
                 guild_id=guild_id,
                 local_only=local_only,
+                user_id=user_id,
+                clone_epoch=clone_epoch,
+                clone_grant=clone_grant,
             )
             worker_lbl = self._get_worker_label_for_provider(used_provider)
             is_fb_single = (used_provider != provider)
@@ -2207,7 +2495,7 @@ class TTSManager:
                     name="record_tts_usage_single"
                 )
 
-            # 投機またはフォールバックでクラウドが採用された場合は、クラウド話者のキーでクラウドキャッシュへ保存
+            # 投機またはフォールバックで別プロバイダーが採用された場合は、その話者のキーで通常キャッシュへ保存
             if used_provider != provider:
                 fb_key = CacheManager.generate_cache_key(used_param, pitch, speed, single_chunk.text, user_id=user_id)
                 return await self.cache_manager.save(
@@ -2220,6 +2508,10 @@ class TTSManager:
                     is_chunk=False
                 )
             else:
+                if is_clone and self.db and hasattr(self.db, "is_voice_clone_active_for_epoch"):
+                    active_ok, _ = await self.db.is_voice_clone_active_for_epoch(user_id, expected_epoch=clone_epoch)
+                    if not active_ok:
+                        raise PermissionError("Voice clone revoked or epoch mismatch before cache write")
                 return await self.cache_manager.save(
                     chunk_cache_key,
                     audio_bytes,
@@ -2242,7 +2534,9 @@ class TTSManager:
             pre_loc = getattr(ch, "local_text", None) if (is_local and local_tts_kanji_reading) else None
             ch_cache_text = pre_loc or self.resolve_cache_text(ch.text, provider, local_tts_kanji_reading=local_tts_kanji_reading)
             resolved_chunk_texts[i] = ch_cache_text
-            k = CacheManager.generate_cache_key(speaker_id, pitch, speed, ch_cache_text, user_id=user_id)
+            k = CacheManager.generate_cache_key(
+                speaker_id, pitch, speed, ch_cache_text, user_id=user_id, clone_epoch=clone_epoch
+            )
             b = await self.cache_manager.get_bytes(k, provider=provider)
             return i, ch, b, False
 
@@ -2253,7 +2547,7 @@ class TTSManager:
             elif c_bytes is not None:
                 chunk_results[idx] = c_bytes
                 logger.debug(f"Chunk cache hit ({provider}): '{chunk.text[:10]}...' ({len(chunk.text)} chars)")
-                if self.db:
+                if self.db and not is_clone:
                     safe_create_task(self.db.record_cache_hit(len(chunk.text), is_local=is_local), name="record_cache_hit_chunk")
             else:
                 missed_indices.append(idx)
@@ -2284,6 +2578,8 @@ class TTSManager:
                     pre_resolved_local_text=resolved_chunk_texts[i] if is_local else None,
                     guild_id=guild_id,
                     local_only=local_only,
+                    user_id=user_id,
+                    clone_epoch=clone_epoch,
                 )
                 for i in missed_indices
             ]
@@ -2308,8 +2604,14 @@ class TTSManager:
                         is_chunk=True
                     ), name=f"save_chunk_cache_{i}")
                 else:
+                    if is_clone and self.db and hasattr(self.db, "is_voice_clone_active_for_epoch"):
+                        active_ok, _ = await self.db.is_voice_clone_active_for_epoch(user_id, expected_epoch=clone_epoch)
+                        if not active_ok:
+                            raise PermissionError("Voice clone revoked or epoch mismatch before chunk cache write")
                     ch_cache_text = resolved_chunk_texts[i] or self.resolve_cache_text(chunks[i].text, provider, local_tts_kanji_reading=local_tts_kanji_reading)
-                    c_key = CacheManager.generate_cache_key(speaker_id, pitch, speed, ch_cache_text, user_id=user_id)
+                    c_key = CacheManager.generate_cache_key(
+                        speaker_id, pitch, speed, ch_cache_text, user_id=user_id, clone_epoch=clone_epoch
+                    )
                     safe_create_task(self.cache_manager.save(
                         c_key,
                         audio_bytes,
@@ -2357,6 +2659,10 @@ class TTSManager:
                 is_chunk=False
             )
         else:
+            if is_clone and self.db and hasattr(self.db, "is_voice_clone_active_for_epoch"):
+                active_ok, _ = await self.db.is_voice_clone_active_for_epoch(user_id, expected_epoch=clone_epoch)
+                if not active_ok:
+                    raise PermissionError("Voice clone revoked or epoch mismatch before full cache write")
             saved_path = await self.cache_manager.save(
                 full_cache_key,
                 final_wav_bytes,
@@ -2373,6 +2679,8 @@ class TTSManager:
         指定話者のモデルを、登録されているすべての利用可能ノード（GPU/CPUワーカー）に事前初期化リクエストを並行送信。
         重複送信防止キャッシュおよびGPUノード存在時のCPUノードダミー推論スキップを適用。
         """
+        if is_clone_speaker_id(speaker_id):
+            return
         voice_cfg = self._get_voice_config(speaker_id)
         if not voice_cfg:
             return

@@ -553,29 +553,50 @@ class ModalDeployer:
         token_id = str(worker_record.get("token_id") or "")
         token_secret = str(worker_record.get("token_secret") or "")
         app_name = validate_modal_name(str(worker_record.get("app_name") or ""), "app_name")
-        volume_name = validate_modal_name(str(worker_record.get("volume_name") or ""), "volume_name")
-        engines = normalize_modal_engines(worker_record.get("engines"))
+        app_kind = str(worker_record.get("app_kind") or "tts").strip().lower()
         gpu_type = str(worker_record.get("gpu_type") or "T4").upper()
         scaledown = int(worker_record.get("scaledown_seconds") or 90)
         max_c = int(worker_record.get("max_containers") or 1)
 
-        bundle = build_modal_deploy_bundle(
-            app_name=app_name,
-            volume_name=volume_name,
-            engines=engines,
-            gpu_type=gpu_type,
-            scaledown_seconds=scaledown,
-            max_containers=max_c,
-            pinned_coeiroink_models=pinned_models,
-            synced_models=worker_record.get("synced_models"),
-        )
-
-        if log_cb is not None:
-            pin_info = f", nvme_pins={len(pinned_models)}" if ("coeiroink" in engines and pinned_models) else ""
-            await log_cb(
-                f"Modal アプリデプロイ開始: template=v{MODAL_APP_TEMPLATE_VERSION} ({MODAL_APP_TEMPLATE_SUMMARY}), "
-                f"app={app_name}, gpu={gpu_type}, engines={','.join(engines)}{pin_info}"
+        if app_kind == "voice_clone":
+            if not bool(worker_record.get("is_admin_worker", False)):
+                raise PermissionError("VoiceClone Modal deployment is restricted to admin workers.")
+            from src.cloud.voice_clone_modal_template import (
+                VOICE_CLONE_MODAL_TEMPLATE_VERSION,
+                build_voice_clone_modal_bundle,
             )
+            bundle = build_voice_clone_modal_bundle(
+                app_name=app_name,
+                gpu_type=gpu_type,
+                scaledown_seconds=scaledown,
+                max_containers=max_c,
+                image_ref=str(worker_record.get("voice_clone_image") or "madpiero/ttsbot-voice-clone:cu124-v1.0.0"),
+            )
+            tpl_ver = VOICE_CLONE_MODAL_TEMPLATE_VERSION
+            if log_cb is not None:
+                await log_cb(
+                    f"VoiceClone 専用 Modal アプリデプロイ開始: template=v{tpl_ver}, app={app_name}, gpu={gpu_type} (Volumeなし・ゼロ永続)"
+                )
+        else:
+            volume_name = validate_modal_name(str(worker_record.get("volume_name") or ""), "volume_name")
+            engines = normalize_modal_engines(worker_record.get("engines"))
+            bundle = build_modal_deploy_bundle(
+                app_name=app_name,
+                volume_name=volume_name,
+                engines=engines,
+                gpu_type=gpu_type,
+                scaledown_seconds=scaledown,
+                max_containers=max_c,
+                pinned_coeiroink_models=pinned_models,
+                synced_models=worker_record.get("synced_models"),
+            )
+            tpl_ver = MODAL_APP_TEMPLATE_VERSION
+            if log_cb is not None:
+                pin_info = f", nvme_pins={len(pinned_models)}" if ("coeiroink" in engines and pinned_models) else ""
+                await log_cb(
+                    f"Modal アプリデプロイ開始: template=v{tpl_ver} ({MODAL_APP_TEMPLATE_SUMMARY}), "
+                    f"app={app_name}, gpu={gpu_type}, engines={','.join(engines)}{pin_info}"
+                )
 
         with tempfile.TemporaryDirectory(prefix="ttsbot-modal-deploy-") as deploy_dir:
             for fname, content in bundle.items():

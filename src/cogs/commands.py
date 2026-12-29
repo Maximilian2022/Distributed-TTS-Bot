@@ -1,5 +1,7 @@
+import asyncio
 import re
 import logging
+from pathlib import Path
 from typing import Optional, List, Tuple, Any, Dict, Sequence
 
 import discord
@@ -17,6 +19,12 @@ from src.stt.hayamimi_client import (
     normalize_hayamimi_lang,
     resolve_stt_trans_langs,
 )
+from src.utils.voice_clone_crypto import (
+    VoiceCloneCrypto,
+    is_clone_speaker_id,
+    make_clone_speaker_id,
+)
+from src.utils.voice_clone_storage import purge_user_voice_clone_all
 from src.utils.alert_service import (
     alert_service,
     CATEGORY_BOT,
@@ -1864,6 +1872,384 @@ class CommandsCog(commands.Cog):
             f"• 状態: {status_str}\n"
             f"• 日本語投稿時の翻訳先言語: `{cur_lang}` ({lang_label}){hint}",
             ephemeral=True
+        )
+
+    # ============================================================
+    # 本人限定ボイスクローン (/myvoice) コマンド群
+    # ============================================================
+
+    myvoice_group = app_commands.Group(
+        name="myvoice",
+        description="本人限定ボイスクローン (合成音声) の同意・録音・状態・削除・通報を管理します。",
+    )
+
+    def _vc_data_dir(self) -> str:
+        data_dir = getattr(self.config, "data_dir", None)
+        if data_dir:
+            return str(data_dir)
+        return str(Path(getattr(self.config, "db_path", "data/bot.db")).parent)
+
+    async def _vc_defer(self, interaction: discord.Interaction) -> bool:
+        resp = getattr(interaction, "response", None)
+        if resp is not None and hasattr(resp, "defer"):
+            try:
+                await resp.defer(ephemeral=True)
+                return True
+            except Exception:
+                return False
+        return False
+
+    async def _vc_reply(self, interaction: discord.Interaction, content: str, deferred: bool = False) -> None:
+        if deferred and getattr(interaction, "followup", None) is not None and hasattr(interaction.followup, "send"):
+            await interaction.followup.send(content, ephemeral=True)
+        else:
+            await interaction.response.send_message(content, ephemeral=True)
+
+    @staticmethod
+    def _resolve_cog_guild(cog: Any, guild: discord.Guild) -> discord.Guild:
+        bot = getattr(cog, "bot", None)
+        if bot is not None and hasattr(bot, "get_guild"):
+            g = bot.get_guild(guild.id)
+            if g is not None:
+                return g
+        return guild
+
+    @myvoice_group.command(name="consent", description="本人限定ボイスクローン利用・音声収集に同意します。")
+    @app_commands.describe(auto_collect="VCでの自動収集を有効にするか (Falseなら /myvoice enroll のみ)")
+    async def myvoice_consent(self, interaction: discord.Interaction, auto_collect: bool = True) -> None:
+        deferred = await self._vc_defer(interaction)
+        crypto = VoiceCloneCrypto(data_dir=self._vc_data_dir())
+        if not crypto.is_enabled():
+            await self._vc_reply(
+                interaction,
+                "⚠️ 現在このサーバーではボイスクローン機能が無効です（管理者が暗号鍵を設定すると有効になります）。",
+                deferred=deferred,
+            )
+            return
+        uid = interaction.user.id
+        existing = await self.db.get_voice_clone_profile(uid) if hasattr(self.db, "get_voice_clone_profile") else None
+        if existing and existing.get("status") in ("collecting", "pending_approval", "active") and existing.get("wrapped_dek"):
+            await self._vc_reply(
+                interaction,
+                "ℹ️ 既に同意済みです（現在の状態: `" + str(existing.get("status")) + "`）。\n"
+                "最初から作り直す場合は、先に `/myvoice delete` を実行してください。",
+                deferred=deferred,
+            )
+            return
+        if existing and existing.get("status") == "revoked":
+            await purge_user_voice_clone_all(
+                self.db,
+                self.cache_manager,
+                self._vc_data_dir(),
+                uid,
+                fallback_speaker=self.config.default_speaker or "nanami",
+            )
+        dek = crypto.generate_user_dek()
+        wrapped_dek = crypto.wrap_dek(dek, uid)
+        prof = await self.db.upsert_voice_clone_consent(
+            user_id=uid,
+            consent_version="2026-12-v1",
+            wrapped_dek=wrapped_dek,
+            auto_collect_enabled=auto_collect,
+        )
+        # 既に VC 在室中なら収集タップ同期を試行 (マルチBot対応: cog ごとの Guild を解決)
+        if interaction.guild:
+            for cog in self._iter_vc_cogs():
+                if hasattr(cog, "sync_voice_clone_collection"):
+                    try:
+                        cog_guild = self._resolve_cog_guild(cog, interaction.guild)
+                        await cog.sync_voice_clone_collection(cog_guild)
+                    except Exception:
+                        pass
+        await self._vc_reply(
+            interaction,
+            "✅ **本人限定ボイスクローンの同意を記録しました**\n"
+            f"• 同意バージョン: `{prof.get('consent_version')}`\n"
+            f"• 自動収集: `{'ON' if auto_collect else 'OFF'}`\n"
+            "• いつでも `/myvoice delete` で全データ（暗号鍵・参照音声・候補・キャッシュ）を即時完全削除できます。",
+            deferred=deferred,
+        )
+
+    @myvoice_group.command(name="status", description="あなたのマイボイスクローンの現在の状態を表示します。")
+    async def myvoice_status(self, interaction: discord.Interaction) -> None:
+        uid = interaction.user.id
+        crypto_on = VoiceCloneCrypto(data_dir=self._vc_data_dir()).is_enabled()
+        prof = await self.db.get_voice_clone_profile(uid) if hasattr(self.db, "get_voice_clone_profile") else None
+        if not prof:
+            await interaction.response.send_message(
+                "ℹ️ マイボイスクローンは未登録です。利用する場合は `/myvoice consent` から開始してください。"
+                f"\n• サーバー機能状態: `{'有効' if crypto_on else '無効'}`",
+                ephemeral=True,
+            )
+            return
+        samples = await self.db.list_voice_clone_samples(uid) if hasattr(self.db, "list_voice_clone_samples") else []
+        total_dur = round(sum(float(s.get("duration_sec") or 0.0) for s in samples), 1)
+        best_q = max((float(s.get("quality_score") or 0.0) for s in samples), default=0.0)
+        from src.stt.voice_clone_collector import (
+            PROMOTION_MIN_BEST_QUALITY,
+            PROMOTION_MIN_SAMPLES,
+            PROMOTION_MIN_TOTAL_SEC,
+        )
+        last_reject_reason = ""
+        listening = False
+        for cog in self._iter_vc_cogs():
+            coll = getattr(cog, "voice_clone_collector", None)
+            if coll and hasattr(coll, "get_user_progress_snapshot"):
+                snap = coll.get_user_progress_snapshot(uid)
+                if snap.get("listening_guilds"):
+                    listening = True
+                if snap.get("last_reject_reason") and not last_reject_reason:
+                    last_reject_reason = str(snap["last_reject_reason"])
+        status_val = str(prof.get("status") or "none")
+        if status_val == "collecting":
+            if not prof.get("auto_collect_enabled"):
+                next_action = "自動収集を ON にするか、`/myvoice enroll` で明示録音してください。"
+            elif len(samples) < PROMOTION_MIN_SAMPLES or total_dur < PROMOTION_MIN_TOTAL_SEC:
+                next_action = f"Bot と同じ VC で少し話してください（目標: {PROMOTION_MIN_SAMPLES}件以上 / 合計{PROMOTION_MIN_TOTAL_SEC:.1f}秒以上・品質{PROMOTION_MIN_BEST_QUALITY:.2f}以上）。"
+            else:
+                next_action = f"よりクリアな音声をもう 1 回話すと承認待ちへ進みます（最良品質目標: {PROMOTION_MIN_BEST_QUALITY:.2f}以上）。"
+        elif status_val == "pending_approval":
+            next_action = "WebUI または `/myvoice approve` で試聴・有効化してください。"
+        elif status_val == "active":
+            next_action = "利用可能です。声質設定からマイボイスを選択できます。"
+        else:
+            next_action = "`/myvoice consent` から開始してください。"
+        reason_ja = {
+            "too_short": "短すぎ(<1.5秒)",
+            "contaminated": "同時発話(重なり)",
+            "too_quiet": "音量不足",
+            "clipped": "音割れ",
+            "low_voiced_ratio": "無音が多い",
+            "low_snr": "環境ノイズ多い",
+            "noise_or_se": "ノイズ/SE判定",
+            "speaker_mismatch": "話者不一致",
+            "sample_limit_reached": "候補上限(12件)",
+            "locked_by_other_bot": "他Bot収集中",
+            "auto_collect_disabled": "自動収集OFF",
+        }.get(last_reject_reason, last_reject_reason)
+        u_set = (
+            await self.db.get_guild_user_settings(interaction.guild_id, uid)
+            if interaction.guild_id
+            else await self.db.get_user_settings(uid)
+        )
+        cur_spk = (u_set or {}).get("speaker_id", "-")
+        eng_url = bool(getattr(self.config, "voice_clone_engine_url", ""))
+        await interaction.response.send_message(
+            "🎙️ **マイボイスクローン ステータス**\n"
+            f"• サーバー暗号鍵: `{'有効' if crypto_on else '無効'}` / 推論エンジン設定: `{'あり' if eng_url else '未設定'}`\n"
+            f"• 状態: `{status_val}` (epoch `{prof.get('epoch')}`) / 収集タップ: `{'稼働中' if listening else '待機中'}`\n"
+            f"• 同意バージョン: `{prof.get('consent_version') or '-'}` / VC自動収集: `{'ON' if prof.get('auto_collect_enabled') else 'OFF'}`\n"
+            f"• 候補: `{len(samples)}/{PROMOTION_MIN_SAMPLES}` 件 / 合計: `{total_dur:.1f}/{PROMOTION_MIN_TOTAL_SEC:.1f}` 秒 / 最良品質: `{best_q:.2f}/{PROMOTION_MIN_BEST_QUALITY:.2f}`\n"
+            f"• 直近スキップ理由: `{reason_ja or 'なし'}`\n"
+            f"• 次のステップ: {next_action}\n"
+            f"• 現在の話者ID: `{cur_spk}`",
+            ephemeral=True,
+        )
+
+    @myvoice_group.command(name="enroll", description="VCで定型台本を読み上げてマイボイス候補を明示録音します。")
+    @app_commands.describe(seconds="録音秒数 (10〜30秒、既定20秒)")
+    async def myvoice_enroll(self, interaction: discord.Interaction, seconds: int = 20) -> None:
+        deferred = await self._vc_defer(interaction)
+        if not VoiceCloneCrypto(data_dir=self._vc_data_dir()).is_enabled():
+            await self._vc_reply(interaction, "⚠️ ボイスクローン機能は現在無効です。", deferred=deferred)
+            return
+        uid = interaction.user.id
+        prof = await self.db.get_voice_clone_profile(uid)
+        if not prof or prof.get("status") not in ("collecting", "pending_approval", "active") or not prof.get("wrapped_dek"):
+            await self._vc_reply(interaction, "⚠️ 先に `/myvoice consent` で同意してください。", deferred=deferred)
+            return
+        guild = interaction.guild
+        if not guild:
+            await self._vc_reply(interaction, "⚠️ サーバー内で実行してください。", deferred=deferred)
+            return
+        user_vc_id = getattr(getattr(getattr(interaction.user, "voice", None), "channel", None), "id", None)
+        target_cog = None
+        target_guild = None
+        fallback_pair = None
+        for cog in self._iter_vc_cogs():
+            if not hasattr(cog, "voice_clone_collector"):
+                continue
+            cog_guild = self._resolve_cog_guild(cog, guild)
+            vc = getattr(cog_guild, "voice_client", None)
+            if vc and vc.is_connected():
+                vc_ch_id = getattr(getattr(vc, "channel", None), "id", None)
+                if user_vc_id is not None and vc_ch_id == user_vc_id:
+                    target_cog, target_guild = cog, cog_guild
+                    break
+                if fallback_pair is None:
+                    fallback_pair = (cog, cog_guild)
+        if target_cog is None and fallback_pair is not None:
+            target_cog, target_guild = fallback_pair
+        if target_cog is None or target_guild is None:
+            await self._vc_reply(interaction, "⚠️ 先に `/join` でBotをVCへ呼んでください。", deferred=deferred)
+            return
+
+        dur = max(10, min(30, int(seconds or 20)))
+        fut = target_cog.voice_clone_collector.start_enroll_capture(target_guild.id, uid, seconds=dur)
+        await target_cog.sync_voice_clone_collection(target_guild)
+        await self._vc_reply(
+            interaction,
+            f"🎙️ **{dur} 秒間の明示録音を開始しました**（あなたの声のみ記録・合成音声利用には承認が必要）\n"
+            "以下の台本を自然な声で読んでください:\n"
+            "> 「おはよう、今日もよろしくね。昨日のアップデートで動作がずいぶん快適になったよ。明日の午後3時から会議室で新しい企画について話し合う予定です。」",
+            deferred=deferred,
+        )
+        try:
+            res = await asyncio.wait_for(fut, timeout=dur + 30.0)
+            if res and res.get("accepted"):
+                if res.get("re_enroll"):
+                    await interaction.followup.send(
+                        f"✅ 新しい録音候補を追加しました (長さ `{res.get('duration_sec')}s`, 品質 `{res.get('quality_score')}`)。\n"
+                        "現在有効な声はそのまま維持されています。WebUI で試聴して承認すると切り替わります。",
+                        ephemeral=True,
+                    )
+                else:
+                    await interaction.followup.send(
+                        f"✅ 録音が採用されました (長さ `{res.get('duration_sec')}s`, 品質 `{res.get('quality_score')}`, 状態 `{res.get('status')}`)。\n"
+                        "WebUI で試聴して承認するか、`/myvoice activate` で有効化できます。",
+                        ephemeral=True,
+                    )
+            else:
+                await interaction.followup.send(
+                    f"⚠️ 録音を採用できませんでした (`{(res or {}).get('reason', 'unknown')}`)。静かな環境でもう一度お試しください。",
+                    ephemeral=True,
+                )
+        except asyncio.TimeoutError:
+            if hasattr(target_cog.voice_clone_collector, "cancel_enroll_capture"):
+                target_cog.voice_clone_collector.cancel_enroll_capture(target_guild.id, uid, reason="timeout")
+            try:
+                await interaction.followup.send(
+                    "⚠️ 録音がタイムアウトしました。静かな環境でもう一度 `/myvoice enroll` をお試しください。",
+                    ephemeral=True,
+                )
+            except Exception:
+                pass
+        except Exception as e:
+            logger.debug(f"/myvoice enroll followup error: {e}")
+
+    @myvoice_group.command(name="candidates", description="あなたの収集済み音声候補一覧を表示します。")
+    async def myvoice_candidates(self, interaction: discord.Interaction) -> None:
+        uid = interaction.user.id
+        samples = await self.db.list_voice_clone_samples(uid)
+        if not samples:
+            await interaction.response.send_message("ℹ️ まだ収集済みの候補はありません。", ephemeral=True)
+            return
+        lines = ["🎧 **マイボイス候補一覧** (最大12件表示):"]
+        for s in samples[:12]:
+            lines.append(
+                f"• ID `{s['id']}` | `{s.get('source_type')}` | `{s.get('duration_sec', 0):.1f}s` "
+                f"| 品質 `{s.get('quality_score')}` | 類似度 `{s.get('ecapa_similarity')}` | `{s.get('status')}`"
+            )
+        await interaction.response.send_message("\n".join(lines), ephemeral=True)
+
+    @myvoice_group.command(name="activate", description="承認済み候補をマイボイス (合成音声) として有効化します。")
+    @app_commands.describe(use_now="このサーバーでの自分の話者も即座にマイボイスへ切り替えるか")
+    async def myvoice_activate(self, interaction: discord.Interaction, use_now: bool = True) -> None:
+        if not VoiceCloneCrypto(data_dir=self._vc_data_dir()).is_enabled():
+            await interaction.response.send_message("⚠️ ボイスクローン機能は現在無効です。", ephemeral=True)
+            return
+        uid = interaction.user.id
+        prof = await self.db.get_voice_clone_profile(uid)
+        if not prof or not prof.get("wrapped_dek") or not prof.get("reference_rel_path"):
+            await interaction.response.send_message("⚠️ 承認可能な参照音声がまだありません。", ephemeral=True)
+            return
+        if prof.get("status") not in ("pending_approval", "active"):
+            await interaction.response.send_message(f"⚠️ 現在の状態 (`{prof.get('status')}`) からは有効化できません。", ephemeral=True)
+            return
+        await self.db.update_voice_clone_profile_state(uid, status="active")
+        if use_now:
+            await self.db.update_user_settings(
+                user_id=uid,
+                speaker_id=make_clone_speaker_id(uid),
+                guild_id=interaction.guild_id,
+            )
+        await interaction.response.send_message(
+            "✅ **マイボイス (合成音声) を有効化しました**"
+            + ("\n• このサーバーでのあなたの話者をマイボイスへ切り替えました。" if use_now else ""),
+            ephemeral=True,
+        )
+
+    @myvoice_group.command(name="autocollect", description="VC での自動収集の ON/OFF を切り替えます。")
+    async def myvoice_autocollect(self, interaction: discord.Interaction, enabled: bool) -> None:
+        uid = interaction.user.id
+        prof = await self.db.get_voice_clone_profile(uid)
+        if not prof or prof.get("status") == "revoked":
+            await interaction.response.send_message("⚠️ 先に `/myvoice consent` で同意してください。", ephemeral=True)
+            return
+        await self.db.update_voice_clone_profile_state(uid, auto_collect_enabled=bool(enabled))
+        if interaction.guild:
+            for cog in self._iter_vc_cogs():
+                if hasattr(cog, "sync_voice_clone_collection"):
+                    try:
+                        cog_guild = self._resolve_cog_guild(cog, interaction.guild)
+                        await cog.sync_voice_clone_collection(cog_guild)
+                    except Exception:
+                        pass
+        await interaction.response.send_message(
+            f"✅ VC自動収集を **{'ON' if enabled else 'OFF'}** にしました。",
+            ephemeral=True,
+        )
+
+    @myvoice_group.command(name="delete", description="同意を撤回し、あなたの全ボイスクローンデータを即時完全削除します。")
+    async def myvoice_delete(self, interaction: discord.Interaction) -> None:
+        deferred = await self._vc_defer(interaction)
+        uid = interaction.user.id
+        res = await purge_user_voice_clone_all(
+            self.db,
+            self.cache_manager,
+            self._vc_data_dir(),
+            uid,
+            fallback_speaker=self.config.default_speaker or "nanami",
+        )
+        for cog in self._iter_vc_cogs():
+            coll = getattr(cog, "voice_clone_collector", None)
+            if coll and hasattr(coll, "purge_user_memory"):
+                try:
+                    coll.purge_user_memory(uid)
+                except Exception:
+                    pass
+            if interaction.guild and hasattr(cog, "sync_voice_clone_collection"):
+                try:
+                    cog_guild = self._resolve_cog_guild(cog, interaction.guild)
+                    await cog.sync_voice_clone_collection(cog_guild)
+                except Exception:
+                    pass
+        await self._vc_reply(
+            interaction,
+            "🗑️ **マイボイスクローンの全データを即時完全削除し、同意を撤回しました**\n"
+            f"• 暗号化ファイル削除: `{res.get('storage_removed')}` / 専用キャッシュ削除: `{res.get('cache_removed')}` 件\n"
+            f"• 話者設定リセット: `{(res.get('db') or {}).get('reset_settings', 0)}` 件",
+            deferred=deferred,
+        )
+
+    @myvoice_group.command(name="report", description="不適切なボイスクローン利用を管理者へ通報します。")
+    @app_commands.describe(target_user="通報対象のユーザー", reason="通報理由 (500文字以内)")
+    async def myvoice_report(self, interaction: discord.Interaction, target_user: discord.Member, reason: str) -> None:
+        clean_reason = str(reason or "").strip()
+        if not clean_reason:
+            await interaction.response.send_message("⚠️ 通報理由を入力してください。", ephemeral=True)
+            return
+        report_id = await self.db.create_voice_clone_report(
+            target_user_id=target_user.id,
+            reporter_user_id=interaction.user.id,
+            guild_id=interaction.guild_id or 0,
+            reason=clean_reason,
+        )
+        try:
+            alert_service.notify(
+                title=f"ボイスクローン通報 (#{report_id})",
+                message=(
+                    f"対象ユーザー: `{target_user.id}` ({target_user.display_name})\n"
+                    f"通報者: `{interaction.user.id}`\n理由: {clean_reason[:200]}"
+                ),
+                category=CATEGORY_BOT,
+                severity=SEVERITY_WARNING,
+            )
+        except Exception:
+            pass
+        await interaction.response.send_message(
+            f"✅ 通報を受け付けました (受付番号: `#{report_id}`)。管理者が確認します。",
+            ephemeral=True,
         )
 
 

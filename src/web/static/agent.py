@@ -266,7 +266,12 @@ AUTO_UPDATE_CHECK_INTERVAL = int(os.getenv("AUTO_UPDATE_CHECK_INTERVAL", "60"))
 try:
     from src.version import AGENT_VERSION
 except ImportError:
-    AGENT_VERSION = "3.15.15"
+    AGENT_VERSION = "3.15.19"
+
+VOICE_CLONE_CONTAINER_NAME = "ttsworker-voice-clone"
+VOICE_CLONE_PORT = 50041
+VOICE_CLONE_ALLOWED_BUNDLE_FILES = ("Dockerfile", "requirements.txt", "server.py", "docker-compose.yml")
+VOICE_CLONE_EXTRA_BUNDLE_FILES = ("VERSION", "docker-compose.build.yml", "docker-compose.cpu.yml", ".dockerignore")
 # Agent コンテナの目標 Python ランタイム。これより古い Python で動いている場合は
 # docker-compose.agent.yml のイメージを書き換えてコンテナを再作成する。
 # 注意: 本ファイルは自己更新時に「旧ランタイム」で実行されるため、目標バージョン専用の構文・API は使わないこと。
@@ -1843,6 +1848,8 @@ class DockerAPI:
         fname = compose_file_name.lower()
         if "agent" in fname:
             return "ttsbot-worker-agent"
+        if "voice_clone" in fname or "voice-clone" in fname:
+            return "ttsbot-voice-clone"
         if "worker" in fname or "engine" in fname:
             return "ttsbot-worker-engines"
 
@@ -1857,7 +1864,7 @@ class DockerAPI:
         base = os.path.basename(host_work.rstrip("/\\"))
         return base or "ttsbot-worker-engines"
 
-    def cleanup_stale_compose_helpers(self, max_age_seconds: int = 600) -> int:
+    def cleanup_stale_compose_helpers(self, max_age_seconds: int = 7200) -> int:
         """
         停止済み (exited / dead / created) または指定秒数以上経過してスタックした
         一時ヘルパーコンテナ (tts-compose-helper-*) のみを安全に一掃する。
@@ -1871,7 +1878,7 @@ class DockerAPI:
 
         now = time.time()
         removed = 0
-        helper_re = re.compile(r"^tts-compose-helper-(\d+)(?:-[0-9a-f]+)?$")
+        helper_re = re.compile(r"^tts-compose-(vc-)?helper-(\d+)(?:-[0-9a-f]+)?$")
 
         for c in containers:
             if not isinstance(c, dict):
@@ -1883,13 +1890,15 @@ class DockerAPI:
 
             matched_ts: Optional[int] = None
             matched_name = ""
+            is_vc_helper = False
             for raw_name in names:
                 clean_name = str(raw_name).lstrip("/")
                 m = helper_re.match(clean_name)
                 if m:
                     matched_name = clean_name
+                    is_vc_helper = bool(m.group(1))
                     try:
-                        matched_ts = int(m.group(1))
+                        matched_ts = int(m.group(2))
                     except ValueError:
                         matched_ts = None
                     break
@@ -1905,9 +1914,11 @@ class DockerAPI:
                 else (float(matched_ts) if matched_ts else 0.0)
             )
             age = (now - created_ts) if created_ts > 0 else (max_age_seconds + 1)
+            # デフォルトは 2 時間超のみ回収 (#8a)。明示引数 max_age_seconds 指定時は呼び出し元を尊重する
+            effective_max_age = max(max_age_seconds, 3600) if is_vc_helper else max_age_seconds
 
             should_remove = state in ("exited", "dead", "created") or (
-                max_age_seconds >= 0 and age >= max_age_seconds
+                effective_max_age >= 0 and age >= effective_max_age
             )
             if not should_remove:
                 continue
@@ -1950,7 +1961,10 @@ class DockerAPI:
 
         # エンジンコンテナ起動時は、過去に別プロジェクトやゾンビとして作られた同名コンテナをシェルレベルで強制排除
         cleanup_prefix = ""
-        if "worker" in compose_file_name.lower() and "up" in args:
+        is_voice_clone_compose = "voice_clone" in compose_file_name.lower() or "voice-clone" in compose_file_name.lower()
+        if is_voice_clone_compose and "up" in args:
+            cleanup_prefix = f"docker rm -f {VOICE_CLONE_CONTAINER_NAME} 2>/dev/null || true; "
+        elif "worker" in compose_file_name.lower() and "up" in args:
             service_cnames = {
                 "worker-voicevox": "ttsworker-voicevox",
                 "worker-sharevox": "ttsworker-sharevox",
@@ -1988,7 +2002,10 @@ class DockerAPI:
             }
         }
 
-        helper_name = f"tts-compose-helper-{int(time.time())}-{os.urandom(2).hex()}"
+        if is_voice_clone_compose:
+            helper_name = f"tts-compose-vc-helper-{int(time.time())}-{os.urandom(2).hex()}"
+        else:
+            helper_name = f"tts-compose-helper-{int(time.time())}-{os.urandom(2).hex()}"
         status, res = self.request("POST", f"/containers/create?name={helper_name}", body=payload)
         if status not in (200, 201) or not isinstance(res, dict) or "Id" not in res:
             return 1, f"Failed to create helper container: {res}"
@@ -2218,6 +2235,15 @@ class WorkerAgent:
         self.rsync_proc: Optional[subprocess.Popen] = None
         self._session: Optional[aiohttp.ClientSession] = None
         self._update_lock = asyncio.Lock()
+        self._vc_deploy_lock = asyncio.Lock()
+        self._vc_deploy_state: Dict[str, Any] = {
+            "state": "idle",
+            "message": "",
+            "error": "",
+            "started_at": 0.0,
+            "finished_at": 0.0,
+            "logs": [],
+        }
         self._last_resource_usage: Dict[str, Any] = {}
         self._last_resource_time: float = 0.0
         self._starting_engines: set = set()  # 起動処理中のエンジン（停止割り込み保護用）
@@ -3222,7 +3248,15 @@ hosts allow = *
                         "healthy": self.engine_healthy.get(eng, True),
                     }
                     for eng, meta in ENGINES.items()
-                }
+                },
+                "voice_clone": {
+                    "running": is_container_running(VOICE_CLONE_CONTAINER_NAME),
+                    "port": VOICE_CLONE_PORT,
+                    "deploy_state": self._vc_deploy_state.get("state", "idle"),
+                    "compute_mode": self._vc_deploy_state.get("compute_mode", "gpu"),
+                    "image_tag": self._vc_deploy_state.get("image_ref", ""),
+                    "image_digest": self._vc_deploy_state.get("image_digest", ""),
+                },
             }
             try:
                 headers = {"X-Worker-Token": WORKER_TOKEN} if WORKER_TOKEN else {}
@@ -3822,6 +3856,422 @@ hosts allow = *
             except Exception as r_err:
                 logger.warning(f"⚠️ [ModelsSync] 再起動スキップ/エラー: {r_err}")
 
+
+    async def get_voice_clone_status(self, include_logs: bool = False) -> Dict[str, Any]:
+        """独立コンテナ `ttsworker-voice-clone` の稼働状態・ヘルス・直近ログを取得 (シークレット非出力)。"""
+        running = await asyncio.to_thread(is_container_running, VOICE_CLONE_CONTAINER_NAME)
+        health: Dict[str, Any] = {"available": False, "status": "stopped" if not running else "starting"}
+        if running:
+            try:
+                sess = await self.get_session()
+                status, body = await engine_request(
+                    sess,
+                    "GET",
+                    VOICE_CLONE_PORT,
+                    "/health",
+                    timeout=aiohttp.ClientTimeout(total=1.5, connect=0.8),
+                )
+                if status == 200:
+                    data = json.loads(body.decode("utf-8", errors="replace")) if body else {}
+                    if isinstance(data, dict):
+                        health = {"available": True, **data}
+                    else:
+                        health = {"available": True, "status": "ok"}
+                else:
+                    health = {"available": False, "status": f"http_{status}"}
+            except Exception as e:
+                health = {"available": False, "status": "unreachable", "error": str(e)[:120]}
+
+        tail_logs: List[str] = []
+        dep_state = str(self._vc_deploy_state.get("state") or "")
+        want_logs = include_logs or dep_state in ("downloading", "building", "starting", "starting_slow", "error")
+        if want_logs and (running or dep_state in ("error", "starting_slow")):
+            try:
+                if docker_api.is_available():
+                    raw_logs = await asyncio.to_thread(
+                        docker_api.get_container_logs, VOICE_CLONE_CONTAINER_NAME, 30
+                    )
+                    if isinstance(raw_logs, str):
+                        tail_logs = [ln for ln in raw_logs.splitlines() if ln.strip()][-30:]
+                elif shutil.which("docker"):
+                    proc = await asyncio.to_thread(
+                        subprocess.run,
+                        ["docker", "logs", "--tail", "30", VOICE_CLONE_CONTAINER_NAME],
+                        capture_output=True,
+                        text=True,
+                        timeout=5.0,
+                    )
+                    combined = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+                    tail_logs = [ln for ln in combined.splitlines() if ln.strip()][-30:]
+            except Exception:
+                pass
+
+        vram_mb = int(self.specs.get("gpu_vram_mb") or 0)
+        vram_gb = round(vram_mb / 1024.0, 1) if vram_mb > 0 else float(self.specs.get("vram_gb") or 0)
+
+        return {
+            "node_id": self.node_id,
+            "agent_version": AGENT_VERSION,
+            "running": running,
+            "port": VOICE_CLONE_PORT,
+            "container_name": VOICE_CLONE_CONTAINER_NAME,
+            "health": health,
+            "deploy": dict(self._vc_deploy_state),
+            "container_logs": tail_logs,
+            "specs": {
+                "has_gpu": bool(self.specs.get("gpu", False)),
+                "gpu_name": self.specs.get("gpu_name", ""),
+                "vram_gb": vram_gb,
+            },
+        }
+
+    def _vc_log(self, msg: str, state: Optional[str] = None) -> None:
+        if state:
+            self._vc_deploy_state["state"] = state
+        self._vc_deploy_state["message"] = msg
+        logs = self._vc_deploy_state.setdefault("logs", [])
+        logs.append(f"[{time.strftime('%H:%M:%S')}] {msg}")
+        if len(logs) > 80:
+            del logs[:-80]
+
+    async def deploy_voice_clone_engine(
+        self,
+        engine_secret: Optional[str] = None,
+        vram_fraction: float = 0.33,
+        deploy_mode: str = "pull",
+        compute_mode: str = "gpu",
+        image_ref: Optional[str] = None,
+        cpu_limit: float = 4.0,
+        cpu_threads: int = 4,
+    ) -> Dict[str, Any]:
+        """Master から推論エンジン定義を取得し、Docker Hub pull (既定) または明示ローカルビルドで起動・ヘルス確認する。"""
+        safe_deploy_mode = "build" if str(deploy_mode or "pull").strip().lower() == "build" else "pull"
+        safe_compute_mode = "cpu" if str(compute_mode or "gpu").strip().lower() == "cpu" else "gpu"
+        safe_image_ref = str(image_ref or "madpiero/ttsbot-voice-clone:cu124-v1.0.0").replace("\r", "").replace("\n", "").strip()
+        if not re.match(r"^[A-Za-z0-9._/\-:@]+$", safe_image_ref):
+            safe_image_ref = "madpiero/ttsbot-voice-clone:cu124-v1.0.0"
+        safe_cpu_limit = str(max(0.5, min(16.0, float(cpu_limit or 4.0))))
+        safe_cpu_threads = str(max(1, min(16, int(cpu_threads or 4))))
+
+        async with self._vc_deploy_lock:
+            self._vc_deploy_state = {
+                "state": "downloading",
+                "message": "Master からボイスクローンエンジン定義を取得中...",
+                "error": "",
+                "started_at": time.time(),
+                "finished_at": 0.0,
+                "deploy_mode": safe_deploy_mode,
+                "compute_mode": safe_compute_mode,
+                "image_ref": safe_image_ref,
+                "image_digest": "",
+                "logs": [],
+            }
+            self._vc_log(
+                f"Master からエンジンバンドルを取得しています... (mode={safe_deploy_mode}, compute={safe_compute_mode})",
+                state="downloading",
+            )
+            try:
+                bundle_url = f"{get_master_url()}/api/worker/voice_clone/bundle"
+                sess = await self.get_session()
+                async with sess.get(
+                    bundle_url,
+                    headers=worker_token_headers(),
+                    timeout=aiohttp.ClientTimeout(total=30.0),
+                ) as resp:
+                    if resp.status != 200:
+                        txt = (await resp.text())[:200]
+                        raise RuntimeError(f"バンドル取得失敗 (HTTP {resp.status}): {txt}")
+                    bundle = await resp.json()
+
+                files = bundle.get("files") or {}
+                for req_name in VOICE_CLONE_ALLOWED_BUNDLE_FILES:
+                    if req_name not in files or not isinstance(files[req_name], dict) or "content" not in files[req_name]:
+                        raise RuntimeError(f"バンドルに必須ファイル {req_name} が含まれていません")
+
+                if not image_ref and bundle.get("image"):
+                    cand_img = str(bundle.get("image") or "").strip()
+                    if re.match(r"^[A-Za-z0-9._/\-:@]+$", cand_img):
+                        safe_image_ref = cand_img
+                        self._vc_deploy_state["image_ref"] = safe_image_ref
+
+                work_dir = resolve_work_dir()
+                target_dir = Path(work_dir) / "voice_clone_engine"
+                target_dir.mkdir(parents=True, exist_ok=True)
+                for fname in VOICE_CLONE_ALLOWED_BUNDLE_FILES:
+                    entry = files[fname]
+                    content = str(entry["content"])
+                    dest = (target_dir / fname).resolve()
+                    if not str(dest).startswith(str(target_dir.resolve()) + os.sep):
+                        raise RuntimeError(f"不正なファイルパス: {fname}")
+                    tmp = dest.with_suffix(dest.suffix + ".tmp")
+                    tmp.write_text(content, encoding="utf-8")
+                    tmp.replace(dest)
+
+                extra_files = bundle.get("extra_files") or {}
+                for efname in VOICE_CLONE_EXTRA_BUNDLE_FILES:
+                    eentry = extra_files.get(efname)
+                    if not isinstance(eentry, dict) or "content" not in eentry:
+                        continue
+                    dest = (target_dir / efname).resolve()
+                    if not str(dest).startswith(str(target_dir.resolve()) + os.sep):
+                        continue
+                    tmp = dest.with_suffix(dest.suffix + ".tmp")
+                    tmp.write_text(str(eentry["content"]), encoding="utf-8")
+                    tmp.replace(dest)
+
+                # #1 + B-2: WORKER_TOKEN へのフォールバックを禁止し、専用シークレット必須化
+                secret_val = str(engine_secret or "").replace("\r", "").replace("\n", "").strip()
+                if not secret_val:
+                    raise RuntimeError("推論エンジン専用シークレット (engine_secret) が未指定です")
+                vram_frac = str(max(0.1, min(0.9, float(vram_fraction or 0.33))))
+                req_cuda_val = "0" if safe_compute_mode == "cpu" else "1"
+                idle_offload_val = "0" if safe_compute_mode == "cpu" else "900"
+                env_lines = [
+                    f"VOICE_CLONE_VRAM_FRACTION={vram_frac}",
+                    f"VOICE_CLONE_ENGINE_SECRET={secret_val}",
+                    f"VOICE_CLONE_IMAGE={safe_image_ref}",
+                    f"VOICE_CLONE_REQUIRE_CUDA={req_cuda_val}",
+                    f"VOICE_CLONE_CPU_LIMIT={safe_cpu_limit}",
+                    f"VOICE_CLONE_CPU_THREADS={safe_cpu_threads}",
+                    f"VOICE_CLONE_IDLE_OFFLOAD_SEC={idle_offload_val}",
+                ]
+                env_path = target_dir / ".env"
+                env_tmp = target_dir / ".env.tmp"
+                env_tmp.write_text("\n".join(env_lines) + "\n", encoding="utf-8")
+                try:
+                    os.chmod(env_tmp, 0o600)
+                except Exception:
+                    pass
+                env_tmp.replace(env_path)
+
+                compose_rel = "voice_clone_engine/docker-compose.yml"
+                compose_files = [str(target_dir / "docker-compose.yml")]
+                if safe_compute_mode == "cpu" and (target_dir / "docker-compose.cpu.yml").is_file():
+                    compose_rel = "voice_clone_engine/docker-compose.cpu.yml"
+                    compose_files = [str(target_dir / "docker-compose.cpu.yml")]
+                elif safe_deploy_mode == "build" and (target_dir / "docker-compose.build.yml").is_file():
+                    compose_files.append(str(target_dir / "docker-compose.build.yml"))
+
+                action_label = "イメージビルド" if safe_deploy_mode == "build" else "Docker Hub イメージ取得 (pull)"
+                self._vc_log(
+                    f"バンドル展開完了。{action_label}を実行中 (既存コンテナは完了まで稼働継続)...",
+                    state="building",
+                )
+                has_docker_cli = bool(shutil.which("docker"))
+
+                def _append_sanitized_logs(raw_out: str, limit: int = 25) -> None:
+                    _ctrl_re = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]')
+                    cleaned_lines: List[str] = []
+                    for raw_ln in str(raw_out or "").splitlines():
+                        if len(raw_ln) >= 8 and ord(raw_ln[0]) in (0, 1, 2):
+                            raw_ln = raw_ln[8:]
+                        sanitized = _ctrl_re.sub("", raw_ln).strip()
+                        if sanitized:
+                            if secret_val:
+                                sanitized = sanitized.replace(secret_val, "***")
+                            cleaned_lines.append(sanitized[:240])
+                    for ln in cleaned_lines[-limit:]:
+                        self._vc_log(ln)
+
+                async def _run_cli_step(cmd_args: List[str], step_timeout: float, label: str) -> None:
+                    proc = await asyncio.create_subprocess_exec(
+                        *cmd_args,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.STDOUT,
+                        cwd=str(target_dir),
+                        env=env,
+                    )
+                    assert proc.stdout is not None
+                    async def _drain() -> None:
+                        while True:
+                            line = await proc.stdout.readline()
+                            if not line:
+                                break
+                            decoded = line.decode("utf-8", errors="replace").strip()
+                            if decoded:
+                                if secret_val:
+                                    decoded = decoded.replace(secret_val, "***")
+                                self._vc_log(decoded[:240])
+                    try:
+                        await asyncio.wait_for(_drain(), timeout=step_timeout)
+                        rc = await asyncio.wait_for(proc.wait(), timeout=30.0)
+                    except asyncio.TimeoutError:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                        raise RuntimeError(f"{label} がタイムアウト ({int(step_timeout)}s) しました")
+                    if rc != 0:
+                        raise RuntimeError(f"{label} が終了コード {rc} で失敗しました")
+
+                # pull/build 成功後のみコンテナ入替 (up -d --no-build --force-recreate)
+                if has_docker_cli:
+                    env = os.environ.copy()
+                    env["VOICE_CLONE_ENGINE_SECRET"] = secret_val
+                    env["VOICE_CLONE_VRAM_FRACTION"] = vram_frac
+                    env["VOICE_CLONE_IMAGE"] = safe_image_ref
+                    env["VOICE_CLONE_REQUIRE_CUDA"] = req_cuda_val
+                    env["VOICE_CLONE_CPU_LIMIT"] = safe_cpu_limit
+                    env["VOICE_CLONE_CPU_THREADS"] = safe_cpu_threads
+                    env["VOICE_CLONE_IDLE_OFFLOAD_SEC"] = idle_offload_val
+                    f_args: List[str] = []
+                    for cf in compose_files:
+                        f_args.extend(["-f", cf])
+                    step_cmd = "build" if safe_deploy_mode == "build" else "pull"
+                    await _run_cli_step(
+                        ["docker", "compose", "-p", "ttsbot-voice-clone", *f_args, step_cmd],
+                        1800.0 if step_cmd == "build" else 900.0,
+                        f"docker compose {step_cmd}",
+                    )
+                    self._vc_log(f"{action_label}完了。コンテナを切り替えて起動中...", state="starting")
+                    await _run_cli_step(
+                        ["docker", "compose", "-p", "ttsbot-voice-clone", *f_args, "up", "-d", "--no-build", "--force-recreate"],
+                        180.0,
+                        "docker compose up -d",
+                    )
+                elif docker_api.is_available():
+                    step_cmd = "build" if safe_deploy_mode == "build" else "pull"
+                    helper_args = [step_cmd]
+                    if safe_deploy_mode == "build" and safe_compute_mode == "gpu" and (target_dir / "docker-compose.build.yml").is_file():
+                        helper_args = ["-f", "voice_clone_engine/docker-compose.build.yml", "build"]
+                    self._vc_log(f"docker CLI 未搭載コンテナのため docker:cli ヘルパー経由で 2 段階 {step_cmd}＆起動します...", state="building")
+                    b_code, b_out = await asyncio.to_thread(
+                        docker_api.run_compose_via_helper,
+                        work_dir,
+                        compose_rel,
+                        helper_args,
+                        False,
+                        1800 if step_cmd == "build" else 900,
+                    )
+                    _append_sanitized_logs(b_out)
+                    if b_code != 0:
+                        raise RuntimeError(f"ヘルパー経由 docker compose {step_cmd} が終了コード {b_code} で失敗しました")
+                    self._vc_log(f"{action_label}完了。ヘルパー経由でコンテナを切り替えて起動中...", state="starting")
+                    u_code, u_out = await asyncio.to_thread(
+                        docker_api.run_compose_via_helper,
+                        work_dir,
+                        compose_rel,
+                        ["up", "-d", "--no-build", "--force-recreate"],
+                        False,
+                        180,
+                    )
+                    _append_sanitized_logs(u_out)
+                    if u_code != 0:
+                        raise RuntimeError(f"ヘルパー経由 docker compose up -d が終了コード {u_code} で失敗しました")
+                else:
+                    raise RuntimeError("docker CLI も /var/run/docker.sock も利用できない環境です")
+
+                # 使用イメージ digest を可能なら記録 (失敗しても起動には影響させない)
+                if "@sha256:" in safe_image_ref:
+                    self._vc_deploy_state["image_digest"] = safe_image_ref.split("@", 1)[1]
+                elif has_docker_cli:
+                    try:
+                        iproc = await asyncio.to_thread(
+                            subprocess.run,
+                            ["docker", "image", "inspect", "--format", "{{index .RepoDigests 0}}", safe_image_ref],
+                            capture_output=True,
+                            text=True,
+                            timeout=10.0,
+                        )
+                        rd = (iproc.stdout or "").strip()
+                        if iproc.returncode == 0 and "@sha256:" in rd:
+                            self._vc_deploy_state["image_digest"] = rd.split("@", 1)[1]
+                    except Exception:
+                        pass
+
+                self._vc_log("コンテナ起動完了。/health 応答を待機中 (最大180秒)...", state="starting")
+                deadline = time.time() + 180.0
+                healthy = False
+                while time.time() < deadline:
+                    try:
+                        h_status, _h_body = await engine_request(
+                            sess,
+                            "GET",
+                            VOICE_CLONE_PORT,
+                            "/health",
+                            timeout=aiohttp.ClientTimeout(total=3.0),
+                        )
+                        if h_status == 200:
+                            healthy = True
+                            break
+                    except Exception:
+                        pass
+                    await asyncio.sleep(3.0)
+
+                if healthy:
+                    self._vc_log("推論エンジンの起動・ヘルスチェック完了", state="running")
+                    self._vc_deploy_state["finished_at"] = time.time()
+                    return {
+                        "success": True,
+                        "state": "running",
+                        "port": VOICE_CLONE_PORT,
+                        "deploy_mode": safe_deploy_mode,
+                        "compute_mode": safe_compute_mode,
+                        "image_ref": safe_image_ref,
+                        "image_digest": self._vc_deploy_state.get("image_digest", ""),
+                    }
+                else:
+                    self._vc_log("ヘルスチェックが180秒以内に応答しませんでした (モデル初回DL継続中の可能性)", state="starting_slow")
+                    self._vc_deploy_state["finished_at"] = time.time()
+                    return {
+                        "success": False,
+                        "state": "starting_slow",
+                        "port": VOICE_CLONE_PORT,
+                        "deploy_mode": safe_deploy_mode,
+                        "compute_mode": safe_compute_mode,
+                    }
+            except Exception as e:
+                err_msg = str(e)[:400]
+                self._vc_deploy_state["error"] = err_msg
+                self._vc_deploy_state["finished_at"] = time.time()
+                self._vc_log(f"エラー: {err_msg}", state="error")
+                logger.error(f"[VoiceCloneDeploy] Failed: {err_msg}")
+                return {"success": False, "state": "error", "error": err_msg}
+
+    async def stop_voice_clone_engine(self) -> Dict[str, Any]:
+        """独立コンテナ `ttsworker-voice-clone` のみを安全停止・削除する (他エンジン非干渉)。"""
+        target_dir = Path(resolve_work_dir()) / "voice_clone_engine"
+        compose_file = target_dir / "docker-compose.yml"
+        try:
+            if shutil.which("docker"):
+                if compose_file.exists():
+                    proc = await asyncio.to_thread(
+                        subprocess.run,
+                        ["docker", "compose", "-p", "ttsbot-voice-clone", "-f", str(compose_file), "down"],
+                        capture_output=True,
+                        text=True,
+                        cwd=str(target_dir),
+                        timeout=60.0,
+                    )
+                    ok = proc.returncode == 0
+                else:
+                    proc = await asyncio.to_thread(
+                        subprocess.run,
+                        ["docker", "rm", "-f", VOICE_CLONE_CONTAINER_NAME],
+                        capture_output=True,
+                        text=True,
+                        timeout=30.0,
+                    )
+                    ok = proc.returncode == 0
+            elif docker_api.is_available():
+                await asyncio.to_thread(docker_api.stop_container, VOICE_CLONE_CONTAINER_NAME, 10)
+                del_status, _ = await asyncio.to_thread(
+                    docker_api.request,
+                    "DELETE",
+                    f"/containers/{VOICE_CLONE_CONTAINER_NAME}?force=1",
+                    None,
+                    15,
+                )
+                ok = del_status in (200, 204, 404)
+            else:
+                return {"success": False, "error": "docker CLI も docker.sock も利用できません"}
+            self._vc_log("推論エンジンコンテナを停止しました", state="stopped")
+            self._vc_deploy_state["finished_at"] = time.time()
+            return {"success": ok, "state": "stopped"}
+        except Exception as e:
+            err_msg = str(e)[:200]
+            self._vc_log(f"停止エラー: {err_msg}", state="error")
+            return {"success": False, "error": err_msg}
 
     async def reconfigure_stack(self) -> Dict[str, Any]:
         """
@@ -4494,8 +4944,70 @@ async def handle_status(request: web.Request) -> web.Response:
             }
             for eng, meta in ENGINES.items()
         },
-        "ram_status": agent.ram_manager.get_status() if agent.ram_manager else None
+        "ram_status": agent.ram_manager.get_status() if agent.ram_manager else None,
+        "voice_clone": {
+            "running": is_container_running(VOICE_CLONE_CONTAINER_NAME),
+            "port": VOICE_CLONE_PORT,
+            "deploy_state": agent._vc_deploy_state.get("state", "idle"),
+        },
     }
+    return web.json_response(res)
+
+
+async def handle_voice_clone_status(request: web.Request) -> web.Response:
+    agent: WorkerAgent = request.app[AGENT_APP_KEY]
+    include_logs = request.query.get("include_logs", "").lower() in ("1", "true")
+    return web.json_response(await agent.get_voice_clone_status(include_logs=include_logs))
+
+
+async def handle_voice_clone_deploy(request: web.Request) -> web.Response:
+    agent: WorkerAgent = request.app[AGENT_APP_KEY]
+    if agent._vc_deploy_lock.locked():
+        return web.json_response({"success": False, "message": "ボイスクローンエンジンのデプロイが既に実行中です。"}, status=409)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    engine_secret = str(body.get("engine_secret") or "").strip() or None
+    deploy_mode = str(body.get("deploy_mode") or "pull").strip().lower()
+    compute_mode = str(body.get("compute_mode") or "gpu").strip().lower()
+    image_ref = str(body.get("image_ref") or "").strip() or None
+    try:
+        vram_fraction = float(body.get("vram_fraction", 0.33))
+    except (TypeError, ValueError):
+        vram_fraction = 0.33
+    try:
+        cpu_limit = float(body.get("cpu_limit", 4.0))
+    except (TypeError, ValueError):
+        cpu_limit = 4.0
+    try:
+        cpu_threads = int(body.get("cpu_threads", 4))
+    except (TypeError, ValueError):
+        cpu_threads = 4
+    asyncio.create_task(
+        agent.deploy_voice_clone_engine(
+            engine_secret=engine_secret,
+            vram_fraction=vram_fraction,
+            deploy_mode=deploy_mode,
+            compute_mode=compute_mode,
+            image_ref=image_ref,
+            cpu_limit=cpu_limit,
+            cpu_threads=cpu_threads,
+        )
+    )
+    return web.json_response({
+        "success": True,
+        "state": "downloading",
+        "message": "ボイスクローン推論エンジンのデプロイを開始しました。",
+        "port": VOICE_CLONE_PORT,
+    }, status=202)
+
+
+async def handle_voice_clone_stop(request: web.Request) -> web.Response:
+    agent: WorkerAgent = request.app[AGENT_APP_KEY]
+    if agent._vc_deploy_lock.locked():
+        return web.json_response({"success": False, "message": "デプロイ処理中のため停止できません。"}, status=409)
+    res = await agent.stop_voice_clone_engine()
     return web.json_response(res)
 
 
@@ -4906,6 +5418,9 @@ async def main():
     app.router.add_post("/models/ram_demote", handle_ram_demote)
     app.router.add_post("/models/ram_flush", handle_ram_flush)
     app.router.add_get("/models/download/{model_name}", handle_model_download)
+    app.router.add_get("/voice_clone/status", handle_voice_clone_status)
+    app.router.add_post("/voice_clone/deploy", handle_voice_clone_deploy)
+    app.router.add_post("/voice_clone/stop", handle_voice_clone_stop)
 
     runner = web.AppRunner(app)
     await runner.setup()

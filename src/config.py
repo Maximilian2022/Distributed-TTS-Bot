@@ -163,6 +163,12 @@ class AppConfig:
     hayamimi_buffer_seconds: float = 1.0
     hayamimi_max_speakers: int = 8
 
+    # 本人限定ボイスクローン推論エンジン設定 (KEK VOICE_CLONE_DATA_KEY は DB 非保存・.env 専用)
+    voice_clone_engine_url: str = ""
+    voice_clone_engine_secret: str = ""
+    voice_clone_timeout_seconds: float = 60.0
+    voice_clone_selector_url: str = ""
+
     def get_discord_tokens(self) -> List[Tuple[int, str]]:
         """有効な全Botトークンを (bot_index, token) の昇順リストで取得 (最大10台対応)"""
         tokens = []
@@ -227,6 +233,15 @@ class AppConfig:
         if credentials.get("hayamimi_max_speakers"):
             try:
                 self.hayamimi_max_speakers = int(credentials["hayamimi_max_speakers"])
+            except ValueError:
+                pass
+        if credentials.get("voice_clone_engine_url") is not None:
+            self.voice_clone_engine_url = credentials["voice_clone_engine_url"].strip()
+        if credentials.get("voice_clone_selector_url") is not None:
+            self.voice_clone_selector_url = credentials["voice_clone_selector_url"].strip()
+        if credentials.get("voice_clone_timeout_seconds"):
+            try:
+                self.voice_clone_timeout_seconds = max(10.0, min(180.0, float(credentials["voice_clone_timeout_seconds"])))
             except ValueError:
                 pass
 
@@ -489,6 +504,14 @@ def load_config(config_path: str = "config.yaml") -> AppConfig:
     if os.getenv("HAYAMIMI_MAX_SPEAKERS"):
         try:
             cfg.hayamimi_max_speakers = int(os.getenv("HAYAMIMI_MAX_SPEAKERS"))
+        except ValueError:
+            pass
+    cfg.voice_clone_engine_url = os.getenv("VOICE_CLONE_ENGINE_URL", cfg.voice_clone_engine_url).strip()
+    cfg.voice_clone_engine_secret = os.getenv("VOICE_CLONE_ENGINE_SECRET", cfg.voice_clone_engine_secret).strip()
+    cfg.voice_clone_selector_url = os.getenv("VOICE_CLONE_SELECTOR_URL", cfg.voice_clone_selector_url).strip()
+    if os.getenv("VOICE_CLONE_TIMEOUT_SECONDS"):
+        try:
+            cfg.voice_clone_timeout_seconds = max(10.0, min(180.0, float(os.getenv("VOICE_CLONE_TIMEOUT_SECONDS"))))
         except ValueError:
             pass
     cfg.speculative_timeout_seconds = float(os.getenv("SPECULATIVE_TIMEOUT_SECONDS", cfg.speculative_timeout_seconds))

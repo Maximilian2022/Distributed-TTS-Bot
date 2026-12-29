@@ -171,6 +171,25 @@
             <div class="section-title">🎙️ あなたの専用音声設定</div>
             <div class="section-desc">Discordであなたが発言した際に読み上げられる声質・ピッチ・速度を設定します。設定は即座に反映されます。</div>
 
+            <!-- 本人限定マイボイスクローン (合成音声) カード -->
+            <div class="card" id="my-voice-clone-card" style="margin-bottom:18px;padding:16px;">
+              <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+                <div>
+                  <div style="font-weight:700;font-size:14px;display:flex;align-items:center;gap:8px;">
+                    <span>🧬 マイボイスクローン（本人限定・合成音声）</span>
+                    <span id="vc-clone-status-badge" class="badge" style="background:rgba(149,165,166,0.25);color:var(--text-muted);font-size:11px;">確認中</span>
+                  </div>
+                  <div id="vc-clone-summary-text" style="font-size:12px;color:var(--text-muted);margin-top:4px;">
+                    あなたの声の候補を暗号化管理し、本人だけが合成音声として利用できます（AudioSeal電子透かし付与）。
+                  </div>
+                </div>
+                <div id="vc-clone-actions" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;"></div>
+              </div>
+              <div id="vc-clone-progress-panel" style="margin-top:12px;"></div>
+              <div id="vc-clone-share-panel" style="margin-top:12px;"></div>
+              <div id="vc-clone-candidates-list" style="margin-top:12px;display:flex;flex-direction:column;gap:8px;"></div>
+            </div>
+
             <!-- 他サーバーから設定同期バナー -->
             <div class="card" style="background:rgba(88,101,242,0.1);border-color:rgba(88,101,242,0.3);margin-bottom:18px;padding:16px;">
               <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;">
@@ -1498,6 +1517,7 @@
               <button class="sub-tab-btn active" id="tab-btn-bots" data-subtab="bots">🤖 Bot & ノード管理</button>
               <button class="sub-tab-btn" id="tab-btn-system" data-subtab="system">📊 システム監視 & ログ</button>
               <button class="sub-tab-btn" id="tab-btn-credentials" data-subtab="credentials">🔑 API・連携設定</button>
+              <button class="sub-tab-btn" id="tab-btn-voice-clone" data-subtab="voice-clone">🧬 ボイスクローン</button>
             </div>
 
             <!-- サブタブ1: Bot & ノード管理 -->
@@ -1837,6 +1857,91 @@
               </div>
             </div>
             </div> <!-- end #subtab-bots -->
+
+            <!-- サブタブ4: ボイスクローン管理・自動デプロイ -->
+            <div id="subtab-voice-clone" class="sub-tab-pane">
+              <div class="section-title">🧬 ボイスクローン管理 & 自動デプロイ</div>
+              <div class="section-desc">暗号鍵のワンクリック初期セットアップ、GPU Worker への推論エンジン自動デプロイ/停止、接続設定、通報・安全管理を一元操作します（各ユーザー個人の設定は「マイ音声設定」タブにあります）。</div>
+
+              <!-- 1. クイックセットアップ & 利用状況 -->
+              <div class="card" id="vc-admin-setup-card" style="margin-bottom:18px;padding:18px;">
+                <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px;">
+                  <div>
+                    <h3 style="margin:0;font-size:15px;">🔐 ① クイックセットアップ & 暗号鍵・利用状況</h3>
+                    <div id="vc-admin-key-summary" style="font-size:12px;color:var(--text-muted);margin-top:4px;">状態を確認中...</div>
+                  </div>
+                  <div id="vc-admin-key-actions" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;"></div>
+                </div>
+                <div id="vc-admin-stats-grid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;"></div>
+                <div id="vc-admin-collector-summary" style="margin-top:12px;"></div>
+              </div>
+
+              <!-- 2. GPU Worker 推論エンジン自動デプロイ -->
+              <div class="card" id="vc-admin-deploy-card" style="margin-bottom:18px;padding:18px;">
+                <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px;">
+                  <div>
+                    <h3 style="margin:0;font-size:15px;">🚀 ② 推論エンジン自動デプロイ（GPU Worker 管理）</h3>
+                    <div style="font-size:12px;color:var(--text-muted);margin-top:4px;">選択した Worker へ <code>ttsworker-voice-clone</code>（Chatterbox Multilingual + AudioSeal / <code>pykakasi</code>排除済み）を自動ビルド・起動し、接続URLも自動反映します。</div>
+                  </div>
+                  <button type="button" class="btn btn-secondary btn-sm" id="vc-admin-overview-refresh-btn">🔄 状態更新</button>
+                </div>
+                <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:10px;font-size:12px;">
+                  <label style="display:flex;align-items:center;gap:6px;">
+                    <span>配布方式:</span>
+                    <select id="vc-admin-deploy-mode-select" class="form-input" style="width:auto;padding:4px 8px;font-size:12px;">
+                      <option value="pull">Docker Hub Pull（推奨・高速）</option>
+                      <option value="build">ローカルビルド（フォールバック）</option>
+                    </select>
+                  </label>
+                  <label style="display:flex;align-items:center;gap:6px;">
+                    <span>実行モード:</span>
+                    <select id="vc-admin-compute-mode-select" class="form-input" style="width:auto;padding:4px 8px;font-size:12px;">
+                      <option value="gpu">GPU（既定・推奨）</option>
+                      <option value="cpu">CPU（実験・40字以内）</option>
+                    </select>
+                  </label>
+                </div>
+                <div id="vc-admin-workers-list" style="display:flex;flex-direction:column;gap:10px;"></div>
+                <div id="vc-admin-pool-status" style="margin-top:12px;"></div>
+                <div id="vc-admin-deploy-log-box" style="margin-top:12px;display:none;background:#0f1117;border:1px solid var(--border-color);border-radius:8px;padding:10px;font-family:monospace;font-size:11px;max-height:220px;overflow-y:auto;white-space:pre-wrap;color:#cbd5e1;"></div>
+              </div>
+
+              <!-- 3. 接続・動作設定 -->
+              <div class="card" id="vc-admin-config-card" style="margin-bottom:18px;padding:18px;">
+                <h3 style="margin:0 0 8px 0;font-size:15px;">⚙️ ③ 推論エンジン接続・動作設定</h3>
+                <div id="vc-admin-health-line" style="font-size:12px;color:var(--text-muted);margin-bottom:10px;">疎通状態: 未確認</div>
+                <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;">
+                  <div>
+                    <label class="form-label" style="font-size:12px;" for="vc-admin-engine-url-input">推論エンジン URL</label>
+                    <input type="text" id="vc-admin-engine-url-input" class="form-input" placeholder="http://192.168.11.200:50041" />
+                  </div>
+                  <div>
+                    <label class="form-label" style="font-size:12px;" for="vc-admin-timeout-input">合成タイムアウト（秒）</label>
+                    <input type="number" id="vc-admin-timeout-input" class="form-input" min="10" max="180" step="1" value="60" />
+                  </div>
+                  <div>
+                    <label class="form-label" style="font-size:12px;" for="vc-admin-selector-url-input">任意 CPU セレクター URL（空で内蔵選別器）</label>
+                    <input type="text" id="vc-admin-selector-url-input" class="form-input" placeholder="http://192.168.11.200:50042" />
+                  </div>
+                </div>
+                <div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap;">
+                  <button type="button" class="btn btn-primary btn-sm" id="vc-admin-config-save-btn">設定を保存</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="vc-admin-health-test-btn">🩺 疎通テスト</button>
+                </div>
+              </div>
+
+              <!-- 4. 通報・安全管理 -->
+              <div class="card" id="admin-voice-clone-reports-card" style="margin-bottom:18px;padding:18px;">
+                <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:10px;">
+                  <div>
+                    <h3 style="margin:0;font-size:15px;">🛡️ ④ 通報・安全管理</h3>
+                    <div style="font-size:12px;color:var(--text-muted);margin-top:3px;">ユーザーからの通報確認と、必要に応じた該当データの強制完全削除を行います。</div>
+                  </div>
+                  <button type="button" class="btn btn-secondary btn-sm" id="admin-vc-reports-refresh-btn">更新</button>
+                </div>
+                <div id="admin-vc-reports-list" style="display:flex;flex-direction:column;gap:8px;"></div>
+              </div>
+            </div> <!-- end #subtab-voice-clone -->
 
             <!-- サブタブ3: API・連携設定 -->
             <div id="subtab-credentials" class="sub-tab-pane">

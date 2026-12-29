@@ -1,0 +1,33 @@
+# U3-B 実験オプション: GPU 予約なしで同一イメージを CPU 起動 (既定 OFF)
+name: ttsbot-voice-clone
+
+services:
+  voice-clone-engine:
+    image: ${VOICE_CLONE_IMAGE:-madpiero/ttsbot-voice-clone:cu124-v1.0.0}
+    container_name: ttsworker-voice-clone
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    ports:
+      - "${VOICE_CLONE_BIND:-0.0.0.0}:50041:50041"
+    environment:
+      - VOICE_CLONE_ENGINE_SECRET=${VOICE_CLONE_ENGINE_SECRET:-}
+      - VOICE_CLONE_MAX_QUEUE_DEPTH=${VOICE_CLONE_MAX_QUEUE_DEPTH:-2}
+      - VOICE_CLONE_REQUIRE_CUDA=0
+      - VOICE_CLONE_CPU_THREADS=${VOICE_CLONE_CPU_THREADS:-4}
+      - VOICE_CLONE_IDLE_OFFLOAD_SEC=0
+      - TORCH_COMPILE_DISABLE=1
+      - HOST=0.0.0.0
+      - PORT=50041
+    volumes:
+      - vc_hf_cache:/var/cache/huggingface
+    tmpfs:
+      - /dev/shm:size=512m
+    deploy:
+      resources:
+        limits:
+          cpus: "${VOICE_CLONE_CPU_LIMIT:-4.0}"
+
+volumes:
+  vc_hf_cache:

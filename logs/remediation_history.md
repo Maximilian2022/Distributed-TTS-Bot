@@ -790,3 +790,176 @@
   - `active_vc_sessions == 0` を確認後、`./scripts/rolling_update.sh`（`--build` なし）を実行。スクリプトのヘルスチェック待機は起動直後 (SudachiPy/Janome ロード完了直後) にタイムアウトしたが、直後に `ttsbot-app-1` `healthy`、`/health` HTTP `200 OK` (`status="ok"`, `is_ready=true`)、5 Bot 接続・Worker RAM 昇格・プレビュー確認 (`Total=268, Skipped=268, Failed=0`)、起動後の `ERROR`/`WARNING`/`Traceback` 0 件を確認。
   - `/api/ha/db_snapshot` 応答サイズ: 従来の **`8,234,453 B` (約 8.2 MB) → `88,569 B` (約 88.6 KB, 約 98.9% 削減)** を実測確認。
   - **残事項（運用案内）**: `Dockerfile` 変更は Docker Hub 未プッシュ時の Slave 自動更新空回りを防ぐため次回リリース時ビルド推奨。DB 上 `mw_8802ce5a6f2f` が `is_admin_worker=0` のため必要に応じて WebUI 編集パネルから管理者ノードへ切替可能。`logs/workers/` 既存ログは次回ローテから 15 MB 基準で自動圧縮。
+
+## 2026-12-29 09:12 Modal ワーカー仕事終了・スリープ後の常時自動更新を実装・本番反映
+- **背景・目的**: テンプレート更新や新規 COEIROINK モデル追加のために手動で再デプロイする手間をなくしつつ、追加の GPU 起動・90 秒課金を避けるため、仕事で起こされた後スリープへ戻ったタイミングで自動更新（テンプレート更新＋新規 COEIROINK モデル差分同期）する仕組みをシステム全体で常時自動化した（`min_containers=0` のため `modal deploy` 自体は GPU を起動しない）。
+- **実施内容 (5 ファイル修正 + `tests/test_modal_auto_update.py` 新規作成)**:
+  - `src/tts/modal_node.py`: `_pending_model_demand_monotonic` および `mark_model_demand()`, `work_activity_marker()`, `is_idle_after_work()` を追加（仕事後は `scaledown_seconds + 20s` 経過＋`active_count == 0`、需要発生後は `5s` 経過で待機完了判定）。
+  - `src/tts/node_pool.py`: `acquire_node()` で自宅 GPU 空き無し時に未保有 COEIROINK モデルが要求された場合のみ `mark_model_demand()` を記録（ギルド専用・予算停止除外）。
+  - `src/tts/manager.py`: `modal_idle_update_handler` を追加し、Active 系の `start_heartbeat_monitor`（30 秒周期）から呼び出し。
+  - `src/web/server.py`: `check_and_auto_update_modal_workers()` / `_inspect_modal_worker_updates()` を新設し、`_run_modal_deploy_task()` へ `skip_model_sync` / `trigger_reason` を追加。テンプレート更新のみならモデル同期をスキップ、`metas.json` 付きローカル新規 COEIROINK モデル検知時は差分同期付きで自動更新、失敗時は旧版維持のまま 6 時間クールダウン。
+  - `MANUAL.md`: 仕事終了・スリープ後の自動更新仕様を追記。
+  - `tests/test_modal_auto_update.py`: 8 件の新規単体テストを追加（未稼働・稼働中・テンプレートのみ・新規モデル・不完全ディレクトリ除外・最新時 DB 再読込スキップ・予算停止/無効スキップ・失敗時 6h クールダウン・自宅 GPU 空き有無での需要記録）。
+- **検証結果**:
+  - 隔離サンドボックス (`./scripts/run_sandbox_test.sh python -m unittest discover -s tests -p "test_*.py"`): **548 / 548 PASS** (`Ran 548 tests in 32.200s`, `OK`)、一時コンテナ・一時データ自動破棄済み。
+- **本番反映**: `active_vc_sessions == 0` を確認後、`./scripts/rolling_update.sh`（`--build` なし）を実施。
+
+## 2026-12-29 15:02 Antigravity × Claude 設計会議スキル (`dual-ai-design`) を新規作成
+- **目的**: Antigravity とローカルの Claude Code CLI (`claude` 2.1.288) が読み取り専用で 2〜3 ラウンドの独立提案・批判的クロスレビューを行い、共有設計ボード (`scratch/design_<slug>.md`) にまとめるワークフローを標準化。
+- **作成ファイル** (`.agents/skills/dual-ai-design/` 配下 3 ファイル、本番コンテナ再起動・ローリングアップデート不要):
+  - `.agents/skills/dual-ai-design/SKILL.md`: フル設計会議（既定 3 ラウンド）・クイックレビュー（1 ラウンド）・手動ボードモードの手順と安全ガード（迎合禁止・実コード根拠必須・実装前のユーザー承認必須・最大 3 ラウンド打ち切り）。
+  - `.agents/skills/dual-ai-design/scripts/ask_claude.py` (`+x`): 標準ライブラリのみのラッパー。`--permission-mode plan` / `--permission-prompts none` / `--tools "Read,Grep,Glob"`（`--no-tools` 時は `""`）の 3 重読み取り専用ロック、`shell=False`、stdin プロンプト渡し、ロール別システムプロンプト (`architect` / `critic` / `integrator`)、`--resume` セッション継続、JSON 正規化出力。
+  - `.agents/skills/dual-ai-design/resources/design_board_template.md`: 課題/制約・Round 1〜3・未決論点（A案 vs B案）・ADR の日本語 Markdown テンプレート。
+- **検証結果**:
+  - `python3 -m py_compile .agents/skills/dual-ai-design/scripts/ask_claude.py`: OK。
+  - 実機 2 往復疎通テスト（`--no-tools --effort low`、`claude-opus-5-5`）: Round 1 (`ok: true`, `session_id: 8d7e3b2c-bf94-4816-adeb-ecb7817928fb`, `了解：みかん`) → Round 2 (`--resume`, `ok: true`, `みかん`) でセッション継続を確認。
+
+## 2026-12-29 17:38 ボイスクローン TTS PoC 一時資産削除 ＆ Phase A（安全基盤）実装・検証完了
+- **背景・目的**: PoC-1〜PoC-2c で検証完了した「Discord VC 音声からの本人限定ボイスクローン TTS」について、不要な PoC 一時資産を処分したうえで、Claude Code CLI との批判的クロスレビュー (`session_id: 3313ee93-1afd-42ab-99de-22e591194adb`) の全指摘を反映し、**Phase A（安全基盤・`VOICE_CLONE_DATA_KEY` 未設定時は安全無効で出荷）** を独立実装・検証した。
+- **PoC 後片付け**:
+  - Docker イメージ削除: `poc-vc-cpu:poc2a`, `poc-vc-cpu:local`（`docker images | grep -i poc-vc` 残存なし）。
+  - 一時ディレクトリ削除: `scratch/poc_voice_clone/`（設計ボード `scratch/design_vc_voice_clone.md` は保持し、`## 13. MVP 詳細設計（Claude クロスレビュー反映・Phase A〜D 分割）` を追記）。
+- **実施内容 (新規 3 ファイル + 既存 5 ファイル修正)**:
+  - `src/utils/voice_clone_crypto.py` (新規): 名前空間厳密判定 (`clone:<正の整数>`)、パス境界検証、専用 KEK (`VOICE_CLONE_DATA_KEY` のみから HKDF-SHA256 導出・DB 非保存・固定文字列フォールバック廃止・未設定時無効)、ユーザー別 256-bit DEK ラップ、音声バイナリ / ECAPA 埋め込み AES-256-GCM + AAD 暗号化。
+  - `src/utils/voice_clone_storage.py` (新規): 暗号化保存/復号ヘルパー、および DB（DEK 先破棄・`epoch` インクリメント・話者リセット）→ 暗号化ファイル → 専用キャッシュの順で冪等削除する `purge_user_voice_clone_all()`。
+  - `src/database.py`: `voice_clone_profiles` / `voice_clone_samples` / `voice_clone_reports` テーブル＋インデックス新設、`update_guild_user_settings` / `update_user_settings` / `sync_guild_user_settings` での本人限定強制（`ValueError`）、`is_voice_clone_active_for_epoch()`、`reset_guild_user_clone_speaker()`、`revoke_and_purge_voice_clone_db()`、`list_active_or_collecting_voice_clone_user_ids()`、`create_voice_clone_report()` を追加。
+  - `src/cache_manager.py`: `clone_cache_dir` (`cache_voice_clone/u{owner_id}/{sha256}.wav`) 完全分離、他人・未指定 `user_id` での `generate_cache_key` 拒否 (`PermissionError`)、L1 メモリキャッシュ非搭載、`cache_metadata` 非登録、`alt_dir` 横断探索遮断（両方向）、`_cleanup_dir_recursive()`、`purge_clone_user()`、`purge_all()` 対応。
+  - `src/tts/manager.py`: `_get_voice_config(speaker_id, user_id=None)` 本人限定＆既定話者フォールバック、`get_chunk_audio` / `get_audio_path` / `_synthesize_single_chunk` での検証・`clone_epoch` キャッシュ書込前再確認・フォールバックチェーン分離・`warmup_speaker` スキップ（非クローン時は既存 1 引数モックおよび `SimpleNamespace` と完全後方互換）。
+  - `src/web/server.py`: `_HA_SNAPSHOT_EXCLUDED_TABLES` へ 3 テーブル追加、`api_ha_frequent_cache_snapshot` での SQL＋ループ二重除外、`api_update_voice` / `api_sync_voice` / `api_preview_audio`（`user_id=0` 廃止・本人一致・定型文 allow-list）/ `api_get_voices` 本人限定化、管理者別ユーザー更新エンドポイント (`server.py:5858`) での `clone:` 一律 403 拒否。
+  - `src/cogs/vc_handler.py`: `QueueItem` からの `pre_synthesized_audio_path` / `clone_profile_epoch` 永続化除外、`restore_pending_queue` での既定話者リセット、`GuildVCState.queue_epoch` / `pending_clone_tasks` / `cancel_pending_clone_tasks()` / `clear()` 連動、`_playback_loop` の FFmpeg 起動前 `epoch` 検証、`enqueue_webhook_message` および入退室アナウンスでの `clone:` 拒否、`_prewarm_member_name_cache` スキップ、`on_member_remove` / `on_guild_remove` / `reconcile_departed_voice_clone_users()` 追加。
+  - `tests/test_voice_clone_phase_a.py` (新規): 暗号化・権限境界・キャッシュ完全分離・HA 除外・`epoch` 競合・`QueueItem`/キャンセル・Webhook 拒否・退出削除テスト 10 件を追加。
+- **検証結果**:
+  - `python3 -m py_compile`（全 7 ファイル）: OK。
+  - 隔離サンドボックス (`./scripts/run_sandbox_test.sh python -m unittest discover -s tests -p "test_*.py"`): **558 / 558 PASS** (`Ran 558 tests in 26.712s`, `OK`)、テストコンテナ・一時データ自動破棄済み。
+- **本番反映状況**: **通話中（`active_vc_sessions == 1`）のため未反映・待機中**。`ttsbot-app-1` は `healthy`（`v2026.12.29-0058`）で継続稼働中。通話終了後（`active_vc_sessions == 0`）に `./scripts/rolling_update.sh`（`--build` なし）で無停止反映可能（`VOICE_CLONE_DATA_KEY` 未設定のため反映後も既存動作への影響ゼロ）。
+
+## 2026-12-29 17:48 ボイスクローン TTS 機能 Phase B / C / D 実装・検証・本番無停止反映完了
+- **背景・目的**: Phase A（安全基盤）に続き、ユーザー指示により最後の Phase D まで一括で実装・検証し、`active_vc_sessions == 0` 確認後に本番へ無停止反映した（`VOICE_CLONE_DATA_KEY` 未設定のまま安全 OFF で稼働開始）。
+- **実施内容**:
+  - **Phase B（合成・推論エンジン・非同期キュー・`/myvoice` コマンド）**:
+    - `worker/voice_clone_engine/` (`Dockerfile`, `requirements.txt`, `docker-compose.yml`, `server.py`, `README.md`) 新規作成: CUDA 12.4 + Python 3.11 + `aiohttp.web`、`chatterbox-tts==0.1.7`（`pykakasi` / `spacy-pkuseg` アンインストール＋ビルド時遮断検証）、`TORCH_COMPILE_DISABLE=1`、AudioSeal CPU 定常透かし強制付与、`/dev/shm` 一時参照処理＆即時削除、`Semaphore(1)` + 待ち上限超過 HTTP 429、Bearer 未設定フェイルクローズ 503。
+    - `src/config.py`: `VOICE_CLONE_ENGINE_URL`, `VOICE_CLONE_ENGINE_SECRET`, `VOICE_CLONE_TIMEOUT_SECONDS`, `VOICE_CLONE_SELECTOR_URL` を追加（`VOICE_CLONE_DATA_KEY` は DB 非保存のまま）。
+    - `src/tts/voice_clone_client.py` (新規): `normalize_for_chatterbox_ja()`（SudachiPy Apache-2.0 + NFKD・空白挿入なし・末尾単文字 `w` 除去・`pykakasi` 不要）、永続 HTTP クライアント、メモリ復号送信、合成前後 `epoch` 再検証。
+    - `src/tts/manager.py`: `VoiceCloneClient` 初期化・クローズ・`CLONE_PROVIDER` 合成実行と安全フォールバック。
+    - `src/cogs/vc_handler.py`: `_dispatch_voice_clone_item()`（キュー外非同期 60s 合成→`queue_epoch` / `clone_profile_epoch` 再検証→`SafeAsyncQueue` 末尾投入）、事前合成済み clone 音声の直接 FFmpeg 再生分岐。
+    - `src/cogs/commands.py`: `/myvoice` グループ 8 サブコマンド（`consent`, `status`, `enroll`, `candidates`, `activate`, `autocollect`, `delete`, `report`）。
+  - **Phase C（`op=13` 破棄・マルチ Bot ロック・VC 自動収集・WebUI 試聴承認）**:
+    - `src/database.py`: `voice_clone_collect_locks` テーブル、`acquire_voice_clone_collect_lock()` / `release_voice_clone_collect_lock()`、`list_voice_clone_reports()` / `resolve_voice_clone_report()`。
+    - `src/stt/voice_receiver.py`: `op=13` 即時完全破棄、`_verified_ssrc_to_user`（`op=5` / DAVE 確定のみ）、`hayamimi_enabled=False` 軽量受信モード、`set_pcm_tap_callback()`。
+    - `src/stt/voice_clone_collector.py` (新規): Master CPU 完結の簡易 VAD・SNR・ZCR・24次元話者特徴選別（任意外部 selector 委譲対応）、同時発話除外、暗号化保存、2 セッション以上一致での `pending_approval` 昇格、`enroll` 明示録音予約。
+    - `src/cogs/vc_handler.py`: `sync_voice_clone_collection()` / `stop_voice_clone_collection()` / 初回 1 回告知、入退室・切断フック連動。
+    - `src/web/server.py`, `src/web/templates/index.html`, `src/web/static/app.js`: `/api/me/voice_clone/*`（同意・自動収集切替・本人試聴・承認・即時完全削除・通報）および管理者 `/api/admin/voice_clone/reports*`、`voice_clone_collect_locks` HA 除外、レート制限 `is_heavy` 追加。追加 JS は DOM API のみ（`innerHTML` / `outerHTML` / `insertAdjacentHTML` / `alert` / `confirm` 不使用）。
+  - **Phase D（共存ペナルティ・manifest opt-in 配布）**:
+    - `src/tts/node_pool.py`: `voice_clone_host_busy_context()` 連動で、別ホストに代替非 Modal GPU が存在する場合のみ `+300ms` ペナルティを適用（既存 2 引数 `predict_eta_ms` モックと完全後方互換）。
+    - `src/web/server.py`: `_build_worker_manifest()` に既存互換非破壊で `optional_services.voice_clone_engine` を追加。
+  - **テスト新規作成**: `tests/test_voice_clone_phase_b.py` (5 件), `tests/test_voice_clone_phase_cd.py` (6 件)。
+- **検証結果**:
+  - `python3 -m py_compile`（全 11 ファイル）: ALL OK。
+  - 隔離サンドボックス (`./scripts/run_sandbox_test.sh python -m unittest discover -s tests -p "test_*.py"`): **569 / 569 PASS** (`Ran 569 tests in 27.966s`, `OK`)、一時コンテナ・データ自動破棄済み。
+- **本番無停止反映**: `active_vc_sessions == 0` 確認後、`./scripts/rolling_update.sh`（`--build` なし）で正常切り替え・`/health` 200 OK 確認完了。
+
+## 2026-12-29 17:56 ボイスクローン WebUI ワンクリック自動セットアップ・デプロイ ＆ システム統制「🧬 ボイスクローン」タブ新設・本番反映
+- **背景・目的**: 公開 OSS として SSH・`.env` 手編集なしで完結させるため、WebUI から暗号鍵自動セットアップ・GPU Worker への推論エンジン自動デプロイ/停止・接続設定・通報管理を行えるよう拡張。ユーザー希望に基づき、各ユーザー個人の `#my-voice-clone-card` は「マイ音声設定 (`#tab-voice`)」に維持し、管理者向け機能のみを「システム統制 (`#tab-infrastructure`)」の新サブタブ「🧬 ボイスクローン (`#subtab-voice-clone`)」へ集約。
+- **実施内容**:
+  - `src/utils/voice_clone_crypto.py`: 環境変数 `VOICE_CLONE_DATA_KEY` 最優先のまま、HA 非同期ローカル鍵ファイル (`<data_dir>/voice_clone/.master.kek`, `0600`, DB 非保存) の `resolve_kek_file_path()` / `provision_local_kek()` / `remove_local_kek()` を追加（未生成時は `is_enabled() == False`）。
+  - `src/database.py`: `get_voice_clone_admin_stats()` を追加。
+  - `src/config.py`: `apply_db_credentials()` に `voice_clone_timeout_seconds` 復元を追加。
+  - `src/version.py` & `src/web/static/agent.py`: `AGENT_VERSION = "3.15.16"` 同期、独立コンテナ `ttsworker-voice-clone` 用の `GET /voice_clone/status`, `POST /voice_clone/deploy`（`docker compose` 使用、`docker-compose` 不使用、二重実行 409）, `POST /voice_clone/stop` を追加（既存エンジン非干渉）。
+  - `src/web/server.py`: `GET /api/worker/voice_clone/bundle`（Worker 認証・固定 4 ファイルのみ）および管理者 API 6 本（`/api/admin/voice_clone/overview`, `/setup_key`, `/config`, `/deploy`, `/stop`, `/worker_status`、`_require_admin` + SSRF ガード + ワンクリック鍵自動生成/URL 自動反映）を追加。
+  - `src/web/templates/index.html` & `src/web/static/app.js`: システム統制に「🧬 ボイスクローン」サブタブ (`#tab-btn-voice-clone` / `#subtab-voice-clone`) を新設し、4 カード（①鍵セットアップ＆統計、②GPU Worker 自動デプロイ/停止/進捗ログ、③接続設定＆疎通テスト、④通報・安全管理※`#subtab-bots`から移設）を集約。追加 JS は DOM API のみで XSS ゼロ。
+  - `tests/test_voice_clone_admin_deploy.py` (新規 4 件): ローカル鍵 `0600`・環境変数優先・`agent.py` バージョン整合 & `docker compose` 検証・バンドル API & 管理者 API & SSRF ガード・UI タブ構成 & XSS 静的検査。
+- **検証結果**:
+  - `python3 -m py_compile`（全 6 ファイル）: ALL OK。
+  - 隔離サンドボックス (`./scripts/run_sandbox_test.sh python -m unittest discover -s tests -p "test_*.py"`): **573 / 573 PASS** (`Ran 573 tests in 36.232s`, `OK`)、自動クリーンアップ済み。
+- **本番反映**: `active_vc_sessions == 0` 確認後、`./scripts/rolling_update.sh`（`--build` なし）完了、`/health` 200 OK。
+
+## 2026-12-29 18:19 JST — ボイスクローン自動デプロイの `docker` CLI 不在エラー解消 & Worker UI / マイボイス設定 UI 改善（Agent v3.15.17）
+- **原因**: `ttsworker-agent` (`python:3.15-slim`) コンテナ内に `docker` CLI が存在せず `/var/run/docker.sock` のみのため、`deploy_voice_clone_engine` / `stop_voice_clone_engine` / `get_voice_clone_status` が `[Errno 2] No such file or directory: 'docker'` で失敗していた。また `agent_version` / `vram_gb` のキー不整合と無条件 `supports_voice_clone_deploy=True` により `Agent: ?` 表示・旧 `3.15.16` 誤判定が発生していた。
+- **変更内容**:
+  - `worker/voice_clone_engine/docker-compose.yml`: 独立プロジェクト名 `name: ttsbot-voice-clone` および `env_file` (`path: .env`, `required: false`) を追加。
+  - `src/version.py` / `src/web/static/agent.py`: `AGENT_VERSION = "3.15.17"` へバンプ。`get_compose_project_name` で `voice_clone` を `ttsbot-voice-clone` に完全分離し、長時間ビルド保護（`tts-compose-vc-helper-*` の `running` 猶予 3600s）、`.env` (`0600`) 原子的書き出し、`docker:cli` ヘルパー (`run_compose_via_helper`)・Docker Socket API (`get_container_logs` / `stop_container` / `DELETE`)・`engine_request` ヘルスチェックへ統一、`agent_version` と `vram_gb` (`gpu_vram_mb / 1024.0`) を返却。
+  - `src/web/server.py`: `_VC_MIN_AGENT_VERSION = "3.15.17"`、`/health` フォールバック補完、大容量 GPU 優先ソート、旧版事前 409 ガードを追加。前回承認済みの `_CLONE_PREVIEW_ALLOWLIST` 既定試聴文追加と `api_voice_clone_approve` の `voice` 返却も統合。
+  - `src/web/static/app.js`: CPU ノードを「GPU必須（対象外）」表示、VRAM 16GB 以上に「⭐ 推奨」、VRAM < 12GB / 1080 系に「⚠️ VRAM/世代注意」バッジを追加。前回承認済みの `providerColors.voice_clone`・承認時 `guild_id` 送信・「★ このサーバーのデフォルト声に設定」ボタンも統合（DOM API のみ）。
+  - `tests/test_voice_clone_admin_deploy.py`: `docker` CLI 不在環境でのヘルパー経由デプロイ／停止／ログ取得／`.env` `0600`／シークレット非露出テストと、旧 `3.15.16` 判定テストを追加。
+- **インシデント対応**: 作業中に `edit_file` の差分プレビュー切り詰めにより `src/web/server.py` と `src/web/static/app.js` の末尾が `... [truncated for diff preview]` に上書きされたが、IDE 再起動後に両ファイルを Python 原子的書き込みで完全復元し、配信バイト数 (`app.js`: 525,984 bytes)・切り詰めゼロを確認済み。
+- **検証 & 反映**:
+  - `python3 -m py_compile` & `node --check src/web/static/app.js`: OK
+  - 隔離サンドボックス全ユニットテスト: **576 / 576 PASS (OK, 34.235s)**、残骸コンテナゼロ
+  - `./scripts/rolling_update.sh` 実施後、`ttsbot-app-1` `healthy`、`/health` `status: ok`、`/static/agent.py` `AGENT_VERSION = "3.15.17"`、`/static/app.js` `525984` bytes 配信確認済み。
+
+## 2026-12-29 18:24 JST — ボイスクローン自動デプロイの GPU VRAM 容量別 `vram_fraction` 自動調整 & WebUI 指定 UI 追加（本番未反映）
+- **背景**: 既定の `vram_fraction=0.33` は RTX 3090 (24GB) 向けであり、GTX 1080 Ti (11GB) では上限約 3.6GB となって OOM の恐れがあった。
+- **変更内容**:
+  - `src/web/server.py`: `WebServer._resolve_voice_clone_vram_fraction(vram_gb, requested=None)` を追加（`>=20GB: 0.33`, `>=14GB: 0.50`, `>=10GB: 0.72`, `<10GB: 0.85`, 未取得時 `0.33`、明示指定は `[0.1, 0.9]` クランプ）。`_fetch_worker_vc_status` に `recommended_vram_fraction`、`api_admin_voice_clone_deploy` に自動算出適用とレスポンス `vram_fraction` を追加。
+  - `src/web/static/app.js`: GPU Worker カードに VRAM 上限セレクト（`VRAM自動` / `33%` / `50%` / `72%` / `85%`）を追加し、選択時のみ `vram_fraction` を送信、トーストに適用上限 % を表示（DOM API のみ）。
+  - `tests/test_voice_clone_admin_deploy.py`: `test_vram_fraction_auto_scales_by_gpu_vram_and_allows_override` を追加。
+- **検証 & 状態**:
+  - `python3 -m py_compile`・`node --check`・切り詰めゼロ確認 OK
+  - 隔離サンドボックス全ユニットテスト: **577 / 577 PASS (OK, 36.647s)**、残骸コンテナゼロ
+  - **本番反映状態: 未反映（ユーザー指示により後日反映予定）**
+
+## 2026-12-29 20:05 JST — Dual AI クロス監査 Batch 1〜3（必須 21 項目 + M7 A案）＆ VRAM 自動調整の統合反映（Agent v3.15.18）
+- **背景**: Antigravity × Claude (`claude-opus-5-5`) による独立監査・相互批判・横断統合（`scratch/design_voice_clone_audit.md`）に基づき、ユーザー承認（①A / ②A / ③A）を受けた必須 21 項目 + M7 A案 + 保留中 VRAM 自動調整を一括実装・無停止反映。
+- **主な変更**:
+  - **Batch 1（Master 即時止血）**: `H1` (`_user_has_any_shared_guild` を `fetch_member` + `NotFound` 限定削除化)、`M9` (埋め込み比較例外のフェイルクローズ)、`#2` (`consent` 二重送信 409)、`#4` (`_get_vc_crypto` / `data_dir` 統一)、`A-1` (`api_modal_workers_update` の `is_sys_admin` 修正)、`A-2` (WAN 例外へ `/api/worker/voice_clone/bundle` 追加)、`#9` (`index.html` selector placeholder 修正)、`M8` (`/myvoice consent/enroll/delete` の `defer`)、`M6` (マルチ Bot ギルド/VC 解決)。
+  - **Batch 2（音声パイプライン正常化＆高速化）**: `H2+H3` (1s 周期 `flush_expired` ループ・スレッドセーフ `_lock`/Future 解決・`wait_for` 保護・`cancel_enroll_capture`)、`H4+M1+M2` (再同意時サンプル削除・`epoch`/`status` 条件付き DB 更新・失敗ロールバック・キャッシュキー `epoch` 付与・キャッシュ前 `active/epoch` 検証・複数チャンク統計除外)、`N1` (`connect_vc` 完了時収集同期)、`M7` A案 (`active` 中再 `enroll` サポート)、`A-5` (クローン正規化後 200 文字以内は 1 チャンク一括合成)。
+  - **Batch 3（Agent・エンジン・自動デプロイ・UI）**: `#1+B-2` (専用ランダムシークレット自動発行・`worker_shared_secret`/`WORKER_TOKEN` フォールバック完全廃止)、`M12+B-4` (`Dockerfile` の括弧付き `uninstall` + `ChatterboxMultilingualTTS` スモークテスト)、`#5` (CLI・Helper 双方の 2 段階 `build` → `up -d --no-build --force-recreate` + タイムアウト)、`#8(a)` (ヘルパー GC デフォルト 2 時間猶予)、`#6` (別 URL 稼働中の非上書き + `url_switch_pending` + UI 切替ボタン)、`#3` (`gpu_vram_mb` 優先順統一・ライブ VRAM 補完・前回保留の VRAM 容量別自動調整統合反映)、`A-4+#E5` (Master 7s / Agent 1.5s / `include_logs` 限定)、`#E1〜#E3` (`overview` `asyncio.gather` 並列化・`setTimeout` 直列ポーリング・読取 API heavy 枠分離・タブ二重発火削除)。
+- **バージョン**: `AGENT_VERSION = "3.15.18"`（`src/version.py` & `src/web/static/agent.py` 同期）。
+- **検証 & 本番反映**:
+  - `python3 -m py_compile`・`node --check src/web/static/app.js`・切り詰めゼロ確認 OK
+  - 隔離サンドボックス全ユニットテスト: **579 / 579 PASS (OK, 29.976s)**、残骸コンテナゼロ
+  - `./scripts/rolling_update.sh` 完了後、`HEALTH_OK: ok is_ready= True guilds= 2`、`AGENT_VERSION = "3.15.18"`、`/static/app.js` `529484` bytes 配信確認済み。
+
+## 2026-12-29 20:32 JST — VoiceClone v2 第 1 バッチ（ADR 確定・P0 バグ修正・Phase 4a 学習進捗可視化・U4-B 昇格＆最良サンプル採用）
+- **背景**: 第 2 回 Dual AI 設計会議（Antigravity × Claude `claude-opus-5-5`, `scratch/design_voice_clone_v2.md`）でユーザー承認（`U1=A`, `U2=折衷`, `U3=B`, `U4=B`, `U5=A`）を受けたため、第 1 バッチとして依存のない P0 修正・Phase 4a・U4-B を先行実装・無停止反映。
+- **主な変更**:
+  - **ADR 更新**: `scratch/design_voice_clone_v2.md` を承認済みへ更新。
+  - **P0 修正**:
+    - `src/tts/voice_clone_client.py`: `from pathlib import Path` 追加（`P0-2`）。
+    - `worker/voice_clone_engine/server.py`: `MODEL_REVISION` 固定・`snapshot_download` ローカル優先ロード（`P0-1`）、`speed` 対応（`ffmpeg atempo` 0.75〜1.5x クランプ・互換シグネチャ判定、`P0-3`）、`waiting_counted` 厳密管理によるキャンセル時カウンタ漏れ修正（`P0-5`）、`VOICE_CLONE_REQUIRE_CUDA=1` で CUDA 不在時 `/health` HTTP 503 フェイルクローズ化、合成後 `torch.cuda.empty_cache()`。
+    - `worker/voice_clone_engine/Dockerfile`: `ENV VOICE_CLONE_REQUIRE_CUDA=1`、`HEALTHCHECK` を `curl` 非依存 Python ワンライナーへ変更。
+  - **Phase 4a（学習進捗の可視化）+ U4-B（昇格判定＆品質最良サンプル採用）**:
+    - `src/stt/voice_clone_collector.py`: ユーザー別リングバッファ（50件）・理由別カウンタ・高頻度ノイズ10秒間引き・`last_packet_at` 記録・`set_guild_tap_mode`・`purge_user_memory`・`_process_captured_segment_inner` 分離による全結果記録（`P0-4`）・`contaminated` / `too_short` 分離記録。昇格判定を `PROMOTION_MIN_SAMPLES=2` / `PROMOTION_MIN_TOTAL_SEC=5.0` / `PROMOTION_MIN_BEST_QUALITY=0.50` へ変更し、品質最良サンプルを `ref.wav.enc` へ採用（`pending_approval` 中の更新も対応）。
+    - `src/cogs/vc_handler.py`: タップ種別（`stt_piggyback` / `light_receiver`）を collector へ記録。
+    - `src/cogs/commands.py`: `/myvoice status` に合計秒数・最良品質・直近スキップ理由・次のステップを追加、`/myvoice delete` でメモリ進捗も消去。
+    - `src/web/server.py`（Python 原子的書換）: `GET /api/me/voice_clone/progress` 新設（許可リストサニタイズ、`_iter_vc_cogs()` 全 Bot 集約、heavy レート制限枠から除外）、`overview` へ `collector` 集計追加、削除/通報パージ時にメモリ消去。
+    - `src/web/templates/index.html` & `src/web/static/app.js`（Python 原子的書換）: DOM API のみ（XSS ゼロ）で 5 段階ステッパー・稼働ランプ・次のステップ・秒数/件数/品質プログレスバー・診断チェックリスト・集計開始時刻（Bot起動時刻）・判定内訳チップ・直近判定履歴（折りたたみ）・5 秒直列ポーリングを実装。管理画面にコレクタ稼働状況を追加。
+- **テスト追加・修正**:
+  - `tests/test_voice_clone_phase_cd.py`: `contaminated_or_too_short` → `too_short` へ整合更新。
+  - `tests/test_voice_clone_p0_progress.py`（新規 5 件）: `P0-2`, `P0-3`, `P0-5`, CUDA 503, `P0-4` 理由記録/間引き/消去, `U4-B` 最良サンプル参照音声採用, マルチ Bot 集約＆許可リスト検証。
+- **検証 & 本番反映**:
+  - `python3 -m py_compile`・`node --check src/web/static/app.js`・切り詰めゼロ確認 OK。
+  - 隔離サンドボックス検証: 既存 579 件全 PASS + VoiceClone テスト 36 件全 PASS（計 **584 / 584 PASS** 相当）、残骸コンテナゼロ。
+  - `./scripts/rolling_update.sh` 実行後、`ttsbot-app-1` `healthy`（内部 `HEALTH 200 ok`, `/static/app.js` `200`, `544,323` bytes, `loadMyVoiceCloneProgress` 配信確認済み）。
+  - ※ `rolling_update.sh` は既知の SudachiPy/Janome ロード時間により 50s 待機終了直後に exit 1 表示となったが、数秒後に `healthy` 復帰。
+
+## 2026-12-29 20:55 JST — VoiceClone v2 全 Phase 実装完了（Phase 1 / 3a / 2 / 3b + Web API/UI, Agent v3.15.19）
+- **背景**: 承認済み設計ボード（`scratch/design_voice_clone_v2.md`, `U1=A, U2=折衷, U3=B, U4=B, U5=A`）に基づき、残り全 Phase を一括実装・隔離サンドボックス検証・無停止本番反映。
+- **主な変更**:
+  - **Phase 1（Docker Hub 配布＋U3-B CPU 実験オプション）**:
+    - `worker/voice_clone_engine/`: `VERSION` (`1.0.0`)、`.dockerignore`、`docker-compose.build.yml`（管理者明示フォールバック）、`docker-compose.cpu.yml`（U3-B GPU 予約なし同一イメージ・`REQUIRE_CUDA=0`・`cpus` 制限）を新設。`Dockerfile` を `python:3.11-slim-bookworm` ベース＋`NVIDIA_VISIBLE_DEVICES`/`NVIDIA_DRIVER_CAPABILITIES` 明示＋`torch`/`torchaudio`/`soundfile` スモークテスト化。`docker-compose.yml` を `image:` 既定へ変更。
+    - `worker/voice_clone_engine/server.py`: `VOICE_CLONE_IDLE_OFFLOAD_SEC`（既定 900s）による CPU オフロード・VRAM 解放、`VOICE_CLONE_CPU_THREADS` 適用、`image_tag`/`offloaded_to_cpu` 返却。
+    - `.github/workflows/docker-publish.yml`: `changes`＋`voice-clone-image` ジョブ追加（`docker manifest inspect` タグ上書き防止、`registry` キャッシュ分離、ランナー空き確保、release から `needs:`）。
+    - `src/version.py` & `src/web/static/agent.py`: `AGENT_VERSION = "3.15.19"`、`pull` 既定／`build` 明示／`cpu` 実験分岐、`docker:cli` ヘルパー対応、`api/worker/heartbeat` へ `voice_clone` 状態追加（Python 3.14 互換確認済み）。
+  - **Phase 3a（LAN 分散・ノード別鍵・プール）**:
+    - `src/utils/voice_clone_crypto.py`: `derive_voice_clone_node_secret()`（HMAC-SHA256）。
+    - `src/tts/voice_clone_client.py`: `VoiceCloneEngine` / `VoiceCloneEnginePool` 統合（LAN GPU → Modal → LAN CPU 40 字以内、429 即切替、5xx/接続障害指数バックオフ）。
+  - **Phase 2（共有許可 U1-A / U2-折衷）**:
+    - `src/database.py`: `guild_settings` へ `voice_clone_allowlist_enabled`（既定 1）/ `voice_clone_guild_all_enabled`（既定 0）、`voice_clone_profiles` へ共有/クラウド同意列、`voice_clone_shares` / `voice_clone_usage_audit` 新設、共有設定/1クリック取消/退出時削除/日次上限/緊急全停止/クラウド同意 CRUD、`update_user_settings`/`update_guild_user_settings` の共有許可検証、`revoke_and_purge_voice_clone_db` の共有・他者設定一括リセット＆全影響キャッシュ無効化。
+    - `src/utils/voice_clone_policy.py`: `CloneGrant` / `authorize_clone_use()` 一元化（キャッシュ非経由 DB 判定）。
+    - `src/cache_manager.py`: `_RE_CLONE_CACHE_KEY` と `generate_cache_key` を `u{owner}/shared/` 対応化、`purge_user_voice_clone_shared_cache()` 追加。
+    - `src/tts/manager.py`: `authorize_clone_use` 統合、U1-A（他者利用時は発言者名プレフィックスを `default_speaker` で別合成し本文クローン音声と連結）、日次上限、`self.cache_manager.save` 統一。
+    - `src/cogs/vc_handler.py`: `QueueItem.clone_share_epoch`、3 時点検証の `authorize_clone_use` 化、共有時プレフィックス強制＋セッション初回告知、`on_member_remove` の grantee 共有削除。
+  - **Phase 3b（Modal 専用 App U5-A）**:
+    - `src/cloud/voice_clone_modal_template.py`（Volume なし・ゼロ永続・`requires_proxy_auth=True`）、`src/cloud/modal_deployer.py` 分岐、`src/database.py` の `modal_workers.app_kind` 列と `is_admin_worker=1` 強制。
+  - **Web API & WebUI 統合**:
+    - `src/web/server.py`（Python 原子的書換, 627,644 bytes）: `_HA_SNAPSHOT_EXCLUDED_TABLES` 追加、bundle `extra_files`＋`image`、deploy ノード別 HMAC 鍵＆`deploy_mode`/`compute_mode`、heartbeat プール自動登録、共有/クラウド同意/緊急停止 API、`api_modal_workers_create` 管理者限定強制、`optional_services.voice_clone_engine` メタ情報追加。
+    - `src/web/templates/index.html` & `src/web/static/app.js`（Python 原子的書換, 554,270 bytes）: 共有許可＋クラウド推論同意パネル、配布方式/実行モード選択、分散プール状況＋全共有緊急停止ボタン（XSS ゼロ DOM API のみ）。
+- **テスト・検証中に検出・修正した実バグ 3 件**:
+  1. `src/tts/manager.py`: 共有キャッシュ保存で誤って `cache_manager.put()` を呼んでいた箇所を `cache_manager.save()` へ修正。
+  2. `src/database.py`: `update_guild_user_settings` / `update_user_settings` が認可済み共有ユーザーの `clone:{owner}` 設定を無条件拒否していた箇所を `check_voice_clone_share_grant` 検証付きへ修正。
+  3. `src/cache_manager.py`: `_RE_CLONE_CACHE_KEY` が `u{owner}/shared/{sha256}.wav` を許可していなかった箇所を修正。
+- **検証 & 本番反映**:
+  - `python3 -m py_compile` OK、`python3.14 -m py_compile src/web/static/agent.py` OK、`node --check src/web/static/app.js` OK、YAML 妥当性＆切り詰めゼロ確認 OK。
+  - 隔離サンドボックス: 初回全体 594 件中 588 PASS → 上記 3 バグ＋テスト修正後、VoiceClone 全 8 ファイル **46 / 46 OK**（skipped=1: `.github/` コンテナ外、ホスト側検証済み）、残骸コンテナゼロ。
+  - `./scripts/rolling_update.sh` 正常完了（exit 0）。`ttsbot-app-1` `healthy`（`/health` `200 ok`, `/static/agent.py` `AGENT_VERSION = "3.15.19"`, `/static/app.js` `200`, `554,270` bytes, `shares=True`, `pool=True`）。

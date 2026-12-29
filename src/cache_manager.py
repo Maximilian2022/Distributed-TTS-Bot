@@ -7,6 +7,7 @@ import array
 import shutil
 import struct
 import hashlib
+import re
 import uuid
 import asyncio
 import logging
@@ -17,8 +18,15 @@ from typing import Optional, List, Tuple, Dict, Any, Union
 from src.utils.text_cleaner import TextCleaner
 from src.utils.async_task import safe_create_task
 from src.utils.security import sanitize_filename, validate_safe_path
+from src.utils.voice_clone_crypto import (
+    CLONE_PROVIDER,
+    is_clone_speaker_id,
+    parse_clone_owner_id,
+)
 
 logger = logging.getLogger(__name__)
+
+_RE_CLONE_CACHE_KEY = re.compile(r"^u([1-9][0-9]{0,20})/((?:shared/)?[0-9a-fA-F]{64}\.wav)$")
 
 # 前回の整合性検査の時刻を残すファイル (キャッシュと同じ場所に置き、キャッシュごと消えたら全件検査に戻す)
 INTEGRITY_STATE_FILENAME = ".integrity_scan.json"
@@ -227,7 +235,10 @@ class CacheManager:
         target_size_bytes: int = int(8.5 * 1024 * 1024 * 1024),   # 8.5GB
         voicevox_cache_dir: Optional[str] = None,
         voicevox_max_size_bytes: int = 20 * 1024 * 1024 * 1024,  # 20GB (VOICEVOX)
-        voicevox_target_size_bytes: int = int(17 * 1024 * 1024 * 1024) # 17GB
+        voicevox_target_size_bytes: int = int(17 * 1024 * 1024 * 1024), # 17GB
+        clone_cache_dir: Optional[str] = None,
+        clone_max_size_bytes: int = 1 * 1024 * 1024 * 1024,      # 1GB (本人限定ボイスクローン)
+        clone_target_size_bytes: int = int(0.85 * 1024 * 1024 * 1024),
     ):
         self.cache_dir = Path(cache_dir)
         self.max_size_bytes = max_size_bytes
@@ -237,9 +248,14 @@ class CacheManager:
         self.voicevox_max_size_bytes = voicevox_max_size_bytes
         self.voicevox_target_size_bytes = voicevox_target_size_bytes
 
+        self.clone_cache_dir = Path(clone_cache_dir) if clone_cache_dir else (self.cache_dir.parent / "cache_voice_clone")
+        self.clone_max_size_bytes = clone_max_size_bytes
+        self.clone_target_size_bytes = clone_target_size_bytes
+
         self._lock = asyncio.Lock()
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.voicevox_cache_dir.mkdir(parents=True, exist_ok=True)
+        self.clone_cache_dir.mkdir(parents=True, exist_ok=True)
         self.db: Any = None
         self._last_enforce_time: Dict[str, float] = {}
         self._save_counter: Dict[str, int] = {}
@@ -287,10 +303,17 @@ class CacheManager:
         self.db = database
 
     LOCAL_PROVIDERS = {"voicevox", "sharevox", "coeiroink", "openjtalk"}
+    CLONE_PROVIDERS = {CLONE_PROVIDER}
+
+    @classmethod
+    def is_clone_provider(cls, provider: Any) -> bool:
+        return str(provider or "").lower() in cls.CLONE_PROVIDERS
 
     def get_cache_dir(self, provider: str = "azure") -> Path:
-        """プロバイダーに応じたキャッシュディレクトリを返却 (ローカル系は20GBボリュームに集約)"""
+        """プロバイダーに応じたキャッシュディレクトリを返却 (クローン系は完全分離、ローカル系は20GBボリュームに集約)"""
         p = str(provider).lower()
+        if p in self.CLONE_PROVIDERS:
+            return self.clone_cache_dir
         if p in self.LOCAL_PROVIDERS or p.startswith("vv_"):
             return self.voicevox_cache_dir
         return self.cache_dir
@@ -333,6 +356,18 @@ class CacheManager:
             return self.get_total_cache_size(self.cache_dir) + self.get_total_cache_size(self.voicevox_cache_dir)
 
     def get_file_path(self, cache_key: str, provider: str = "azure") -> Path:
+        if self.is_clone_provider(provider):
+            if not isinstance(cache_key, str) or "\\" in cache_key or "\x00" in cache_key:
+                raise ValueError("Invalid voice clone cache key")
+            m = _RE_CLONE_CACHE_KEY.match(cache_key)
+            if not m:
+                raise ValueError("Invalid voice clone cache key format")
+            uid_part, fname = f"u{m.group(1)}", m.group(2)
+            clone_root = self.clone_cache_dir.resolve()
+            resolved = (clone_root / uid_part / fname).resolve()
+            if not str(resolved).startswith(str(clone_root) + os.sep):
+                raise ValueError("Voice clone cache path escapes clone_cache_dir")
+            return resolved
         return self.get_cache_dir(provider) / cache_key
 
     @staticmethod
@@ -341,12 +376,15 @@ class CacheManager:
         pitch: str,
         speed: float,
         text: str,
-        user_id: Optional[int] = None
+        user_id: Optional[int] = None,
+        clone_epoch: Optional[int] = None,
+        clone_share_epoch: Optional[int] = None,
+        is_shared_clone: bool = False,
     ) -> str:
         """
         声質・量子化ピッチ・量子化速度・正規化テキストからSHA-256ハッシュファイル名を生成。
-        同一ボイス設定であればユーザー間でキャッシュを全体共有し、ヒット率を最大化する。
-        文末記号（！・ー・w等）のブレを吸収して同一キーに集約。
+        通常ボイスはユーザー間でキャッシュを全体共有するが、`clone:{owner_id}` は本人専用ディレクトリ
+        (`u{owner_id}/{hash}.wav`) に完全隔離し、別ユーザーID指定時は PermissionError を送出する。
         """
         actual_speaker = str(speaker_id)
         actual_pitch = str(pitch)
@@ -359,17 +397,50 @@ class CacheManager:
         norm_pitch = normalize_pitch(actual_pitch)
         norm_speed = normalize_speed(actual_speed)
         norm_text = TextCleaner.normalize_cache_key_text(actual_text)
+
+        if is_clone_speaker_id(actual_speaker):
+            owner_id = parse_clone_owner_id(actual_speaker)
+            if owner_id is None:
+                raise PermissionError("Invalid clone speaker_id format")
+            if user_id is None or isinstance(user_id, bool):
+                raise PermissionError("Voice clone cache key requires matching user_id")
+            try:
+                req_uid = int(user_id)
+            except (TypeError, ValueError) as e:
+                raise PermissionError("Invalid user_id for voice clone cache key") from e
+            if req_uid != owner_id:
+                if not is_shared_clone or clone_share_epoch is None:
+                    raise PermissionError("Cannot generate voice clone cache key for another user")
+                ep_part = f":e{int(clone_epoch)}" if clone_epoch is not None else ""
+                raw = f"clone:{owner_id}{ep_part}:s{int(clone_share_epoch)}:r{req_uid}:{norm_pitch}:{norm_speed}:{norm_text}"
+                digest = hashlib.sha256(raw.encode("utf-8")).hexdigest() + ".wav"
+                return f"u{owner_id}/shared/{digest}"
+            if clone_epoch is not None:
+                raw = f"clone:{owner_id}:e{int(clone_epoch)}:{norm_pitch}:{norm_speed}:{norm_text}"
+            else:
+                raw = f"clone:{owner_id}:{norm_pitch}:{norm_speed}:{norm_text}"
+            digest = hashlib.sha256(raw.encode("utf-8")).hexdigest() + ".wav"
+            return f"u{owner_id}/{digest}"
+
         raw = f"{actual_speaker}:{norm_pitch}:{norm_speed}:{norm_text}"
         return hashlib.sha256(raw.encode("utf-8")).hexdigest() + ".wav"
 
     async def _get_disk_file(self, cache_key: str, provider: str = "azure") -> Optional[Path]:
         """ディスク上のキャッシュファイルを検索・検証し、Pathを返却 (L1チェックなし)"""
+        is_clone = self.is_clone_provider(provider)
+
         def _find_and_stat() -> Tuple[Optional[Path], Optional[os.stat_result]]:
-            p = self.get_file_path(cache_key, provider)
+            try:
+                p = self.get_file_path(cache_key, provider)
+            except ValueError:
+                return None, None
             try:
                 return p, p.stat()
             except OSError:
                 pass
+            # ボイスクローンは他キャッシュ領域との横断探索を絶対に禁止
+            if is_clone:
+                return None, None
             alt_dir = self.cache_dir if self.get_cache_dir(provider) == self.voicevox_cache_dir else self.voicevox_cache_dir
             alt_p = alt_dir / cache_key
             try:
@@ -385,14 +456,15 @@ class CacheManager:
             if stat.st_size <= 44:
                 logger.warning(f"Corrupted cache file detected during get ({stat.st_size} bytes): {file_path.name}. Auto-removing.")
                 await asyncio.to_thread(file_path.unlink, True)
-                self._invalidate_l1(cache_key)
-                if self.db:
-                    safe_create_task(self.db.delete_cache_metadata(cache_key), name="delete_cache_metadata_corrupted")
+                if not is_clone:
+                    self._invalidate_l1(cache_key)
+                    if self.db:
+                        safe_create_task(self.db.delete_cache_metadata(cache_key), name="delete_cache_metadata_corrupted")
                 return None
 
             await asyncio.to_thread(os.utime, file_path, None)
             logger.debug(f"Cache hit ({provider}): {cache_key} (mtime updated)")
-            if self.db:
+            if self.db and not is_clone:
                 safe_create_task(
                     self.db.record_cache_metadata_hit(cache_key) if hasattr(self.db, "record_cache_metadata_hit") else self.db.record_cache_hit(cache_key),
                     name="record_cache_hit"
@@ -424,8 +496,11 @@ class CacheManager:
         """
         キャッシュが存在するか確認。
         システムコールを単一の stat() に集約し、スレッドプールへのディスパッチ負荷を最小化。
-        L1 キャッシュに存在する場合はディスクI/Oを行わずに即時パスを返却。
+        L1 キャッシュに存在する場合はディスクI/Oを行わずに即時パスを返却 (クローン音声は L1 対象外)。
         """
+        if self.is_clone_provider(provider):
+            return await self._get_disk_file(cache_key, provider)
+
         l1_entry = self._get_l1(cache_key)
         if l1_entry is not None:
             _, _, file_path = l1_entry
@@ -441,6 +516,20 @@ class CacheManager:
 
     async def exists(self, cache_key: str, provider: str = "azure") -> bool:
         """有効なキャッシュがあるかだけを調べる (利用回数・最終利用時刻は更新しない)"""
+        if self.is_clone_provider(provider):
+            try:
+                clone_path = self.get_file_path(cache_key, provider)
+            except ValueError:
+                return False
+
+            def _check_clone() -> bool:
+                try:
+                    return clone_path.stat().st_size > 44
+                except OSError:
+                    return False
+
+            return await asyncio.to_thread(_check_clone)
+
         if self._get_l1(cache_key) is not None:
             return True
         paths = [self.get_file_path(cache_key, provider)]
@@ -458,17 +547,19 @@ class CacheManager:
         return await asyncio.to_thread(_check)
 
     async def get_bytes(self, cache_key: str, provider: str = "azure") -> Optional[bytes]:
-        """キャッシュが存在すればバイト列を高速返却（L1メモリキャッシュ優先、L1ミス時は直接ディスク探索）"""
-        l1_entry = self._get_l1(cache_key)
-        if l1_entry is not None:
-            _, audio_bytes, file_path = l1_entry
-            self._touch_l1_utime_debounced(cache_key, file_path)
-            if self.db:
-                safe_create_task(
-                    self.db.record_cache_metadata_hit(cache_key) if hasattr(self.db, "record_cache_metadata_hit") else self.db.record_cache_hit(cache_key),
-                    name="record_cache_hit"
-                )
-            return audio_bytes
+        """キャッシュが存在すればバイト列を高速返却（L1メモリキャッシュ優先、クローン音声はL1非搭載）"""
+        is_clone = self.is_clone_provider(provider)
+        if not is_clone:
+            l1_entry = self._get_l1(cache_key)
+            if l1_entry is not None:
+                _, audio_bytes, file_path = l1_entry
+                self._touch_l1_utime_debounced(cache_key, file_path)
+                if self.db:
+                    safe_create_task(
+                        self.db.record_cache_metadata_hit(cache_key) if hasattr(self.db, "record_cache_metadata_hit") else self.db.record_cache_hit(cache_key),
+                        name="record_cache_hit"
+                    )
+                return audio_bytes
 
         # L1 ミス時: get() を呼ぶと再度 L1 をチェックしてしまうため、直接 _get_disk_file() を呼び出し (A-3)
         file_path = await self._get_disk_file(cache_key, provider)
@@ -483,12 +574,14 @@ class CacheManager:
                 if not is_valid:
                     logger.warning(f"Invalid cached audio detected for {cache_key}: {reason}. Auto-removing.")
                     await asyncio.to_thread(file_path.unlink, True)
-                    self._invalidate_l1(cache_key)
-                    if self.db:
-                        safe_create_task(self.db.delete_cache_metadata(cache_key), name="delete_cache_metadata_invalid")
+                    if not is_clone:
+                        self._invalidate_l1(cache_key)
+                        if self.db:
+                            safe_create_task(self.db.delete_cache_metadata(cache_key), name="delete_cache_metadata_invalid")
                     return None
-                # L1 に登録
-                self._put_l1(cache_key, provider, content, file_path)
+                # クローン音声は L1 メモリキャッシュへ絶対に載せない
+                if not is_clone:
+                    self._put_l1(cache_key, provider, content, file_path)
                 return content
             except OSError as e:
                 logger.warning(f"Failed to read cache bytes for {cache_key}: {e}")
@@ -509,6 +602,7 @@ class CacheManager:
         音声バイナリの破損・無音を保存前にバリデーションし、問題なければキャッシュに保存。
         メタデータ（発言内容、話者名、パーツ種別、再生時間）も自動記録。
         """
+        is_clone = self.is_clone_provider(provider)
         file_path = self.get_file_path(cache_key, provider)
 
         def _validate_and_write() -> Tuple[bytes, bool, str, float]:
@@ -516,7 +610,9 @@ class CacheManager:
             ok, rsn = validate_wav_bytes(fixed)
             if not ok:
                 return fixed, False, rsn, 0.0
-            dur = get_wav_duration(fixed) if (self.db and text) else 0.0
+            dur = get_wav_duration(fixed) if (self.db and text and not is_clone) else 0.0
+            if is_clone:
+                file_path.parent.mkdir(parents=True, exist_ok=True)
             if file_path.exists():
                 try:
                     os.utime(file_path, None)
@@ -529,6 +625,11 @@ class CacheManager:
             try:
                 with open(temp_path, "wb") as f:
                     f.write(fixed)
+                if is_clone:
+                    try:
+                        os.chmod(temp_path, 0o600)
+                    except OSError:
+                        pass
                 temp_path.replace(file_path)
                 os.utime(file_path, None)
             except FileNotFoundError:
@@ -547,12 +648,14 @@ class CacheManager:
             logger.error(f"Refusing to save corrupted or silent audio ({provider}): {cache_key} - {reason}")
             raise ValueError(f"Corrupted or silent audio data: {reason}")
 
-        self._put_l1(cache_key, provider, audio_data, file_path)
-        self._last_utime_map[cache_key] = time.time()
+        # ボイスクローン音声は L1 メモリキャッシュおよび cache_metadata DB に一切登録しない
+        if not is_clone:
+            self._put_l1(cache_key, provider, audio_data, file_path)
+            self._last_utime_map[cache_key] = time.time()
         logger.info(f"Saved new cache ({provider}): {cache_key} ({len(audio_data)} bytes)")
 
-        # メタデータをDBに非同期記録 (PERF-3: 音声返却をブロックせず即応)
-        if self.db and text:
+        # メタデータをDBに非同期記録 (PERF-3: 音声返却をブロックせず即応 / クローン音声は記録禁止)
+        if self.db and text and not is_clone:
             async def _bg_record():
                 try:
                     await self.db.record_cache_saved(
@@ -571,7 +674,12 @@ class CacheManager:
 
         # 容量チェックとLRUクリーンアップ (デバウンス制御: 最低間隔60秒 または 25回保存ごと)
         now = time.time()
-        cat = "local" if (str(provider).lower() in self.LOCAL_PROVIDERS or str(provider).lower().startswith("vv_")) else "cloud"
+        if is_clone:
+            cat = "clone"
+        elif str(provider).lower() in self.LOCAL_PROVIDERS or str(provider).lower().startswith("vv_"):
+            cat = "local"
+        else:
+            cat = "cloud"
         self._save_counter[cat] = self._save_counter.get(cat, 0) + 1
         last_t = self._last_enforce_time.get(cat, 0.0)
         if (now - last_t >= 60.0) or (self._save_counter[cat] >= 25):
@@ -587,7 +695,15 @@ class CacheManager:
         async with self._lock:
             p = str(provider).lower() if provider else ""
             all_deleted_keys: List[str] = []
-            if p in self.LOCAL_PROVIDERS or p.startswith("vv_"):
+            if p in self.CLONE_PROVIDERS:
+                await asyncio.to_thread(
+                    self._cleanup_dir_recursive,
+                    self.clone_cache_dir,
+                    self.clone_max_size_bytes,
+                    self.clone_target_size_bytes,
+                    "VoiceClone",
+                )
+            elif p in self.LOCAL_PROVIDERS or p.startswith("vv_"):
                 res = await asyncio.to_thread(self._cleanup_dir, self.voicevox_cache_dir, self.voicevox_max_size_bytes, self.voicevox_target_size_bytes, "VOICEVOX")
                 if res:
                     all_deleted_keys.extend(res)
@@ -599,6 +715,13 @@ class CacheManager:
                 # 全ディレクトリをクリーンアップ
                 res1 = await asyncio.to_thread(self._cleanup_dir, self.cache_dir, self.max_size_bytes, self.target_size_bytes, "Cloud")
                 res2 = await asyncio.to_thread(self._cleanup_dir, self.voicevox_cache_dir, self.voicevox_max_size_bytes, self.voicevox_target_size_bytes, "VOICEVOX")
+                await asyncio.to_thread(
+                    self._cleanup_dir_recursive,
+                    self.clone_cache_dir,
+                    self.clone_max_size_bytes,
+                    self.clone_target_size_bytes,
+                    "VoiceClone",
+                )
                 if res1:
                     all_deleted_keys.extend(res1)
                 if res2:
@@ -612,6 +735,90 @@ class CacheManager:
             # DBメタデータ側の孤児レコードも非同期メインループから安全に一括削除 (B-4)
             if self.db and all_deleted_keys:
                 safe_create_task(self.db.delete_cache_metadata_batch(all_deleted_keys), name="delete_cache_metadata_lru")
+
+    def _cleanup_dir_recursive(self, directory: Path, max_bytes: int, target_bytes: int, label: str) -> int:
+        """サブディレクトリ隔離型キャッシュ (clone_cache_dir/u{uid}/*.wav) 向け LRU クリーンアップ"""
+        deleted_count = 0
+        try:
+            if not directory.exists():
+                return 0
+            total_size = 0
+            entries: List[Tuple[Path, float, int]] = []
+            for file_path in directory.rglob("*.wav"):
+                if not file_path.is_file() or file_path.is_symlink():
+                    continue
+                try:
+                    st = file_path.stat()
+                    total_size += st.st_size
+                    entries.append((file_path, st.st_mtime, st.st_size))
+                except OSError:
+                    continue
+            eff_max, eff_target = calculate_effective_cache_limits(
+                directory, max_bytes, target_bytes, current_cache_size_bytes=total_size
+            )
+            if total_size <= eff_max:
+                return 0
+            entries.sort(key=lambda x: x[1])
+            for fp, _mtime, sz in entries:
+                if total_size <= eff_target:
+                    break
+                try:
+                    fp.unlink(missing_ok=True)
+                    total_size -= sz
+                    deleted_count += 1
+                except OSError as e:
+                    logger.error(f"Error deleting {label} cache file {fp}: {e}")
+        except Exception as e:
+            logger.exception(f"Unexpected error during {label} recursive cache cleanup: {e}")
+        return deleted_count
+
+    async def purge_user_voice_clone_shared_cache(self, owner_id: int) -> int:
+        """owner の共有キャッシュ (`u{owner_id}/shared/`) のみ一括削除し、本人キャッシュを保護する。"""
+        uid = int(owner_id)
+        if uid <= 0:
+            return 0
+        prefix = f"u{uid}/shared/"
+        removed = 0
+        async with self._lock:
+            for k in [key for key in list(self._l1_cache.keys()) if str(key).startswith(prefix)]:
+                item = self._l1_cache.pop(k, None)
+                if item:
+                    self._l1_current_bytes = max(0, self._l1_current_bytes - len(item[0]))
+                    removed += 1
+        shared_dir = self.clone_cache_dir / f"u{uid}" / "shared"
+        if shared_dir.exists():
+            def _rm_shared() -> int:
+                import shutil
+                cnt = sum(1 for p in shared_dir.rglob("*") if p.is_file())
+                shutil.rmtree(shared_dir, ignore_errors=True)
+                return cnt
+            removed += await asyncio.to_thread(_rm_shared)
+        return removed
+
+    async def purge_clone_user(self, user_id: int) -> int:
+        """指定ユーザーのボイスクローン専用キャッシュディレクトリ (`u{uid}`) を物理完全削除"""
+        if isinstance(user_id, bool):
+            raise ValueError("Invalid user_id")
+        uid = int(user_id)
+        if uid <= 0:
+            raise ValueError("user_id must be a positive integer")
+        clone_root = self.clone_cache_dir.resolve()
+        user_dir = (clone_root / f"u{uid}").resolve()
+        if not str(user_dir).startswith(str(clone_root) + os.sep):
+            raise ValueError("Resolved clone cache path escapes clone_cache_dir")
+
+        async with self._lock:
+            def _purge_user_dir() -> int:
+                if not user_dir.exists():
+                    return 0
+                cnt = sum(1 for p in user_dir.rglob("*.wav") if p.is_file())
+                shutil.rmtree(user_dir, ignore_errors=False)
+                return cnt
+
+            removed = await asyncio.to_thread(_purge_user_dir)
+            if removed > 0:
+                logger.info(f"Purged {removed} voice clone cache file(s) for user {uid}.")
+            return removed
 
     def _cleanup_dir(self, directory: Path, max_bytes: int, target_bytes: int, label: str) -> List[str]:
         deleted_keys: List[str] = []
@@ -697,11 +904,23 @@ class CacheManager:
             if target in ("voicevox", "all"):
                 c = await asyncio.to_thread(_purge_target, self.voicevox_cache_dir)
                 total_count += c
+            if target in ("voice_clone", "all"):
+                def _purge_clone_all() -> int:
+                    if not self.clone_cache_dir.exists():
+                        return 0
+                    cnt = 0
+                    for entry in self.clone_cache_dir.iterdir():
+                        if entry.is_dir() and entry.name.startswith("u"):
+                            cnt += sum(1 for p in entry.rglob("*.wav") if p.is_file())
+                            shutil.rmtree(entry, ignore_errors=False)
+                    return cnt
+                total_count += await asyncio.to_thread(_purge_clone_all)
 
-            self._l1_cache.clear()
-            self._l1_current_bytes = 0
+            if target in ("cloud", "voicevox", "all"):
+                self._l1_cache.clear()
+                self._l1_current_bytes = 0
 
-            if self.db:
+            if self.db and target in ("cloud", "voicevox", "all"):
                 try:
                     await self.db.purge_cache_metadata(target)
                 except Exception as e:

@@ -85,6 +85,7 @@ const SUBTAB_MAPPING = {
   "bots": { parent: "infrastructure", subtab: "bots" },
   "system": { parent: "infrastructure", subtab: "system" },
   "credentials": { parent: "infrastructure", subtab: "credentials" },
+  "voice-clone": { parent: "infrastructure", subtab: "voice-clone" },
   "infrastructure": { parent: "infrastructure", subtab: "bots" },
   "voice": { parent: "voice", subtab: null },
   "volunteer": { parent: "volunteer", subtab: null },
@@ -109,6 +110,16 @@ function triggerTabDataLoad(activeSubOrTab) {
   }
   if (activeSubOrTab === "credentials") {
     loadCredentials();
+  }
+  if (activeSubOrTab === "voice") {
+    if (typeof loadMyVoiceCloneProgress === "function") loadMyVoiceCloneProgress();
+  } else if (typeof stopMyVoiceCloneProgressPolling === "function") {
+    stopMyVoiceCloneProgressPolling();
+  }
+  if (activeSubOrTab === "voice-clone") {
+    if (typeof loadAdminVoiceCloneOverview === "function") loadAdminVoiceCloneOverview();
+  } else if (typeof stopAdminVoiceClonePolling === "function") {
+    stopAdminVoiceClonePolling();
   }
   if (activeSubOrTab === "system") {
     loadStats(currentGuildId);
@@ -221,7 +232,7 @@ function setupTabs() {
 
       // 権限チェック
       const hasAccess = currentGuildPerms.has_role || currentGuildPerms.is_admin || (window.APP_USER_DATA && window.APP_USER_DATA.is_admin);
-      if ((tabId === "server" || tabId === "infrastructure" || tabId === "config" || tabId === "system" || tabId === "member-voices" || tabId === "webhooks" || tabId === "bots" || tabId === "credentials") && !hasAccess) {
+      if ((tabId === "server" || tabId === "infrastructure" || tabId === "config" || tabId === "system" || tabId === "member-voices" || tabId === "webhooks" || tabId === "bots" || tabId === "credentials" || tabId === "voice-clone") && !hasAccess) {
         showToast("このタブを閲覧する権限がありません（管理者または指定ロールのみ）", "error");
         return;
       }
@@ -403,6 +414,7 @@ function updatePermissionsUI() {
 
   const btnBots = document.getElementById("tab-btn-bots");
   const btnCreds = document.getElementById("tab-btn-credentials");
+  const btnVcAdmin = document.getElementById("tab-btn-voice-clone");
 
   const isSystemAdmin = Boolean(window.APP_USER_DATA && window.APP_USER_DATA.is_admin);
   const hasGuildAccess = Boolean(currentGuildPerms.has_role || currentGuildPerms.is_admin || isSystemAdmin);
@@ -419,6 +431,9 @@ function updatePermissionsUI() {
   }
   if (btnCreds) {
     btnCreds.style.display = isSystemAdmin ? "inline-block" : "none";
+  }
+  if (btnVcAdmin) {
+    btnVcAdmin.style.display = isSystemAdmin ? "inline-block" : "none";
   }
 
   if (btnMemberVoices) {
@@ -729,6 +744,7 @@ function selectVoiceDetail(speakerId, scroll=false) {
 
   // プロバイダーバッジ情報
   const providerColors = {
+    voice_clone: { bg: '#8b5cf6', label: 'マイボイス (合成音声)' },
     voicevox: { bg: '#23a55a', label: 'VOICEVOX' },
     sharevox: { bg: '#f59e0b', label: 'SHAREVOX' },
     coeiroink: { bg: '#ec4899', label: 'COEIROINK' },
@@ -11441,3 +11457,1301 @@ if (document.readyState === "loading") {
 }
 window.loadModalWorkers = loadModalWorkers;
 
+
+// ============================================================
+// 本人限定マイボイスクローン & 管理者通報管理 (DOM APIのみ・XSSゼロ)
+// ============================================================
+(function () {
+  let deleteConfirmArmed = false;
+
+  function makeBtn(label, cls, onClick) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = cls;
+    b.textContent = label;
+    b.addEventListener("click", onClick);
+    return b;
+  }
+
+  function makeBadge(text, bg, color) {
+    const s = document.createElement("span");
+    s.className = "badge";
+    s.textContent = text;
+    s.style.background = bg;
+    s.style.color = color;
+    s.style.fontSize = "11px";
+    return s;
+  }
+
+  const VC_REASON_LABELS = {
+    accepted: "採用",
+    too_short: "短すぎ(<1.5秒)",
+    contaminated: "同時発話(重なり)",
+    too_quiet: "音量不足",
+    clipped: "音割れ",
+    low_voiced_ratio: "無音が多い",
+    low_snr: "環境ノイズ多い",
+    noise_or_se: "ノイズ/SE判定",
+    speaker_mismatch: "話者不一致",
+    sample_limit_reached: "候補上限(12件)",
+    locked_by_other_bot: "他Bot収集中",
+    auto_collect_disabled: "自動収集OFF",
+    embedding_compare_error: "声紋比較エラー",
+    revoked_during_processing: "処理中に撤回",
+    crypto_disabled: "暗号鍵無効",
+    missing_dek: "暗号鍵欠損",
+    no_profile: "未登録",
+  };
+
+  function vcReasonLabel(code) {
+    const k = String(code || "");
+    return VC_REASON_LABELS[k] || k || "不明";
+  }
+
+  function vcFmtTime(unixSec) {
+    const ts = Number(unixSec || 0);
+    if (!ts || ts <= 0) return "-";
+    try {
+      return new Date(ts * 1000).toLocaleTimeString("ja-JP", { hour12: false });
+    } catch (_e) {
+      return "-";
+    }
+  }
+
+  let vcMyProgressTimer = null;
+  let vcMyProgressInFlight = false;
+
+  function stopMyVoiceCloneProgressPolling() {
+    if (vcMyProgressTimer) {
+      clearTimeout(vcMyProgressTimer);
+      vcMyProgressTimer = null;
+    }
+  }
+
+  function scheduleMyVoiceCloneProgressPoll(delayMs) {
+    stopMyVoiceCloneProgressPolling();
+    const voiceTab = document.getElementById("tab-voice");
+    if (!voiceTab || !voiceTab.classList.contains("active")) return;
+    vcMyProgressTimer = setTimeout(() => {
+      vcMyProgressTimer = null;
+      loadMyVoiceCloneProgress();
+    }, delayMs || 5000);
+  }
+
+  function renderMyVoiceCloneProgressPanel(data) {
+    const panel = document.getElementById("vc-clone-progress-panel");
+    if (!panel) return;
+    panel.replaceChildren();
+
+    const wrap = document.createElement("div");
+    wrap.style.border = "1px solid var(--border-color)";
+    wrap.style.borderRadius = "10px";
+    wrap.style.padding = "12px";
+    wrap.style.background = "rgba(255,255,255,0.02)";
+    wrap.style.display = "flex";
+    wrap.style.flexDirection = "column";
+    wrap.style.gap = "10px";
+
+    // Header: Lamp + Start time
+    const head = document.createElement("div");
+    head.style.display = "flex";
+    head.style.flexWrap = "wrap";
+    head.style.justifyContent = "space-between";
+    head.style.alignItems = "center";
+    head.style.gap = "8px";
+
+    const lampColors = {
+      green: { bg: "rgba(46,204,113,0.18)", fg: "#2ecc71", icon: "🟢" },
+      yellow: { bg: "rgba(241,196,15,0.18)", fg: "#f1c40f", icon: "🟡" },
+      red: { bg: "rgba(231,76,60,0.20)", fg: "#e74c3c", icon: "🔴" },
+      gray: { bg: "rgba(149,165,166,0.18)", fg: "#bdc3c7", icon: "⚪" },
+    };
+    const lc = lampColors[data.lamp] || lampColors.gray;
+    const lampBadge = document.createElement("span");
+    lampBadge.className = "badge";
+    lampBadge.style.background = lc.bg;
+    lampBadge.style.color = lc.fg;
+    lampBadge.style.fontSize = "11px";
+    lampBadge.style.fontWeight = "600";
+    lampBadge.textContent = lc.icon + " " + String(data.lamp_text || "-");
+
+    const startedNote = document.createElement("span");
+    startedNote.style.fontSize = "11px";
+    startedNote.style.color = "var(--text-muted)";
+    startedNote.textContent = "集計開始: " + vcFmtTime(data.started_at) + "（Bot起動時刻）";
+
+    head.appendChild(lampBadge);
+    head.appendChild(startedNote);
+    wrap.appendChild(head);
+
+    // 5-step stepper
+    const steps = ["同意", "収集中", "品質確認", "承認待ち", "利用可能"];
+    const curIdx = Math.max(0, Math.min(4, Number(data.stage_index || 0)));
+    const stepper = document.createElement("div");
+    stepper.style.display = "grid";
+    stepper.style.gridTemplateColumns = "repeat(5, minmax(0, 1fr))";
+    stepper.style.gap = "6px";
+    steps.forEach((label, idx) => {
+      const sEl = document.createElement("div");
+      sEl.style.textAlign = "center";
+      sEl.style.fontSize = "11px";
+      sEl.style.padding = "5px 4px";
+      sEl.style.borderRadius = "6px";
+      sEl.style.border = "1px solid var(--border-color)";
+      if (idx < curIdx) {
+        sEl.style.background = "rgba(46,204,113,0.15)";
+        sEl.style.borderColor = "rgba(46,204,113,0.4)";
+        sEl.style.color = "#2ecc71";
+        sEl.textContent = "✓ " + label;
+      } else if (idx === curIdx) {
+        sEl.style.background = "rgba(88,101,242,0.22)";
+        sEl.style.borderColor = "rgba(88,101,242,0.7)";
+        sEl.style.color = "#dbe4ff";
+        sEl.style.fontWeight = "700";
+        sEl.textContent = "● " + label;
+      } else {
+        sEl.style.color = "var(--text-muted)";
+        sEl.textContent = label;
+      }
+      stepper.appendChild(sEl);
+    });
+    wrap.appendChild(stepper);
+
+    // Next action banner
+    if (data.next_action) {
+      const na = document.createElement("div");
+      na.style.fontSize = "12px";
+      na.style.padding = "8px 10px";
+      na.style.borderRadius = "8px";
+      if (data.stage === "pending_approval") {
+        na.style.background = "rgba(46,204,113,0.14)";
+        na.style.border = "1px solid rgba(46,204,113,0.45)";
+        na.style.color = "#d4f7e2";
+        na.style.fontWeight = "600";
+      } else {
+        na.style.background = "rgba(88,101,242,0.10)";
+        na.style.border = "1px solid rgba(88,101,242,0.30)";
+        na.style.color = "var(--text-primary, #e2e8f0)";
+      }
+      na.textContent = "次のステップ: " + String(data.next_action);
+      wrap.appendChild(na);
+    }
+
+    // Progress bars (duration & samples)
+    const m = data.metrics || {};
+    if (data.enabled && m.status && m.status !== "none" && m.status !== "revoked") {
+      const dur = Number(m.total_duration_sec || 0);
+      const tDur = Math.max(1, Number(m.target_total_sec || 5));
+      const cnt = Number(m.sample_count || 0);
+      const tCnt = Math.max(1, Number(m.target_min_samples || 2));
+      const bestQ = Number(m.best_quality_score || 0);
+      const tQ = Number(m.target_min_quality || 0.5);
+
+      const barRow = document.createElement("div");
+      barRow.style.display = "grid";
+      barRow.style.gridTemplateColumns = "repeat(auto-fit, minmax(160px, 1fr))";
+      barRow.style.gap = "8px";
+
+      const makeMeter = (titleText, ratio, labelText) => {
+        const box = document.createElement("div");
+        const top = document.createElement("div");
+        top.style.display = "flex";
+        top.style.justifyContent = "space-between";
+        top.style.fontSize = "11px";
+        top.style.color = "var(--text-muted)";
+        top.style.marginBottom = "3px";
+        const t = document.createElement("span");
+        t.textContent = titleText;
+        const v = document.createElement("span");
+        v.textContent = labelText;
+        top.appendChild(t);
+        top.appendChild(v);
+        const track = document.createElement("div");
+        track.style.height = "6px";
+        track.style.borderRadius = "999px";
+        track.style.background = "rgba(255,255,255,0.08)";
+        track.style.overflow = "hidden";
+        const fill = document.createElement("div");
+        const pct = Math.max(0, Math.min(100, Math.round(ratio * 100)));
+        fill.style.width = String(pct) + "%";
+        fill.style.height = "100%";
+        fill.style.background = pct >= 100 ? "#2ecc71" : "#5865f2";
+        track.appendChild(fill);
+        box.appendChild(top);
+        box.appendChild(track);
+        return box;
+      };
+
+      barRow.appendChild(makeMeter("合計採用秒数", dur / tDur, dur.toFixed(1) + " / " + tDur.toFixed(1) + " 秒"));
+      barRow.appendChild(makeMeter("採用件数", cnt / tCnt, String(cnt) + " / " + String(tCnt) + " 件（上限" + String(m.max_samples || 12) + "）"));
+      barRow.appendChild(makeMeter("最良品質スコア", bestQ / Math.max(0.01, tQ), bestQ.toFixed(2) + " / " + tQ.toFixed(2)));
+      wrap.appendChild(barRow);
+    }
+
+    // Diagnostics checklist chips
+    const diags = Array.isArray(data.diagnostics) ? data.diagnostics : [];
+    if (diags.length > 0) {
+      const diagWrap = document.createElement("div");
+      diagWrap.style.display = "flex";
+      diagWrap.style.flexWrap = "wrap";
+      diagWrap.style.gap = "6px";
+      diags.forEach((d) => {
+        const chip = document.createElement("span");
+        chip.style.fontSize = "11px";
+        chip.style.padding = "3px 8px";
+        chip.style.borderRadius = "999px";
+        chip.style.border = "1px solid " + (d.ok ? "rgba(46,204,113,0.4)" : "rgba(241,196,15,0.4)");
+        chip.style.background = d.ok ? "rgba(46,204,113,0.10)" : "rgba(241,196,15,0.08)";
+        chip.style.color = d.ok ? "#7ef2ad" : "#f7dc6f";
+        chip.textContent = (d.ok ? "✓ " : "△ ") + String(d.label || "") + ": " + String(d.detail || "");
+        diagWrap.appendChild(chip);
+      });
+      wrap.appendChild(diagWrap);
+    }
+
+    // Reason counts chips
+    const rc = m.reason_counts || {};
+    const rcEntries = Object.entries(rc).sort((a, b) => Number(b[1]) - Number(a[1]));
+    if (rcEntries.length > 0) {
+      const rcRow = document.createElement("div");
+      rcRow.style.display = "flex";
+      rcRow.style.flexWrap = "wrap";
+      rcRow.style.alignItems = "center";
+      rcRow.style.gap = "6px";
+      const rcTitle = document.createElement("span");
+      rcTitle.style.fontSize = "11px";
+      rcTitle.style.color = "var(--text-muted)";
+      rcTitle.textContent = "判定内訳:";
+      rcRow.appendChild(rcTitle);
+      rcEntries.forEach(([code, count]) => {
+        const chip = document.createElement("span");
+        chip.style.fontSize = "11px";
+        chip.style.padding = "2px 7px";
+        chip.style.borderRadius = "6px";
+        chip.style.border = "1px solid var(--border-color)";
+        chip.style.color = code === "accepted" ? "#2ecc71" : "var(--text-muted)";
+        chip.textContent = vcReasonLabel(code) + " " + String(count);
+        rcRow.appendChild(chip);
+      });
+      wrap.appendChild(rcRow);
+    }
+
+    // Recent events collapsible
+    const evs = Array.isArray(data.recent_events) ? data.recent_events : [];
+    if (evs.length > 0) {
+      const det = document.createElement("details");
+      const sum = document.createElement("summary");
+      sum.style.fontSize = "11px";
+      sum.style.color = "var(--text-muted)";
+      sum.style.cursor = "pointer";
+      sum.textContent = "直近の判定履歴（最新 " + String(Math.min(8, evs.length)) + " 件 / 発話本文・音声は非記録）";
+      det.appendChild(sum);
+      const evList = document.createElement("div");
+      evList.style.marginTop = "6px";
+      evList.style.display = "flex";
+      evList.style.flexDirection = "column";
+      evList.style.gap = "4px";
+      evs.slice(0, 8).forEach((ev) => {
+        const row = document.createElement("div");
+        row.style.fontSize = "11px";
+        row.style.color = ev.accepted ? "#7ef2ad" : "var(--text-muted)";
+        const qTxt = ev.quality_score != null ? " / 品質" + Number(ev.quality_score).toFixed(2) : "";
+        const simTxt = ev.similarity_bucket ? " / 一致度:" + String(ev.similarity_bucket) : "";
+        row.textContent =
+          "[" + vcFmtTime(ev.ts) + "] " +
+          (ev.accepted ? "✓ 採用" : "× " + vcReasonLabel(ev.reason)) +
+          " (" + Number(ev.duration_sec || 0).toFixed(1) + "s" + qTxt + simTxt + ")";
+        evList.appendChild(row);
+      });
+      det.appendChild(evList);
+      wrap.appendChild(det);
+    }
+
+    panel.appendChild(wrap);
+  }
+
+  async function loadMyVoiceCloneProgress() {
+    const panel = document.getElementById("vc-clone-progress-panel");
+    if (!panel || vcMyProgressInFlight) return;
+    vcMyProgressInFlight = true;
+    try {
+      const r = await fetch("/api/me/voice_clone/progress", { credentials: "same-origin" });
+      if (!r.ok) {
+        stopMyVoiceCloneProgressPolling();
+        return;
+      }
+      const data = await r.json();
+      renderMyVoiceCloneProgressPanel(data);
+      if (data.enabled && (data.stage === "collecting" || data.stage === "pending_approval")) {
+        scheduleMyVoiceCloneProgressPoll(5000);
+      } else {
+        stopMyVoiceCloneProgressPolling();
+      }
+    } catch (_e) {
+      stopMyVoiceCloneProgressPolling();
+    } finally {
+      vcMyProgressInFlight = false;
+    }
+  }
+
+  async function loadMyVoiceCloneShares() {
+    const panel = document.getElementById("vc-clone-share-panel");
+    if (!panel) return;
+    panel.replaceChildren();
+    if (!currentGuildId) {
+      const msg = document.createElement("div");
+      msg.style.fontSize = "11px";
+      msg.style.color = "var(--text-muted)";
+      msg.textContent = "共有許可設定は対象サーバー選択後に表示されます（既定は本人限定）。";
+      panel.appendChild(msg);
+      return;
+    }
+    try {
+      const r = await fetch("/api/me/voice_clone/shares?guild_id=" + encodeURIComponent(String(currentGuildId)), { credentials: "same-origin" });
+      if (!r.ok) return;
+      const data = await r.json();
+      const wrap = document.createElement("div");
+      wrap.style.border = "1px solid var(--border-color)";
+      wrap.style.borderRadius = "10px";
+      wrap.style.padding = "12px";
+      wrap.style.display = "flex";
+      wrap.style.flexDirection = "column";
+      wrap.style.gap = "8px";
+
+      const title = document.createElement("div");
+      title.style.fontWeight = "600";
+      title.style.fontSize = "12px";
+      title.textContent = "🤝 他メンバーへの共有許可 & ☁️ クラウド推論設定（既定 OFF = 本人限定）";
+      wrap.appendChild(title);
+
+      const pol = data.guild_policy || {};
+      const modeRow = document.createElement("div");
+      modeRow.style.display = "flex";
+      modeRow.style.flexWrap = "wrap";
+      modeRow.style.gap = "8px";
+      modeRow.style.alignItems = "center";
+
+      const modeSel = document.createElement("select");
+      modeSel.className = "form-input";
+      modeSel.style.width = "auto";
+      modeSel.style.fontSize = "12px";
+      modeSel.style.padding = "4px 8px";
+      [
+        ["private", "本人のみ（既定）", true],
+        ["guild_allowlist", "指定ユーザーに許可" + (pol.allowlist_enabled === false ? "（管理者禁止中）" : ""), pol.allowlist_enabled !== false],
+        ["guild_all", "サーバー全員に許可" + (pol.guild_all_enabled ? "" : "（管理者許可が必要）"), Boolean(pol.guild_all_enabled)],
+      ].forEach(([val, lbl, enabledOpt]) => {
+        const opt = document.createElement("option");
+        opt.value = val;
+        opt.textContent = lbl;
+        opt.disabled = !enabledOpt;
+        if ((data.share_mode || "private") === val) opt.selected = true;
+        modeSel.appendChild(opt);
+      });
+
+      const idInput = document.createElement("input");
+      idInput.type = "text";
+      idInput.className = "form-input";
+      idInput.placeholder = "許可ユーザーID（カンマ区切り）";
+      idInput.style.width = "220px";
+      idInput.style.fontSize = "12px";
+      idInput.style.padding = "4px 8px";
+      const existingIds = (data.shares || []).map((s) => String(s.grantee_user_id)).filter((x) => x !== "0");
+      idInput.value = existingIds.join(",");
+
+      const consentLbl = document.createElement("label");
+      consentLbl.style.display = "flex";
+      consentLbl.style.alignItems = "center";
+      consentLbl.style.gap = "4px";
+      consentLbl.style.fontSize = "11px";
+      const consentChk = document.createElement("input");
+      consentChk.type = "checkbox";
+      consentLbl.appendChild(consentChk);
+      const consentTxt = document.createElement("span");
+      consentTxt.textContent = "共有の追加同意（発言者名は既定話者で明示されます）";
+      consentLbl.appendChild(consentTxt);
+
+      modeRow.appendChild(modeSel);
+      modeRow.appendChild(idInput);
+      modeRow.appendChild(makeBtn("共有設定を保存", "btn btn-secondary btn-sm", async () => {
+        const res = await fetch("/api/me/voice_clone/shares", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            guild_id: String(currentGuildId),
+            mode: modeSel.value,
+            grantee_ids: idInput.value.trim(),
+            share_consent_accepted: modeSel.value === "private" ? true : consentChk.checked,
+          }),
+        });
+        const body = await res.json().catch(() => ({}));
+        if (res.ok) {
+          showToast("共有設定を保存しました", "success");
+          loadMyVoiceCloneShares();
+        } else {
+          showToast(body.error || "共有設定の保存に失敗しました", "error");
+        }
+      }));
+      wrap.appendChild(modeRow);
+      wrap.appendChild(consentLbl);
+
+      const cloudRow = document.createElement("div");
+      cloudRow.style.display = "flex";
+      cloudRow.style.alignItems = "center";
+      cloudRow.style.gap = "8px";
+      cloudRow.style.fontSize = "11px";
+      const cloudBadge = document.createElement("span");
+      cloudBadge.textContent = "クラウド推論(Modal・管理者専用App): " + (data.cloud_inference_allowed ? "許可中" : "OFF（自宅LANのみ）");
+      cloudRow.appendChild(cloudBadge);
+      cloudRow.appendChild(makeBtn(data.cloud_inference_allowed ? "クラウド推論をOFF" : "クラウド推論を許可", "btn btn-secondary btn-sm", async () => {
+        const cr = await fetch("/api/me/voice_clone/cloud_consent", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ allowed: !data.cloud_inference_allowed }),
+        });
+        if (cr.ok) {
+          showToast("クラウド推論同意を更新しました", "success");
+          loadMyVoiceCloneShares();
+        }
+      }));
+      wrap.appendChild(cloudRow);
+
+      const shares = Array.isArray(data.shares) ? data.shares : [];
+      if (shares.length > 0) {
+        const sList = document.createElement("div");
+        sList.style.display = "flex";
+        sList.style.flexWrap = "wrap";
+        sList.style.gap = "6px";
+        shares.forEach((sh) => {
+          const gLbl = String(sh.grantee_user_id) === "0" ? "サーバー全員" : "ID:" + String(sh.grantee_user_id);
+          sList.appendChild(makeBtn("取消: " + gLbl, "btn btn-danger btn-sm", async () => {
+            const dr = await fetch(
+              "/api/me/voice_clone/shares/" + encodeURIComponent(String(sh.guild_id)) + "/" + encodeURIComponent(String(sh.grantee_user_id)),
+              { method: "DELETE", credentials: "same-origin" }
+            );
+            if (dr.ok) {
+              showToast(gLbl + " の共有を即時取り消しました", "success");
+              loadMyVoiceCloneShares();
+            }
+          }));
+        });
+        wrap.appendChild(sList);
+      }
+
+      const audits = Array.isArray(data.audit) ? data.audit : [];
+      if (audits.length > 0) {
+        const aTxt = document.createElement("div");
+        aTxt.style.fontSize = "11px";
+        aTxt.style.color = "var(--text-muted)";
+        aTxt.textContent = "利用履歴（本文非記録）: " + audits.slice(0, 5).map((a) => String(a.day) + " ID:" + String(a.grantee_user_id) + " " + String(a.count) + "回").join(" / ");
+        wrap.appendChild(aTxt);
+      }
+
+      panel.appendChild(wrap);
+    } catch (_e) {
+      // ignore
+    }
+  }
+
+  function renderAdminPoolStatus(pool) {
+    const box = document.getElementById("vc-admin-pool-status");
+    if (!box) return;
+    box.replaceChildren();
+    const wrap = document.createElement("div");
+    wrap.style.border = "1px solid var(--border-color)";
+    wrap.style.borderRadius = "8px";
+    wrap.style.padding = "10px 12px";
+    wrap.style.fontSize = "12px";
+    wrap.style.display = "flex";
+    wrap.style.flexDirection = "column";
+    wrap.style.gap = "6px";
+
+    const head = document.createElement("div");
+    head.style.display = "flex";
+    head.style.justifyContent = "space-between";
+    head.style.alignItems = "center";
+    head.style.flexWrap = "wrap";
+    head.style.gap = "8px";
+    const t = document.createElement("span");
+    t.style.fontWeight = "600";
+    t.textContent = "🌐 分散推論プール（登録エンジン " + String((pool || []).length) + " 台）";
+    head.appendChild(t);
+    head.appendChild(makeBtn("🚨 全共有を緊急停止", "btn btn-danger btn-sm", async () => {
+      const r = await fetch("/api/admin/voice_clone/emergency_stop_sharing", { method: "POST", credentials: "same-origin" });
+      if (r.ok) {
+        showToast("全共有を即時解除し、他者の設定をリセットしました", "success");
+        loadAdminVoiceCloneOverview();
+      }
+    }));
+    wrap.appendChild(head);
+
+    if (!pool || pool.length === 0) {
+      const empty = document.createElement("div");
+      empty.style.fontSize = "11px";
+      empty.style.color = "var(--text-muted)";
+      empty.textContent = "プールに登録済みの推論エンジンはまだありません。";
+      wrap.appendChild(empty);
+    } else {
+      pool.forEach((p) => {
+        const line = document.createElement("div");
+        line.style.fontSize = "11px";
+        line.style.color = p.healthy ? "#7ef2ad" : "var(--text-muted)";
+        line.textContent =
+          "[" + String(p.kind) + "] " + String(p.label || p.node_id) +
+          " | " + (p.running ? "稼働中" : "停止") +
+          " | active=" + String(p.active || 0) +
+          " | EWMA=" + String(Math.round(p.ewma_ms || 0)) + "ms" +
+          (p.image_tag ? " | " + String(p.image_tag) : "");
+        wrap.appendChild(line);
+      });
+    }
+    box.appendChild(wrap);
+  }
+
+  function renderAdminCollectorSummary(collector) {
+    const box = document.getElementById("vc-admin-collector-summary");
+    if (!box) return;
+    box.replaceChildren();
+    if (!collector) return;
+
+    const wrap = document.createElement("div");
+    wrap.style.border = "1px solid var(--border-color)";
+    wrap.style.borderRadius = "8px";
+    wrap.style.padding = "10px 12px";
+    wrap.style.fontSize = "12px";
+    wrap.style.display = "flex";
+    wrap.style.flexDirection = "column";
+    wrap.style.gap = "6px";
+
+    const line = document.createElement("div");
+    line.style.fontWeight = "600";
+    line.textContent =
+      "収集コレクタ稼働状況: 稼働VC " + String(collector.active_guilds || 0) +
+      " / 対象ユーザー " + String(collector.eligible_users_count || 0) +
+      "（集計開始: " + vcFmtTime(collector.started_at) + "・Bot起動時刻）";
+    wrap.appendChild(line);
+
+    const rc = collector.global_reason_counts || {};
+    const entries = Object.entries(rc).sort((a, b) => Number(b[1]) - Number(a[1]));
+    const row = document.createElement("div");
+    row.style.display = "flex";
+    row.style.flexWrap = "wrap";
+    row.style.gap = "6px";
+    if (entries.length === 0) {
+      const none = document.createElement("span");
+      none.style.fontSize = "11px";
+      none.style.color = "var(--text-muted)";
+      none.textContent = "起動後の判定イベントはまだありません。";
+      row.appendChild(none);
+    } else {
+      entries.forEach(([code, cnt]) => {
+        const chip = document.createElement("span");
+        chip.style.fontSize = "11px";
+        chip.style.padding = "2px 7px";
+        chip.style.borderRadius = "6px";
+        chip.style.border = "1px solid var(--border-color)";
+        chip.style.color = code === "accepted" ? "#2ecc71" : "var(--text-muted)";
+        chip.textContent = vcReasonLabel(code) + " " + String(cnt);
+        row.appendChild(chip);
+      });
+    }
+    wrap.appendChild(row);
+    box.appendChild(wrap);
+  }
+
+  async function loadMyVoiceClone() {
+    const card = document.getElementById("my-voice-clone-card");
+    const badge = document.getElementById("vc-clone-status-badge");
+    const summary = document.getElementById("vc-clone-summary-text");
+    const actions = document.getElementById("vc-clone-actions");
+    const list = document.getElementById("vc-clone-candidates-list");
+    if (!card || !badge || !summary || !actions || !list) return;
+
+    try {
+      const resp = await fetch("/api/me/voice_clone", { credentials: "same-origin" });
+      if (!resp.ok) {
+        badge.textContent = "未ログイン";
+        actions.replaceChildren();
+        list.replaceChildren();
+        return;
+      }
+      const data = await resp.json();
+      actions.replaceChildren();
+      list.replaceChildren();
+
+      if (!data.enabled) {
+        badge.textContent = "無効";
+        badge.style.background = "rgba(149,165,166,0.25)";
+        badge.style.color = "#bdc3c7";
+        summary.textContent = "管理者が VOICE_CLONE_DATA_KEY を設定すると利用できます（現在は安全のため無効）。";
+        return;
+      }
+
+      const prof = data.profile || {};
+      const st = prof.status || "none";
+      const labelMap = {
+        none: "未登録",
+        collecting: "収集中",
+        pending_approval: "承認待ち",
+        active: "有効 (合成音声)",
+        revoked: "削除・撤回済み",
+      };
+      badge.textContent = labelMap[st] || st;
+      badge.style.background = st === "active" ? "rgba(46,204,113,0.25)" : "rgba(88,101,242,0.25)";
+      badge.style.color = st === "active" ? "#2ecc71" : "#99aab5";
+      summary.textContent =
+        "状態: " + (labelMap[st] || st) +
+        " | 候補: " + String((data.samples || []).length) + "件" +
+        " | セッション一致: " + String(prof.session_match_count || 0) +
+        " | 自動収集: " + (prof.auto_collect_enabled ? "ON" : "OFF");
+
+      if (st === "none" || st === "revoked") {
+        actions.appendChild(makeBtn("同意して開始", "btn btn-primary btn-sm", async () => {
+          const r = await fetch("/api/me/voice_clone/consent", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ auto_collect_enabled: true }),
+          });
+          if (r.ok) {
+            showToast("ボイスクローン利用に同意しました", "success");
+          } else {
+            const err = await r.json().catch(() => ({}));
+            showToast(err.error || "同意登録に失敗しました", "error");
+          }
+          loadMyVoiceClone();
+        }));
+      } else {
+        const nextAuto = !prof.auto_collect_enabled;
+        actions.appendChild(makeBtn(nextAuto ? "自動収集をON" : "自動収集をOFF", "btn btn-secondary btn-sm", async () => {
+          const r = await fetch("/api/me/voice_clone/autocollect", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ enabled: nextAuto }),
+          });
+          if (r.ok) {
+            showToast(nextAuto ? "自動収集をONにしました" : "自動収集をOFFにしました", "success");
+          } else {
+            const err = await r.json().catch(() => ({}));
+            showToast(err.error || "更新に失敗しました", "error");
+          }
+          loadMyVoiceClone();
+        }));
+
+        if (st === "active" && prof.user_id) {
+          actions.appendChild(makeBtn("★ このサーバーのデフォルト声に設定", "btn btn-primary btn-sm", async () => {
+            const r = await fetch("/api/me/voice", {
+              method: "POST",
+              credentials: "same-origin",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                speaker_id: "clone:" + String(prof.user_id),
+                pitch: currentVoiceSettings ? (currentVoiceSettings.pitch || "0%") : "0%",
+                speed: currentVoiceSettings ? (currentVoiceSettings.speed || 1.0) : 1.0,
+                volume: currentVoiceSettings ? currentVoiceSettings.volume : 0.8,
+                guild_id: currentGuildId || null,
+              }),
+            });
+            const data = await r.json().catch(() => ({}));
+            if (r.ok) {
+              if (data.voice) {
+                currentVoiceSettings = data.voice;
+                currentSelectedSpeakerId = data.voice.speaker_id;
+              }
+              showToast("このサーバーのデフォルト声をマイボイスに設定しました", "success");
+              if (typeof loadVoices === "function") loadVoices();
+            } else {
+              showToast(data.error || "声質設定に失敗しました", "error");
+            }
+            loadMyVoiceClone();
+          }));
+        }
+
+        if (st === "pending_approval") {
+          actions.appendChild(makeBtn("マイボイスを有効化", "btn btn-primary btn-sm", async () => {
+            const r = await fetch("/api/me/voice_clone/approve", {
+              method: "POST",
+              credentials: "same-origin",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ use_now: true, guild_id: currentGuildId || null }),
+            });
+            const data = await r.json().catch(() => ({}));
+            if (r.ok) {
+              if (data.voice) {
+                currentVoiceSettings = data.voice;
+                currentSelectedSpeakerId = data.voice.speaker_id;
+              }
+              showToast("マイボイス (合成音声) を有効化し、このサーバーの声に設定しました", "success");
+              if (typeof loadVoices === "function") loadVoices();
+            } else {
+              showToast(data.error || "有効化に失敗しました", "error");
+            }
+            loadMyVoiceClone();
+          }));
+        }
+
+        const delLabel = deleteConfirmArmed ? "本当に全削除する（再クリック）" : "同意撤回・全削除";
+        actions.appendChild(makeBtn(delLabel, "btn btn-danger btn-sm", async () => {
+          if (!deleteConfirmArmed) {
+            deleteConfirmArmed = true;
+            showToast("確認のためもう一度「本当に全削除する」を押してください", "info");
+            loadMyVoiceClone();
+            return;
+          }
+          deleteConfirmArmed = false;
+          const r = await fetch("/api/me/voice_clone", {
+            method: "DELETE",
+            credentials: "same-origin",
+          });
+          if (r.ok) {
+            showToast("全ボイスクローンデータを即時完全削除しました", "success");
+            if (typeof loadVoices === "function") loadVoices();
+          } else {
+            const err = await r.json().catch(() => ({}));
+            showToast(err.error || "削除に失敗しました", "error");
+          }
+          loadMyVoiceClone();
+        }));
+      }
+
+      const samples = Array.isArray(data.samples) ? data.samples : [];
+      samples.forEach((s) => {
+        const row = document.createElement("div");
+        row.style.display = "flex";
+        row.style.flexWrap = "wrap";
+        row.style.alignItems = "center";
+        row.style.justifyContent = "space-between";
+        row.style.gap = "8px";
+        row.style.padding = "8px 10px";
+        row.style.borderRadius = "8px";
+        row.style.border = "1px solid var(--border-color)";
+
+        const info = document.createElement("div");
+        info.style.fontSize = "12px";
+        info.textContent =
+          "ID #" + String(s.id) +
+          " (" + String(s.source_type || "-") + ") " +
+          String(Number(s.duration_sec || 0).toFixed(1)) + "s | 品質: " +
+          String(s.quality_score ?? "-") + " | 類似度: " +
+          String(s.ecapa_similarity ?? "-");
+
+        const right = document.createElement("div");
+        right.style.display = "flex";
+        right.style.alignItems = "center";
+        right.style.gap = "8px";
+
+        const audio = document.createElement("audio");
+        audio.controls = true;
+        audio.preload = "none";
+        audio.src = "/api/me/voice_clone/sample/" + encodeURIComponent(String(s.id)) + "/audio";
+        audio.style.height = "30px";
+        right.appendChild(audio);
+
+        right.appendChild(makeBtn("この候補で承認", "btn btn-secondary btn-sm", async () => {
+          const r = await fetch("/api/me/voice_clone/approve", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ sample_id: s.id, use_now: true, guild_id: currentGuildId || null }),
+          });
+          const data = await r.json().catch(() => ({}));
+          if (r.ok) {
+            if (data.voice) {
+              currentVoiceSettings = data.voice;
+              currentSelectedSpeakerId = data.voice.speaker_id;
+            }
+            showToast("候補 #" + String(s.id) + " を承認し、このサーバーの声に設定しました", "success");
+            if (typeof loadVoices === "function") loadVoices();
+          } else {
+            showToast(data.error || "承認に失敗しました", "error");
+          }
+          loadMyVoiceClone();
+        }));
+
+        row.appendChild(info);
+        row.appendChild(right);
+        list.appendChild(row);
+      });
+      loadMyVoiceCloneProgress();
+      loadMyVoiceCloneShares();
+    } catch (_e) {
+      badge.textContent = "取得エラー";
+    }
+  }
+
+  let vcPollTimer = null;
+  let vcOverviewInFlight = false;
+  let vcForcePollCount = 0;
+  let disableKeyConfirmArmed = false;
+
+  function stopAdminVoiceClonePolling() {
+    if (vcPollTimer) {
+      clearTimeout(vcPollTimer);
+      vcPollTimer = null;
+    }
+    vcForcePollCount = 0;
+  }
+
+  function scheduleAdminVoiceClonePoll(delayMs) {
+    if (vcPollTimer) {
+      clearTimeout(vcPollTimer);
+    }
+    vcPollTimer = setTimeout(() => {
+      vcPollTimer = null;
+      loadAdminVoiceCloneOverview();
+    }, delayMs || 6000);
+  }
+
+  function renderAdminVoiceCloneReports(reports) {
+    const list = document.getElementById("admin-vc-reports-list");
+    if (!list) return;
+    list.replaceChildren();
+    if (!reports || reports.length === 0) {
+      const empty = document.createElement("div");
+      empty.style.fontSize = "12px";
+      empty.style.color = "var(--text-muted)";
+      empty.textContent = "現在、未処理または履歴の通報はありません。";
+      list.appendChild(empty);
+      return;
+    }
+    reports.forEach((rep) => {
+      const row = document.createElement("div");
+      row.style.display = "flex";
+      row.style.flexWrap = "wrap";
+      row.style.justifyContent = "space-between";
+      row.style.alignItems = "center";
+      row.style.gap = "8px";
+      row.style.padding = "8px 10px";
+      row.style.borderRadius = "8px";
+      row.style.border = "1px solid var(--border-color)";
+
+      const info = document.createElement("div");
+      info.style.fontSize = "12px";
+      info.textContent =
+        "#" + String(rep.id) + " [" + String(rep.status) + "] " +
+        "対象: " + String(rep.target_user_id) +
+        " / 通報者: " + String(rep.reporter_user_id) +
+        " / 理由: " + String(rep.reason || "");
+
+      const btns = document.createElement("div");
+      btns.style.display = "flex";
+      btns.style.gap = "6px";
+      if (rep.status === "open") {
+        btns.appendChild(makeBtn("却下", "btn btn-secondary btn-sm", async () => {
+          const r = await fetch("/api/admin/voice_clone/reports/" + encodeURIComponent(String(rep.id)) + "/resolve", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ status: "dismissed", purge_target: false }),
+          });
+          if (r.ok) showToast("通報を却下しました", "success");
+          loadAdminVoiceCloneOverview();
+        }));
+        btns.appendChild(makeBtn("対象削除して解決", "btn btn-danger btn-sm", async () => {
+          const r = await fetch("/api/admin/voice_clone/reports/" + encodeURIComponent(String(rep.id)) + "/resolve", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ status: "resolved", purge_target: true }),
+          });
+          if (r.ok) showToast("対象データを強制削除し、通報を解決しました", "success");
+          loadAdminVoiceCloneOverview();
+        }));
+      }
+      row.appendChild(info);
+      row.appendChild(btns);
+      list.appendChild(row);
+    });
+  }
+
+  async function loadAdminVoiceCloneOverview() {
+    const keySummary = document.getElementById("vc-admin-key-summary");
+    const keyActions = document.getElementById("vc-admin-key-actions");
+    const statsGrid = document.getElementById("vc-admin-stats-grid");
+    const workersList = document.getElementById("vc-admin-workers-list");
+    const logBox = document.getElementById("vc-admin-deploy-log-box");
+    const healthLine = document.getElementById("vc-admin-health-line");
+    const urlInput = document.getElementById("vc-admin-engine-url-input");
+    const toInput = document.getElementById("vc-admin-timeout-input");
+    const selInput = document.getElementById("vc-admin-selector-url-input");
+    if (!keySummary || !workersList || vcOverviewInFlight) return;
+    vcOverviewInFlight = true;
+
+    try {
+      const resp = await fetch("/api/admin/voice_clone/overview", { credentials: "same-origin" });
+      if (!resp.ok) return;
+      const data = await resp.json();
+
+      // 1. 暗号鍵・サマリー
+      const crypto = data.crypto || {};
+      const srcLabel = crypto.key_source === "env" ? ".env (VOICE_CLONE_DATA_KEY)"
+        : (crypto.key_source === "local_file" ? "ローカル自動生成鍵 (0600 / HA非同期)" : "未設定");
+      keySummary.textContent = "暗号鍵: " + (crypto.enabled ? "有効 (" + srcLabel + ")" : "未設定（機能OFF）");
+      if (keyActions) {
+        keyActions.replaceChildren();
+        if (!crypto.enabled) {
+          keyActions.appendChild(makeBtn("🔐 ワンクリック初期セットアップ（鍵生成）", "btn btn-primary btn-sm", async () => {
+            const r = await fetch("/api/admin/voice_clone/setup_key", {
+              method: "POST",
+              credentials: "same-origin",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ action: "generate" }),
+            });
+            if (r.ok) {
+              showToast("ボイスクローン暗号鍵を自動生成しました", "success");
+              if (typeof loadMyVoiceClone === "function") loadMyVoiceClone();
+            } else {
+              const e = await r.json().catch(() => ({}));
+              showToast(e.error || "鍵生成に失敗しました", "error");
+            }
+            loadAdminVoiceCloneOverview();
+          }));
+        } else if (crypto.key_source === "local_file") {
+          const lbl = disableKeyConfirmArmed ? "本当に無効化する（再クリック）" : "ローカル鍵を無効化";
+          keyActions.appendChild(makeBtn(lbl, "btn btn-danger btn-sm", async () => {
+            if (!disableKeyConfirmArmed) {
+              disableKeyConfirmArmed = true;
+              showToast("確認のためもう一度押してください（既存暗号データは復号不能になります）", "info");
+              loadAdminVoiceCloneOverview();
+              return;
+            }
+            disableKeyConfirmArmed = false;
+            const r = await fetch("/api/admin/voice_clone/setup_key", {
+              method: "POST",
+              credentials: "same-origin",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ action: "disable" }),
+            });
+            if (r.ok) showToast("ローカル暗号鍵を削除し機能を無効化しました", "success");
+            if (typeof loadMyVoiceClone === "function") loadMyVoiceClone();
+            loadAdminVoiceCloneOverview();
+          }));
+        }
+      }
+
+      if (statsGrid) {
+        statsGrid.replaceChildren();
+        const st = data.stats || {};
+        [
+          ["登録ユーザー", st.total || 0],
+          ["有効 (active)", st.active || 0],
+          ["承認待ち", st.pending_approval || 0],
+          ["収集中", st.collecting || 0],
+          ["未処理通報", st.open_reports || 0],
+        ].forEach(([label, val]) => {
+          const box = document.createElement("div");
+          box.style.padding = "10px";
+          box.style.borderRadius = "8px";
+          box.style.border = "1px solid var(--border-color)";
+          box.style.textAlign = "center";
+          const vEl = document.createElement("div");
+          vEl.style.fontSize = "18px";
+          vEl.style.fontWeight = "700";
+          vEl.textContent = String(val);
+          const lEl = document.createElement("div");
+          lEl.style.fontSize = "11px";
+          lEl.style.color = "var(--text-muted)";
+          lEl.textContent = label;
+          box.appendChild(vEl);
+          box.appendChild(lEl);
+          statsGrid.appendChild(box);
+        });
+      }
+
+      // 2. Worker 一覧 & 自動デプロイ
+      const workers = Array.isArray(data.workers) ? data.workers : [];
+      workersList.replaceChildren();
+      let hasActiveDeploy = false;
+      const combinedLogs = [];
+
+      if (workers.length === 0) {
+        const empty = document.createElement("div");
+        empty.style.fontSize = "12px";
+        empty.style.color = "var(--text-muted)";
+        empty.textContent = "登録済みの Worker ノードがありません。先に「Bot & ノード管理」から GPU Worker を接続してください。";
+        workersList.appendChild(empty);
+      } else {
+        workers.forEach((w) => {
+          const vc = w.voice_clone || {};
+          const dep = vc.deploy || {};
+          if (["downloading", "building", "starting", "starting_slow"].includes(dep.state)) {
+            hasActiveDeploy = true;
+          }
+          if (Array.isArray(dep.logs) && dep.logs.length > 0) {
+            combinedLogs.push("[" + String(w.node_name) + "] " + dep.logs.slice(-12).join("\n"));
+          } else if (Array.isArray(vc.container_logs) && vc.container_logs.length > 0) {
+            combinedLogs.push("[" + String(w.node_name) + " container]\n" + vc.container_logs.slice(-10).join("\n"));
+          }
+
+          const row = document.createElement("div");
+          row.style.display = "flex";
+          row.style.flexWrap = "wrap";
+          row.style.justifyContent = "space-between";
+          row.style.alignItems = "center";
+          row.style.gap = "10px";
+          row.style.padding = "12px";
+          row.style.borderRadius = "8px";
+          row.style.border = "1px solid var(--border-color)";
+
+          const left = document.createElement("div");
+          const title = document.createElement("div");
+          title.style.fontWeight = "600";
+          title.style.fontSize = "13px";
+          title.style.display = "flex";
+          title.style.alignItems = "center";
+          title.style.gap = "6px";
+          title.style.flexWrap = "wrap";
+          const nameSpan = document.createElement("span");
+          nameSpan.textContent = String(w.node_name || w.ip);
+          title.appendChild(nameSpan);
+          title.appendChild(makeBadge(w.has_gpu ? "GPU" : "CPU", w.has_gpu ? "rgba(46,204,113,0.22)" : "rgba(149,165,166,0.22)", w.has_gpu ? "#2ecc71" : "#bdc3c7"));
+          const vramGb = Number(w.vram_gb || 0);
+          const gpuLower = String(w.gpu_name || "").toLowerCase();
+          if (w.has_gpu && vramGb >= 16) {
+            title.appendChild(makeBadge("⭐ 推奨", "rgba(241,196,15,0.22)", "#f1c40f"));
+          } else if (w.has_gpu && ((vramGb > 0 && vramGb < 12) || gpuLower.includes("1080"))) {
+            title.appendChild(makeBadge("⚠️ VRAM/世代注意", "rgba(230,126,34,0.22)", "#e67e22"));
+          }
+          title.appendChild(makeBadge(vc.running ? "稼働中" : (dep.state || "停止"), vc.running ? "rgba(0,255,204,0.18)" : "rgba(88,101,242,0.18)", vc.running ? "#00ffcc" : "#99aab5"));
+
+          const meta = document.createElement("div");
+          meta.style.fontSize = "11px";
+          meta.style.color = "var(--text-muted)";
+          meta.style.marginTop = "4px";
+          meta.textContent =
+            "IP: " + String(w.ip) +
+            " | GPU: " + String(w.gpu_name || (w.has_gpu ? "GPU搭載" : "なし")) +
+            (w.vram_gb ? " (" + String(w.vram_gb) + "GB)" : "") +
+            " | Agent: " + String(w.agent_version || "?") +
+            (dep.message ? " | " + String(dep.message) : "");
+
+          left.appendChild(title);
+          left.appendChild(meta);
+
+          const btns = document.createElement("div");
+          btns.style.display = "flex";
+          btns.style.gap = "6px";
+          btns.style.flexWrap = "wrap";
+
+          if (!w.online) {
+            btns.appendChild(makeBadge("オフライン", "rgba(231,76,60,0.2)", "#e74c3c"));
+          } else if (!w.has_gpu) {
+            btns.appendChild(makeBadge("GPU必須（対象外）", "rgba(149,165,166,0.22)", "#95a5a6"));
+          } else if (!w.supports_voice_clone_deploy) {
+            btns.appendChild(makeBtn("⬆️ Agent更新", "btn btn-secondary btn-sm", async () => {
+              const r = await fetch("/api/worker/update", {
+                method: "POST",
+                credentials: "same-origin",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ ip: w.ip, update_agent: true, update_engines: false, full: false }),
+              });
+              if (r.ok) {
+                showToast(String(w.node_name) + " の Agent 更新を開始しました。数十秒後に「状態更新」を押してください", "success");
+              } else {
+                const e = await r.json().catch(() => ({}));
+                showToast(e.error || "Agent更新要求に失敗しました", "error");
+              }
+            }));
+          } else {
+            const recFrac = Number(
+              w.recommended_vram_fraction ||
+                (vramGb >= 20 ? 0.33 : (vramGb >= 14 ? 0.50 : (vramGb >= 10 ? 0.72 : (vramGb > 0 ? 0.85 : 0.33))))
+            );
+            const vramSelect = document.createElement("select");
+            vramSelect.className = "form-control";
+            vramSelect.style.width = "auto";
+            vramSelect.style.fontSize = "11px";
+            vramSelect.style.padding = "4px 6px";
+            vramSelect.setAttribute("aria-label", "VRAM上限比率");
+            const vramOptions = [
+              ["", "VRAM自動 (" + Math.round(recFrac * 100) + "%" + (vramGb > 0 ? " / 約" + (vramGb * recFrac).toFixed(1) + "GB" : "") + ")"],
+              ["0.33", "VRAM 33% (24GB向け)"],
+              ["0.5", "VRAM 50% (16GB向け)"],
+              ["0.72", "VRAM 72% (11-12GB向け)"],
+              ["0.85", "VRAM 85% (専用/8GB向け)"],
+            ];
+            vramOptions.forEach(([val, label]) => {
+              const opt = document.createElement("option");
+              opt.value = val;
+              opt.textContent = label;
+              vramSelect.appendChild(opt);
+            });
+            btns.appendChild(vramSelect);
+            btns.appendChild(makeBtn(vc.running ? "🔄 再デプロイ" : "🚀 デプロイ", "btn btn-primary btn-sm", async () => {
+              const deployModeEl = document.getElementById("vc-admin-deploy-mode-select");
+              const computeModeEl = document.getElementById("vc-admin-compute-mode-select");
+              const payload = {
+                node_id: w.node_id,
+                ip: w.ip,
+                auto_setup_key: true,
+                auto_configure_url: true,
+                deploy_mode: deployModeEl ? deployModeEl.value : "pull",
+                compute_mode: computeModeEl ? computeModeEl.value : "gpu",
+              };
+              if (vramSelect.value !== "") {
+                payload.vram_fraction = Number(vramSelect.value);
+              }
+              const r = await fetch("/api/admin/voice_clone/deploy", {
+                method: "POST",
+                credentials: "same-origin",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(payload),
+              });
+              const res = await r.json().catch(() => ({}));
+              if (r.ok) {
+                const fracNote = res.vram_fraction ? " (VRAM上限 " + Math.round(Number(res.vram_fraction) * 100) + "%)" : "";
+                if (res.url_switch_pending) {
+                  showToast(String(w.node_name) + " へのデプロイを開始しました" + fracNote + "。既存URLを維持中のため完了後に切替できます", "success");
+                } else {
+                  showToast(String(w.node_name) + " への自動デプロイを開始しました" + fracNote + "（URL自動反映済み）", "success");
+                }
+                vcForcePollCount = 3;
+                if (typeof loadMyVoiceClone === "function") loadMyVoiceClone();
+              } else {
+                showToast(res.error || "デプロイ開始に失敗しました", "error");
+              }
+              scheduleAdminVoiceClonePoll(1200);
+              loadAdminVoiceCloneOverview();
+            }));
+            if (vc.running) {
+              const curEngUrl = String((data.engine && data.engine.url) || "").replace(/\/+$/, "");
+              const thisEngUrl = "http://" + String(w.ip) + ":50041";
+              if (curEngUrl && curEngUrl !== thisEngUrl) {
+                btns.appendChild(makeBtn("🔗 接続先を切替", "btn btn-secondary btn-sm", async () => {
+                  const r = await fetch("/api/admin/voice_clone/config", {
+                    method: "POST",
+                    credentials: "same-origin",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                      engine_url: thisEngUrl,
+                      timeout_seconds: toInput ? Number(toInput.value || 60) : 60,
+                      selector_url: selInput ? selInput.value.trim() : "",
+                    }),
+                  });
+                  if (r.ok) showToast("接続先を " + String(w.node_name) + " へ切り替えました", "success");
+                  else showToast("接続先の切り替えに失敗しました", "error");
+                  loadAdminVoiceCloneOverview();
+                }));
+              }
+              btns.appendChild(makeBtn("🛑 停止", "btn btn-danger btn-sm", async () => {
+                const r = await fetch("/api/admin/voice_clone/stop", {
+                  method: "POST",
+                  credentials: "same-origin",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ node_id: w.node_id, ip: w.ip }),
+                });
+                if (r.ok) showToast(String(w.node_name) + " の推論エンジンを停止しました", "success");
+                else showToast("停止に失敗しました", "error");
+                loadAdminVoiceCloneOverview();
+              }));
+            }
+          }
+
+          row.appendChild(left);
+          row.appendChild(btns);
+          workersList.appendChild(row);
+        });
+      }
+
+      if (logBox) {
+        if (combinedLogs.length > 0) {
+          logBox.style.display = "block";
+          logBox.textContent = combinedLogs.join("\n---\n");
+          logBox.scrollTop = logBox.scrollHeight;
+        } else {
+          logBox.style.display = "none";
+        }
+      }
+
+      // 3. 接続設定フォーム反映 (ユーザーが編集中でなければ反映)
+      const eng = data.engine || {};
+      if (urlInput && document.activeElement !== urlInput) urlInput.value = eng.url || "";
+      if (toInput && document.activeElement !== toInput) toInput.value = String(eng.timeout_seconds || 60);
+      if (selInput && document.activeElement !== selInput) selInput.value = eng.selector_url || "";
+      if (healthLine) {
+        const h = eng.health || {};
+        healthLine.textContent = h.available
+          ? "疎通状態: 正常 (device=" + String(h.device || "-") + ", loaded=" + String(Boolean(h.model_loaded)) + ")"
+          : "疎通状態: " + String(h.status || "未設定");
+      }
+
+      // 3.5 コレクタ稼働サマリー & 分散プール
+      renderAdminCollectorSummary(data.collector || null);
+      renderAdminPoolStatus(data.pool || []);
+
+      // 4. 通報一覧
+      renderAdminVoiceCloneReports(data.reports || []);
+
+      if (hasActiveDeploy) {
+        vcForcePollCount = 0;
+        scheduleAdminVoiceClonePoll(6000);
+      } else if (vcForcePollCount > 0) {
+        vcForcePollCount -= 1;
+        scheduleAdminVoiceClonePoll(3000);
+      } else {
+        stopAdminVoiceClonePolling();
+      }
+    } catch (_e) {
+      // ignore non-admin
+    } finally {
+      vcOverviewInFlight = false;
+    }
+  }
+
+  async function saveAdminVoiceCloneConfig() {
+    const urlInput = document.getElementById("vc-admin-engine-url-input");
+    const toInput = document.getElementById("vc-admin-timeout-input");
+    const selInput = document.getElementById("vc-admin-selector-url-input");
+    const r = await fetch("/api/admin/voice_clone/config", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        engine_url: urlInput ? urlInput.value.trim() : "",
+        timeout_seconds: toInput ? Number(toInput.value || 60) : 60,
+        selector_url: selInput ? selInput.value.trim() : "",
+      }),
+    });
+    const body = await r.json().catch(() => ({}));
+    if (r.ok) {
+      showToast("ボイスクローン接続設定を保存しました", "success");
+      loadAdminVoiceCloneOverview();
+    } else {
+      showToast(body.error || "設定保存に失敗しました", "error");
+    }
+  }
+
+  async function loadAdminVoiceCloneReports() {
+    return loadAdminVoiceCloneOverview();
+  }
+
+  function initVoiceCloneUI() {
+    loadMyVoiceClone();
+    const bindClick = (id, fn) => {
+      const el = document.getElementById(id);
+      if (el && !el.dataset.vcBound) {
+        el.dataset.vcBound = "1";
+        el.addEventListener("click", fn);
+      }
+    };
+    bindClick("admin-vc-reports-refresh-btn", loadAdminVoiceCloneOverview);
+    bindClick("vc-admin-overview-refresh-btn", loadAdminVoiceCloneOverview);
+    bindClick("vc-admin-config-save-btn", saveAdminVoiceCloneConfig);
+    bindClick("vc-admin-health-test-btn", loadAdminVoiceCloneOverview);
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", initVoiceCloneUI);
+  } else {
+    initVoiceCloneUI();
+  }
+  window.loadMyVoiceClone = loadMyVoiceClone;
+  window.loadAdminVoiceCloneOverview = loadAdminVoiceCloneOverview;
+  window.loadAdminVoiceCloneReports = loadAdminVoiceCloneReports;
+  window.stopAdminVoiceClonePolling = stopAdminVoiceClonePolling;
+  window.loadMyVoiceCloneProgress = loadMyVoiceCloneProgress;
+  window.stopMyVoiceCloneProgressPolling = stopMyVoiceCloneProgressPolling;
+})();

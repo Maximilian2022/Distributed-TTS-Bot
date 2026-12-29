@@ -26,6 +26,10 @@ from src.utils.streaming_audio import StreamingAudioSource, get_beep_pcm
 from src.utils.gemini_tutor import GeminiTutorClient
 from src.utils.avatar_manager import cache_member_info_and_avatar
 from src.utils.alert_service import alert_service, CATEGORY_BOT, SEVERITY_ERROR
+from src.utils.voice_clone_crypto import VoiceCloneCrypto, is_clone_speaker_id
+from src.utils.voice_clone_policy import authorize_clone_use
+from src.utils.voice_clone_storage import purge_user_voice_clone_all
+from src.stt.voice_clone_collector import VoiceCloneCollector
 from src.stt.hayamimi_client import (
     HayamimiTranslator,
     extract_translation_output,
@@ -283,16 +287,29 @@ class QueueItem:
     guild_id: Optional[int] = None
     # 先行合成と再生側で共有する分割結果 (キャッシュキー一致のため。永続化対象外)
     chunks: Optional[List[Any]] = None
+    # ボイスクローン非同期合成結果・競合検証用 epoch (永続化対象外)
+    pre_synthesized_audio_path: Optional[str] = None
+    clone_profile_epoch: Optional[int] = None
+    clone_share_epoch: Optional[int] = None
 
     def to_dict(self) -> Dict[str, Any]:
         d = asdict(self)
         d.pop("synth_task", None)
         d.pop("chunks", None)
+        d.pop("pre_synthesized_audio_path", None)
+        d.pop("clone_profile_epoch", None)
+        d.pop("clone_share_epoch", None)
         return d
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "QueueItem":
-        valid_keys = set(cls.__annotations__.keys()) - {"synth_task", "chunks"}
+        valid_keys = set(cls.__annotations__.keys()) - {
+            "synth_task",
+            "chunks",
+            "pre_synthesized_audio_path",
+            "clone_profile_epoch",
+            "clone_share_epoch",
+        }
         filtered = {k: v for k, v in data.items() if k in valid_keys}
         return cls(**filtered)
 
@@ -468,6 +485,20 @@ class GuildVCState:
         self.flap_level: int = 0
         self.flap_suppressed_until: float = 0.0
         self.flap_gave_up: bool = False
+        # キュー外で走るボイスクローン合成タスクの世代番号・管理セット
+        self.queue_epoch: int = 0
+        self.pending_clone_tasks: Set[asyncio.Task] = set()
+
+    def cancel_pending_clone_tasks(self) -> int:
+        """未完了のキュー外ボイスクローン合成タスクを全キャンセルし queue_epoch を進める"""
+        self.queue_epoch += 1
+        cancelled = 0
+        for task in list(self.pending_clone_tasks):
+            if task and not task.done():
+                task.cancel()
+                cancelled += 1
+        self.pending_clone_tasks.clear()
+        return cancelled
 
     def get_all_items(self) -> List[QueueItem]:
         """現在キューにある全アイテムを抽出 (シャットダウン退避用)"""
@@ -500,6 +531,7 @@ class GuildVCState:
 
     def clear(self) -> None:
         """キューと状態のクリア"""
+        self.cancel_pending_clone_tasks()
         while not self.queue.empty():
             try:
                 item = self.queue.get_nowait()
@@ -562,6 +594,9 @@ class VCHandlerCog(commands.Cog):
         self._pending_bot_leave_tasks: Dict[int, asyncio.Task] = {}
         self._reaction_learn_cache: "collections.OrderedDict[int, float]" = _SHARED_REACTION_LEARN_CACHE
         self._author_name_clean_cache: "collections.OrderedDict[Tuple[Any, ...], Tuple[float, str, List[str]]]" = collections.OrderedDict()
+        # 本人限定ボイスクローン収集マネージャ & STT非稼働時の軽量受信機マップ
+        self.voice_clone_collector = VoiceCloneCollector(db=database, config=config, bot_index=bot_index)
+        self._vc_clone_receivers: Dict[int, Any] = {}
         _install_voice_diag_filter()
         # 遅延インシデント発生時のワーカーノード状態スナップショット取得元を登録 (1号機のみで十分)
         if bot_index == 1:
@@ -1220,6 +1255,12 @@ class VCHandlerCog(commands.Cog):
         # データベースに接続セッションを保存 (再起動時の自動復旧用・マルチBot対応)
         await self.db.save_active_vc(guild_id, channel.id, text_channel.id, bot_index=self.bot_index)
 
+        # 既存VCメンバーの同意済みマイボイス収集を接続時に同期 (N1)
+        safe_create_task(
+            self.sync_voice_clone_collection(channel.guild),
+            name=f"vc_clone_sync_{guild_id}"
+        )
+
         # 再生ループタスクが起動していなければ開始
         if state.play_task is None or state.play_task.done():
             state.play_task = safe_create_task(
@@ -1291,6 +1332,10 @@ class VCHandlerCog(commands.Cog):
                     try:
                         data = json.loads(it_json)
                         item = QueueItem.from_dict(data)
+                        if is_clone_speaker_id(item.speaker_id):
+                            item.speaker_id = self.config.default_speaker
+                            item.pre_synthesized_audio_path = None
+                            item.clone_profile_epoch = None
                         item.synth_task = safe_create_task(
                             self._prefetch_audio(item),
                             name=f"prefetch_{item.user_id}_{int(time.time()*1000)}"
@@ -1316,6 +1361,9 @@ class VCHandlerCog(commands.Cog):
 
         # データベースから接続セッションを削除 (この号機のみ)
         await self.db.remove_active_vc(guild.id, bot_index=self.bot_index)
+
+        # ボイスクローン軽量収集セッションがあれば停止・クリーンアップ
+        await self.stop_voice_clone_collection(guild.id)
 
         # この Bot 上で稼働中の STT セッションがあればクリーンアップ
         try:
@@ -1592,13 +1640,14 @@ class VCHandlerCog(commands.Cog):
                         break
 
                 try:
-                    # 1. 超低遅延ストリーミングパイプライン再生の実行 (名前先行再生 ＆ チャンク逐次供給)
+                    # 1. 超低遅延ストリーミングパイプライン再生の実行 (事前合成済みボイスクローンは直接FFmpeg再生へ進む)
                     stream_ok = False
-                    try:
-                        stream_ok = await self._stream_play_item(guild, state, vc, item, t_dequeued)
-                    except Exception as s_err:
-                        logger.warning(f"Streaming playback failed in guild {guild.id} ({s_err}). Falling back to file playback.")
-                        stream_ok = False
+                    if not (item.pre_synthesized_audio_path and is_clone_speaker_id(item.speaker_id)):
+                        try:
+                            stream_ok = await self._stream_play_item(guild, state, vc, item, t_dequeued)
+                        except Exception as s_err:
+                            logger.warning(f"Streaming playback failed in guild {guild.id} ({s_err}). Falling back to file playback.")
+                            stream_ok = False
 
                     # ストリーミング成功時は未完了の先行合成タスクがあればキャンセルしてGPUリソースを即時解放
                     if stream_ok and item.synth_task and not item.synth_task.done():
@@ -1612,19 +1661,40 @@ class VCHandlerCog(commands.Cog):
                             except Exception:
                                 pass
 
-                        t_synth_start = time.time()
-                        audio_path = await self.tts_manager.get_audio_path(
-                            user_id=item.user_id,
-                            speaker_id=item.speaker_id,
-                            pitch=item.pitch,
-                            speed=item.speed,
-                            text=item.text,
-                            author_prefix=item.author_prefix,
-                            local_tts_kanji_reading=item.local_tts_kanji_reading,
-                            guild_id=guild.id,
-                        )
-                        t_synth_end = time.time()
-                        meta = getattr(self.tts_manager, "last_synthesis_meta", {}) or {}
+                        # 事前合成済みボイスクローン音声の FFmpeg 起動直前認可検証 (3時点検証 #3: 本人・共有対応)
+                        if item.pre_synthesized_audio_path and is_clone_speaker_id(item.speaker_id):
+                            grant_ok = await authorize_clone_use(
+                                self.db,
+                                item.speaker_id,
+                                item.user_id,
+                                guild_id=guild.id,
+                                expected_epoch=item.clone_profile_epoch,
+                                expected_share_epoch=item.clone_share_epoch,
+                            )
+                            if grant_ok is None:
+                                logger.info(
+                                    f"[VoiceClone] Skipping playback for revoked/stale clone item "
+                                    f"(guild={guild.id}, user={item.user_id}, epoch={item.clone_profile_epoch}, share_epoch={item.clone_share_epoch})"
+                                )
+                                continue
+                            t_synth_start = time.time()
+                            audio_path = item.pre_synthesized_audio_path
+                            t_synth_end = t_synth_start
+                            meta = {"worker": "VoiceClone", "is_cached": False, "is_fallback": False, "provider": "voice_clone"}
+                        else:
+                            t_synth_start = time.time()
+                            audio_path = await self.tts_manager.get_audio_path(
+                                user_id=item.user_id,
+                                speaker_id=item.speaker_id,
+                                pitch=item.pitch,
+                                speed=item.speed,
+                                text=item.text,
+                                author_prefix=item.author_prefix,
+                                local_tts_kanji_reading=item.local_tts_kanji_reading,
+                                guild_id=guild.id,
+                            )
+                            t_synth_end = time.time()
+                            meta = getattr(self.tts_manager, "last_synthesis_meta", {}) or {}
 
                         finished_ev = state.play_finished_event = asyncio.Event()
                         def after_playing(error, finished_ev=finished_ev):
@@ -2500,9 +2570,12 @@ class VCHandlerCog(commands.Cog):
         if not cleaned or not cleaned.strip():
             return "nothing_to_speak"
 
+        if is_clone_speaker_id(speaker_id):
+            logger.warning(f"🚫 [VoiceClone] Blocked clone speaker '{speaker_id}' on webhook message in guild {guild.id}.")
+            speaker_id = ""
         if speaker_id not in self.config.voices:
             speaker_id = guild_settings.get("default_speaker", self.config.default_speaker)
-            if speaker_id not in self.config.voices:
+            if is_clone_speaker_id(speaker_id) or speaker_id not in self.config.voices:
                 speaker_id = self.config.default_speaker
 
         t_now = time.time()
@@ -2839,6 +2912,11 @@ class VCHandlerCog(commands.Cog):
 
         if record_dedup:
             state.deduplicator.record_added(body_text)
+
+        # 本人限定ボイスクローン: 通常キューの先頭をブロックせず非同期合成 → 完了後末尾投入
+        if is_clone_speaker_id(item.speaker_id):
+            await self._dispatch_voice_clone_item(message.guild, state, item)
+            return
 
         is_busy = state.is_playing or not state.queue.empty()
         if is_busy:
@@ -3203,6 +3281,9 @@ class VCHandlerCog(commands.Cog):
                     name_prefix = f"{cleaned_author}、"
                     local_kanji = bool(guild_settings.get("local_tts_kanji_reading", 1))
                     voice_cfg = self.config.voices.get(spk_id)
+                    if is_clone_speaker_id(spk_id):
+                        logger.debug(f"[Pre-warm] Skipping voice clone speaker '{spk_id}' for member {member.id}.")
+                        return
                     provider = getattr(voice_cfg, "provider", "")
                     eff_name_prefix = (
                         self.tts_manager.resolve_cache_text(name_prefix, provider, local_tts_kanji_reading=local_kanji)
@@ -3285,7 +3366,7 @@ class VCHandlerCog(commands.Cog):
             announce_text = f"{cleaned_name}さんが{action}"
 
             speaker_id = guild_settings.get("default_speaker", self.config.default_speaker)
-            if speaker_id not in self.config.voices:
+            if is_clone_speaker_id(speaker_id) or speaker_id not in self.config.voices:
                 speaker_id = self.config.default_speaker
 
             t_now = time.time()
@@ -3747,6 +3828,7 @@ class VCHandlerCog(commands.Cog):
             # ユーザーがBotと同じVCに入室した瞬間なら先行プリウォーム＆名前事前キャッシュをバッチ実行 (2.0秒デバウンス)
             if after.channel and after.channel.id == live_vc_ch.id and (before.channel is None or before.channel.id != after.channel.id):
                 self._schedule_prewarm_batch(guild, member)
+                safe_create_task(self.sync_voice_clone_collection(guild), name=f"vc_clone_sync_join_{guild.id}")
                 # VC入室アナウンス (announce_vc_events == 1 の場合のみ)
                 safe_create_task(
                     self._enqueue_vc_event_announcement(guild, member, "join"),
@@ -3755,6 +3837,7 @@ class VCHandlerCog(commands.Cog):
 
             # ユーザーがBotと同じVCから退出した瞬間（かつまだ人間が残っている）
             elif before.channel and before.channel.id == live_vc_ch.id and (after.channel is None or after.channel.id != live_vc_ch.id):
+                safe_create_task(self.sync_voice_clone_collection(guild), name=f"vc_clone_sync_leave_{guild.id}")
                 # VC退出アナウンス (announce_vc_events == 1 の場合のみ)
                 safe_create_task(
                     self._enqueue_vc_event_announcement(guild, member, "leave"),
@@ -3873,6 +3956,382 @@ class VCHandlerCog(commands.Cog):
                                 await bot_text.send(embed=embed, view=view)
                             except Exception as e:
                                 logger.warning(f"Failed to send auto-join announcement in {bot_text.name}: {e}")
+
+    # --- ボイスクローン退出・キック時即時削除リスナー ---
+
+    async def _dispatch_voice_clone_item(
+        self,
+        guild: discord.Guild,
+        state: GuildVCState,
+        item: QueueItem,
+    ) -> None:
+        """ボイスクローン発話をキュー外で非同期合成 (60s 上限) し、完了後に末尾へ安全投入する。"""
+        fallback_spk = getattr(self.config, "default_speaker", "nanami")
+        data_dir = getattr(self.config, "data_dir", None) or str(Path(getattr(self.config, "db_path", "data/bot.db")).parent)
+        if not VoiceCloneCrypto(data_dir=data_dir).is_enabled() or not hasattr(self.db, "is_voice_clone_active_for_epoch"):
+            item.speaker_id = fallback_spk
+            await state.enqueue_bounded(item)
+            if state.play_task is None or state.play_task.done():
+                state.play_task = safe_create_task(self._playback_loop(guild, state), name=f"playback_loop_{guild.id}")
+            return
+
+        grant = await authorize_clone_use(
+            self.db,
+            item.speaker_id,
+            item.user_id,
+            guild_id=guild.id,
+        )
+        if grant is None:
+            item.speaker_id = fallback_spk
+            await state.enqueue_bounded(item)
+            if state.play_task is None or state.play_task.done():
+                state.play_task = safe_create_task(self._playback_loop(guild, state), name=f"playback_loop_{guild.id}")
+            return
+
+        prof_epoch = grant.epoch
+        prof_share_epoch = grant.share_epoch
+        # U1-A: 他者による共有クローン利用時は read_username=False でも発言者名プレフィックスを強制設定
+        if not grant.is_owner:
+            if not item.author_prefix:
+                item.author_prefix = f"{item.user_name}さんから、"
+            announced_set = getattr(self, "_vc_shared_announced_guilds", None)
+            if announced_set is None:
+                announced_set = set()
+                self._vc_shared_announced_guilds = announced_set
+            if guild.id not in announced_set and state.text_channel is not None:
+                announced_set.add(guild.id)
+                safe_create_task(
+                    state.text_channel.send(
+                        "🔊 共有マイボイス（合成音声）が利用されています。発言者名は既定話者で読み上げられます。"
+                    ),
+                    name=f"vc_shared_notice_{guild.id}",
+                )
+
+        guild_epoch = state.queue_epoch
+        timeout_sec = float(getattr(self.config, "voice_clone_timeout_seconds", 60.0) or 60.0)
+
+        async def _synth_and_enqueue() -> None:
+            cur_task = asyncio.current_task()
+            try:
+                audio_path = await asyncio.wait_for(
+                    self.tts_manager.get_audio_path(
+                        user_id=item.user_id,
+                        speaker_id=item.speaker_id,
+                        pitch=item.pitch,
+                        speed=item.speed,
+                        text=item.text,
+                        author_prefix=item.author_prefix,
+                        local_tts_kanji_reading=item.local_tts_kanji_reading,
+                        guild_id=guild.id,
+                        clone_epoch=prof_epoch,
+                        clone_share_epoch=prof_share_epoch,
+                    ),
+                    timeout=timeout_sec,
+                )
+                # キュー世代変化 (/clear・切断) を検知したら投入せず破棄
+                if state.queue_epoch != guild_epoch:
+                    logger.debug(f"[VoiceClone] Discarding stale clone item after queue clear/disconnect (guild={guild.id})")
+                    return
+                meta = getattr(self.tts_manager, "last_synthesis_meta", {}) or {}
+                if not meta.get("is_fallback"):
+                    # 3時点検証 #2: キュー投入直前に同意撤回・共有 OFF・epoch を再確認
+                    still_grant = await authorize_clone_use(
+                        self.db,
+                        item.speaker_id,
+                        item.user_id,
+                        guild_id=guild.id,
+                        expected_epoch=prof_epoch,
+                        expected_share_epoch=prof_share_epoch,
+                    )
+                    if still_grant is None:
+                        logger.info(f"[VoiceClone] Discarding revoked clone item before enqueue (user={item.user_id})")
+                        return
+                    item.pre_synthesized_audio_path = str(audio_path)
+                    item.clone_profile_epoch = prof_epoch
+                    item.clone_share_epoch = prof_share_epoch
+                else:
+                    item.speaker_id = fallback_spk
+                    item.pre_synthesized_audio_path = None
+                    item.clone_profile_epoch = None
+                    item.clone_share_epoch = None
+            except asyncio.CancelledError:
+                raise
+            except (asyncio.TimeoutError, PermissionError, Exception) as err:
+                if state.queue_epoch != guild_epoch:
+                    return
+                logger.warning(f"[VoiceClone] Async synth failed/timed out ({err}); falling back to '{fallback_spk}'.")
+                item.speaker_id = fallback_spk
+                item.pre_synthesized_audio_path = None
+                item.clone_profile_epoch = None
+                item.clone_share_epoch = None
+            finally:
+                if cur_task is not None:
+                    state.pending_clone_tasks.discard(cur_task)
+
+            if state.queue_epoch != guild_epoch:
+                return
+            await state.enqueue_bounded(item)
+            if state.play_task is None or state.play_task.done():
+                state.play_task = safe_create_task(
+                    self._playback_loop(guild, state),
+                    name=f"playback_loop_{guild.id}",
+                )
+
+        task = safe_create_task(_synth_and_enqueue(), name=f"voice_clone_synth_{guild.id}_{item.user_id}")
+        state.pending_clone_tasks.add(task)
+
+    def _make_clone_pcm_tap(self, guild: discord.Guild):
+        loop = getattr(getattr(guild, "voice_client", None), "loop", None) or getattr(self.bot, "loop", None)
+        gid = guild.id
+        collector = self.voice_clone_collector
+
+        def _tap(user_id: int, ssrc: int, pcm: bytes, now: float, other_active: int) -> None:
+            collector.on_verified_pcm(gid, user_id, ssrc, pcm, now, other_active, loop=loop)
+
+        return _tap
+
+    async def stop_voice_clone_collection(self, guild_id: int) -> None:
+        """指定ギルドの軽量収集レシーバー停止とバッファ破棄"""
+        gid = int(guild_id)
+        collector = getattr(self, "voice_clone_collector", None)
+        if collector is not None:
+            collector.clear_guild_session(gid)
+        # 既存 STT レシーバーに相乗りしているタップも解除
+        try:
+            from src.stt.manager import STTManager
+            stt_mgr = STTManager.get_instance()
+            if stt_mgr:
+                rec, _ = stt_mgr.get_session_pair(gid, bot_index=self.bot_index)
+                if rec and hasattr(rec, "set_pcm_tap_callback"):
+                    rec.set_pcm_tap_callback(None)
+        except Exception:
+            pass
+        light_rec = getattr(self, "_vc_clone_receivers", {}).pop(gid, None)
+        if light_rec is not None:
+            try:
+                await light_rec.stop()
+            except Exception:
+                pass
+
+    async def _vc_clone_flush_loop(self) -> None:
+        """1秒周期で無音終了・enroll タイムアウトしたバッファをイベントループ上で安全に確定する (H2/H3)。"""
+        try:
+            while True:
+                await asyncio.sleep(1.0)
+                collector = getattr(self, "voice_clone_collector", None)
+                if collector is None:
+                    break
+                try:
+                    collector.flush_expired(loop=asyncio.get_running_loop())
+                except Exception as e:
+                    logger.debug(f"[VoiceClone] flush_expired error: {e}")
+                if not collector.has_active_work() and not getattr(self, "_vc_clone_receivers", None):
+                    break
+        except asyncio.CancelledError:
+            pass
+
+    def _ensure_vc_clone_flush_task(self) -> None:
+        t = getattr(self, "_vc_clone_flush_task", None)
+        if t is None or t.done():
+            self._vc_clone_flush_task = safe_create_task(
+                self._vc_clone_flush_loop(),
+                name=f"vc_clone_flush_bot{self.bot_index}"
+            )
+
+    async def sync_voice_clone_collection(self, guild: discord.Guild) -> bool:
+        """VC 内に同意済み・自動収集 ON の人間が居る場合のみ音声収集タップを有効化する。"""
+        data_dir = getattr(self.config, "data_dir", None) or str(Path(getattr(self.config, "db_path", "data/bot.db")).parent)
+        if not VoiceCloneCrypto(data_dir=data_dir).is_enabled():
+            return False
+        vc = getattr(guild, "voice_client", None)
+        if not vc or not vc.is_connected() or not getattr(vc, "channel", None):
+            await self.stop_voice_clone_collection(guild.id)
+            return False
+        if not hasattr(self.db, "get_voice_clone_profile"):
+            return False
+
+        eligible: Set[int] = set()
+        for m in getattr(vc.channel, "members", []) or []:
+            if getattr(m, "bot", False):
+                continue
+            uid = getattr(m, "id", None)
+            if not uid:
+                continue
+            try:
+                prof = await self.db.get_voice_clone_profile(uid)
+                if (
+                    prof
+                    and prof.get("status") in ("collecting", "pending_approval")
+                    and bool(prof.get("auto_collect_enabled", 0))
+                    and prof.get("wrapped_dek")
+                ):
+                    eligible.add(int(uid))
+            except Exception:
+                continue
+
+        self.voice_clone_collector.set_eligible_users(guild.id, eligible)
+        has_enroll = any(k[0] == guild.id for k in getattr(self.voice_clone_collector, "_enroll_targets", {}))
+        if not eligible and not has_enroll:
+            await self.stop_voice_clone_collection(guild.id)
+            return False
+
+        tap_cb = self._make_clone_pcm_tap(guild)
+        # 1. STT レシーバー稼働中なら相乗りして二重フックを回避
+        try:
+            from src.stt.manager import STTManager
+            stt_mgr = STTManager.get_instance()
+            if stt_mgr and stt_mgr.is_active(guild.id, bot_index=self.bot_index):
+                rec, _ = stt_mgr.get_session_pair(guild.id, bot_index=self.bot_index)
+                if rec and hasattr(rec, "set_pcm_tap_callback"):
+                    rec.set_pcm_tap_callback(tap_cb)
+                    if hasattr(self.voice_clone_collector, "set_guild_tap_mode"):
+                        self.voice_clone_collector.set_guild_tap_mode(guild.id, "stt_piggyback")
+                    self._ensure_vc_clone_flush_task()
+                    await self._announce_voice_clone_recording_once(guild)
+                    return True
+        except Exception:
+            pass
+
+        # 2. STT 未稼働時は Hayamimi 非接続の軽量受信機を起動
+        if guild.id not in self._vc_clone_receivers:
+            import src.stt.voice_receiver as vr_mod
+            light_rec = vr_mod.VoiceStreamReceiver(
+                voice_client=vc,
+                dispatcher=None,
+                gateway_url="",
+                hayamimi_enabled=False,
+                pcm_tap_callback=tap_cb,
+            )
+            ok = await light_rec.start()
+            if ok:
+                self._vc_clone_receivers[guild.id] = light_rec
+                if hasattr(self.voice_clone_collector, "set_guild_tap_mode"):
+                    self.voice_clone_collector.set_guild_tap_mode(guild.id, "light_receiver")
+                self._ensure_vc_clone_flush_task()
+                await self._announce_voice_clone_recording_once(guild)
+            return ok
+        self._ensure_vc_clone_flush_task()
+        return True
+
+    async def _announce_voice_clone_recording_once(self, guild: discord.Guild) -> None:
+        if not self.voice_clone_collector.mark_guild_announced(guild.id):
+            return
+        state = self.get_guild_state(guild.id)
+        txt_id = state.bound_text_channel_id
+        if not txt_id:
+            return
+        ch = guild.get_channel(txt_id) if hasattr(guild, "get_channel") else None
+        if ch and hasattr(ch, "send"):
+            try:
+                await ch.send(
+                    "🎙️ 同意済みメンバーの **本人限定マイボイス収集（自動）** が有効です。"
+                    "対象外の方の発話は保存されません（`/myvoice status` / `/myvoice delete` / `/myvoice report`）。"
+                )
+            except Exception:
+                pass
+
+    # --- ボイスクローン退出・キック時即時削除リスナー ---
+
+    async def _user_has_any_shared_guild(self, user_id: int, exclude_guild_id: Optional[int] = None) -> bool:
+        """Bot プール全体で対象ユーザーと共有中のギルドがまだ存在するか判定 (H1 A案: fetch_member で誤削除防止)"""
+        bots: List[Any] = []
+        if self.bot_pool and hasattr(self.bot_pool, "get_all_bots"):
+            bots.extend(self.bot_pool.get_all_bots() or [])
+        elif self.bot_pool and hasattr(self.bot_pool, "bots"):
+            raw_bots = self.bot_pool.bots
+            bots.extend(raw_bots.values() if isinstance(raw_bots, dict) else raw_bots)
+        if getattr(self, "bot", None) is not None and self.bot not in bots:
+            bots.append(self.bot)
+
+        seen_gids: Set[int] = set()
+        candidate_guilds: List[Any] = []
+        for b in bots:
+            for g in getattr(b, "guilds", None) or []:
+                gid = getattr(g, "id", None)
+                if gid is None or gid in seen_gids:
+                    continue
+                if exclude_guild_id is not None and int(gid) == int(exclude_guild_id):
+                    continue
+                seen_gids.add(gid)
+                candidate_guilds.append(g)
+
+        if not candidate_guilds and exclude_guild_id is None:
+            return True
+
+        uid = int(user_id)
+        for g in candidate_guilds:
+            if hasattr(g, "get_member") and g.get_member(uid) is not None:
+                return True
+            if hasattr(g, "fetch_member"):
+                try:
+                    m = await g.fetch_member(uid)
+                    if m is not None:
+                        return True
+                except discord.NotFound:
+                    continue
+                except Exception as e:
+                    # API 障害・レート制限・切断時は誤削除防止のため安全側 True を返す
+                    logger.warning(f"[VoiceClone] fetch_member failed for user {uid} in guild {getattr(g, 'id', '?')}: {e}; assuming still shared.")
+                    return True
+            else:
+                # intents.members 無効環境で fetch_member が無い場合は誤削除防止のため安全側 True
+                return True
+        return False
+
+    @commands.Cog.listener()
+    async def on_member_remove(self, member: discord.Member) -> None:
+        """サーバー退出時: 当該ギルドのクローン話者設定を解除し、共有ギルド 0 なら完全削除 (1号機のみ実行)"""
+        if self.bot_index != 1 or getattr(member, "bot", False):
+            return
+        guild_id = getattr(getattr(member, "guild", None), "id", None)
+        user_id = getattr(member, "id", None)
+        if not guild_id or not user_id:
+            return
+        fallback = self.config.default_speaker or "nanami"
+        try:
+            if hasattr(self.db, "remove_grantee_shares_on_guild_leave"):
+                await self.db.remove_grantee_shares_on_guild_leave(user_id, guild_id, fallback_speaker=fallback)
+            if hasattr(self.db, "reset_guild_user_clone_speaker"):
+                await self.db.reset_guild_user_clone_speaker(guild_id, user_id, fallback_speaker=fallback)
+            if not await self._user_has_any_shared_guild(user_id, exclude_guild_id=guild_id):
+                await purge_user_voice_clone_all(
+                    self.db,
+                    self.cache_manager,
+                    self.config.data_dir,
+                    user_id,
+                    fallback_speaker=fallback,
+                )
+        except Exception as e:
+            logger.warning(f"[VoiceClone] on_member_remove cleanup failed for user {user_id} in guild {guild_id}: {e}")
+
+    @commands.Cog.listener()
+    async def on_guild_remove(self, guild: discord.Guild) -> None:
+        """Bot キック/サーバー退出時: 共有ギルドが 0 になったクローンユーザーを冪等に完全削除"""
+        if self.bot_index != 1:
+            return
+        try:
+            await self.reconcile_departed_voice_clone_users(exclude_guild_id=getattr(guild, "id", None))
+        except Exception as e:
+            logger.warning(f"[VoiceClone] on_guild_remove cleanup failed for guild {getattr(guild, 'id', None)}: {e}")
+
+    async def reconcile_departed_voice_clone_users(self, exclude_guild_id: Optional[int] = None) -> int:
+        """イベント取りこぼし対策: 共有ギルドが 0 件のクローンユーザーを照合して完全削除"""
+        if not hasattr(self.db, "list_active_or_collecting_voice_clone_user_ids"):
+            return 0
+        fallback = self.config.default_speaker or "nanami"
+        user_ids = await self.db.list_active_or_collecting_voice_clone_user_ids()
+        purged_count = 0
+        for uid in user_ids:
+            if not await self._user_has_any_shared_guild(uid, exclude_guild_id=exclude_guild_id):
+                await purge_user_voice_clone_all(
+                    self.db,
+                    self.cache_manager,
+                    self.config.data_dir,
+                    uid,
+                    fallback_speaker=fallback,
+                )
+                purged_count += 1
+        return purged_count
 
     # --- 起動時VC復旧リスナー ---
 

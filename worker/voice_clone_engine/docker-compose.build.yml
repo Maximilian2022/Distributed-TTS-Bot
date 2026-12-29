@@ -1,0 +1,6 @@
+# 管理者明示のローカルビルド用オーバーライド (docker compose -f docker-compose.yml -f docker-compose.build.yml build)
+services:
+  voice-clone-engine:
+    build:
+      context: .
+      dockerfile: Dockerfile

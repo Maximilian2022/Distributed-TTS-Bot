@@ -34,6 +34,57 @@ from src.utils.worker_auth import agent_auth_headers
 
 logger = logging.getLogger(__name__)
 
+# ボイスクローン推論実行中ホストの参照カウンタ (同一ホスト上の通常 GPU ノードへ軽量ペナルティ +300ms)
+_VOICE_CLONE_BUSY_HOSTS: Dict[str, int] = {}
+VOICE_CLONE_COEXIST_PENALTY_MS: float = 300.0
+
+
+def _extract_host_key(url_or_host: str) -> str:
+    s = str(url_or_host or "").strip()
+    if not s:
+        return ""
+    if "://" in s:
+        try:
+            return (urlparse(s).hostname or "").strip().lower()
+        except Exception:
+            return ""
+    if ":" in s and not s.startswith("["):
+        return s.split(":", 1)[0].strip().lower()
+    return s.lower()
+
+
+def mark_voice_clone_host_busy(url_or_host: str) -> str:
+    host = _extract_host_key(url_or_host)
+    if host:
+        _VOICE_CLONE_BUSY_HOSTS[host] = _VOICE_CLONE_BUSY_HOSTS.get(host, 0) + 1
+    return host
+
+
+def unmark_voice_clone_host_busy(url_or_host: str) -> None:
+    host = _extract_host_key(url_or_host)
+    if not host:
+        return
+    cur = _VOICE_CLONE_BUSY_HOSTS.get(host, 0) - 1
+    if cur <= 0:
+        _VOICE_CLONE_BUSY_HOSTS.pop(host, None)
+    else:
+        _VOICE_CLONE_BUSY_HOSTS[host] = cur
+
+
+def is_voice_clone_host_busy(url_or_host: str) -> bool:
+    host = _extract_host_key(url_or_host)
+    return bool(host and _VOICE_CLONE_BUSY_HOSTS.get(host, 0) > 0)
+
+
+@contextmanager
+def voice_clone_host_busy_context(url_or_host: str) -> Iterator[None]:
+    host = mark_voice_clone_host_busy(url_or_host)
+    try:
+        yield
+    finally:
+        if host:
+            unmark_voice_clone_host_busy(host)
+
 _RE_STRIP_STYLE_SUFFIX = re.compile(r'[_\:]\d+$')
 
 # 動的Tierルーティング設定 (デフォルト: GPU+RAMDisk, CPU+RAMDisk, GPU+SSD, CPU+SSD)
@@ -1335,6 +1386,21 @@ class TTSNodePool:
         except Exception:
             return 0.0
 
+    def _clone_penalty_ms_for(self, node: TTSNode, available: Optional[List[TTSNode]] = None) -> float:
+        """クローン実行中ホストへ +300ms ペナルティ (別ホストに代替非 Modal GPU がある場合のみ適用)"""
+        if not is_voice_clone_host_busy(getattr(node, "url", "")):
+            return 0.0
+        pool_nodes = available if available is not None else self.nodes
+        has_alt_gpu = any(
+            n is not node
+            and n.has_gpu
+            and not getattr(n, "is_modal", False)
+            and n.is_available
+            and not is_voice_clone_host_busy(getattr(n, "url", ""))
+            for n in pool_nodes
+        )
+        return VOICE_CLONE_COEXIST_PENALTY_MS if has_alt_gpu else 0.0
+
     def predict_eta_ms(self, node: TTSNode, text_len: int) -> float:
         """今このノードに投入した場合の完了予測 (ms)。エンジンは実質直列 (CPU 実測) とみなし、処理中見込みを前に積む"""
         return (
@@ -1385,7 +1451,7 @@ class TTSNodePool:
             and not n.semaphore.locked()
         ]
         if idle_preferred_gpus:
-            return min(idle_preferred_gpus, key=lambda n: (self.predict_eta_ms(n, text_len), n.priority))
+            return min(idle_preferred_gpus, key=lambda n: (self.predict_eta_ms(n, text_len) + self._clone_penalty_ms_for(n, available=cands), n.priority))
 
         # 2. 空き自宅 GPU が無いとき、利用可能な Modal 群があるなら自宅 CPU より Modal をパッキング優先消費
         available_modals = [
@@ -1398,7 +1464,7 @@ class TTSNodePool:
             if n.has_gpu and not _is_burst_modal(n) and not n.semaphore.locked()
         ]
         if other_free_gpus:
-            return min(other_free_gpus, key=lambda n: (self.predict_eta_ms(n, text_len), n.priority))
+            return min(other_free_gpus, key=lambda n: (self.predict_eta_ms(n, text_len) + self._clone_penalty_ms_for(n, available=cands), n.priority))
         if available_modals:
             # コールド起動待ちが ETA を大きく悪化させる場合は自宅 CPU の方も候補に残す
             warm_modals = [n for n in available_modals if not is_cold_node(n)]
@@ -1419,7 +1485,7 @@ class TTSNodePool:
             if n.has_gpu and n.active_count == 0 and n.pending_est_ms <= 0.0 and not n.semaphore.locked()
         ]
         pool_cands = [n for n in cands if n.has_gpu] if idle_gpus else cands
-        return min(pool_cands, key=lambda n: (self.predict_eta_ms(n, text_len), n.priority))
+        return min(pool_cands, key=lambda n: (self.predict_eta_ms(n, text_len) + self._clone_penalty_ms_for(n, available=cands), n.priority))
 
     def peek_earliest_finish(
         self,
@@ -1559,6 +1625,7 @@ class TTSNodePool:
                     asyncio.create_task(n.try_remote_start())
 
         start = time.time()
+        marked_demand_ids: Set[str] = set()
         while time.time() - start < timeout:
             # ギルド専用ノード (exclusive_guild_id) および保有モデルのフィルタリング
             filtered_nodes = []
@@ -1566,10 +1633,23 @@ class TTSNodePool:
             for n in self.nodes:
                 if not n.is_available or not is_node_allowed_now(n):
                     continue
+                ex_gid = getattr(n, "exclusive_guild_id", None)
                 # モデル保有判定（ボランティア機等の未保有モデルへのリクエスト送出を完全防止）
                 if not (n.supports_model(self.engine_name, model_name) and n.supports_style(style_id)):
+                    if (
+                        self.engine_name.lower() == "coeiroink"
+                        and model_name
+                        and not has_idle_gpu_node
+                        and getattr(n, "is_modal", False)
+                        and not getattr(n, "budget_paused", False)
+                        and not n.supports_model(self.engine_name, model_name)
+                        and n.id not in marked_demand_ids
+                        and (not ex_gid or (target_gid_str and target_gid_str == str(ex_gid)))
+                    ):
+                        if hasattr(n, "mark_model_demand"):
+                            n.mark_model_demand()
+                        marked_demand_ids.add(n.id)
                     continue
-                ex_gid = getattr(n, "exclusive_guild_id", None)
                 if ex_gid:
                     # 特定ギルド専用ノード: リクエストのギルドIDと一致する場合のみ許可
                     if target_gid_str and target_gid_str == str(ex_gid):

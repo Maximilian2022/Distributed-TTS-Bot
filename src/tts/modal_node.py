@@ -198,6 +198,7 @@ class ModalServerlessNode(TTSNode):
         # コンテナごとの [最後の要求の終了時刻, 課金済み時刻] (同時に動いた台数分を計上する)
         self._billing_slots: List[List[float]] = []
         self._last_synth_monotonic: float = 0.0
+        self._pending_model_demand_monotonic: float = 0.0
         self._cold_start_ms: float = DEFAULT_COLD_START_MS
         self._consecutive_failures: int = 0
         self._engine_failures: Dict[str, int] = {}
@@ -239,6 +240,25 @@ class ModalServerlessNode(TTSNode):
     @property
     def cold_start_penalty_ms(self) -> float:  # type: ignore[override]
         return 0.0 if self.is_warm else self._cold_start_ms
+
+    def mark_model_demand(self) -> None:
+        """自宅 GPU 空き無し時に未保有 COEIROINK モデルの需要が発生したことを記録"""
+        self._pending_model_demand_monotonic = time.monotonic()
+
+    def work_activity_marker(self) -> float:
+        """自動更新の重複検査に用いる直近の仕事/需要マーカー"""
+        return max(self._last_synth_monotonic, self._pending_model_demand_monotonic)
+
+    def is_idle_after_work(self, now_mono: Optional[float] = None, grace_seconds: float = 20.0) -> bool:
+        """仕事で起こされた後（またはモデル需要発生後）にスリープへ戻り落ち着いているか"""
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        if self.active_count > 0 or (self._warmup_task is not None and not self._warmup_task.done()):
+            return False
+        if self._last_synth_monotonic > 0.0:
+            return (now - self._last_synth_monotonic) >= (float(self.scaledown_seconds) + float(grace_seconds))
+        if self._pending_model_demand_monotonic > 0.0:
+            return (now - self._pending_model_demand_monotonic) >= 5.0
+        return False
 
     @staticmethod
     def _usable_models(worker_record: Dict[str, Any]) -> Optional[List[str]]:

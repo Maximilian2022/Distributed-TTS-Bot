@@ -16,6 +16,12 @@ from pathlib import Path
 from contextlib import asynccontextmanager
 from src.utils.default_ng_words import DEFAULT_NG_WORDS
 from src.utils.security import encrypt_credential, decrypt_credential
+from src.utils.voice_clone_crypto import (
+    CLONE_SPEAKER_PREFIX,
+    is_clone_owner,
+    is_clone_speaker_id,
+    parse_clone_owner_id,
+)
 from src.stt.hayamimi_client import normalize_hayamimi_lang
 
 logger = logging.getLogger(__name__)
@@ -499,6 +505,12 @@ class Database:
                 if "tts_translate_lang" not in cols:
                     await db.execute("ALTER TABLE guild_settings ADD COLUMN tts_translate_lang TEXT DEFAULT 'en'")
                     logger.info("Migrated guild_settings table: added tts_translate_lang column")
+                if "voice_clone_allowlist_enabled" not in cols:
+                    await db.execute("ALTER TABLE guild_settings ADD COLUMN voice_clone_allowlist_enabled INTEGER NOT NULL DEFAULT 1")
+                    logger.info("Migrated guild_settings table: added voice_clone_allowlist_enabled column")
+                if "voice_clone_guild_all_enabled" not in cols:
+                    await db.execute("ALTER TABLE guild_settings ADD COLUMN voice_clone_guild_all_enabled INTEGER NOT NULL DEFAULT 0")
+                    logger.info("Migrated guild_settings table: added voice_clone_guild_all_enabled column")
                 if "local_tts_kanji_reading" not in cols:
                     await db.execute("ALTER TABLE guild_settings ADD COLUMN local_tts_kanji_reading INTEGER DEFAULT 1")
                     logger.info("Migrated guild_settings table: added local_tts_kanji_reading column")
@@ -791,6 +803,9 @@ class Database:
             if "allow_background" not in mw_cols:
                 await db.execute("ALTER TABLE modal_workers ADD COLUMN allow_background INTEGER NOT NULL DEFAULT 0")
                 logger.info("Migrated modal_workers: added allow_background column")
+            if "app_kind" not in mw_cols:
+                await db.execute("ALTER TABLE modal_workers ADD COLUMN app_kind TEXT NOT NULL DEFAULT 'tts'")
+                logger.info("Migrated modal_workers: added app_kind column")
             await db.execute("CREATE INDEX IF NOT EXISTS idx_modal_workers_owner ON modal_workers(discord_user_id);")
 
             # Modal 月間推定稼働秒数・消費コスト集計 (UTC YYYY-MM)
@@ -861,6 +876,108 @@ class Database:
                     is_enabled INTEGER DEFAULT 1,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+
+            # 13. 本人限定ボイスクローン (HA スナップショット除外対象 / 生体情報・DEK は暗号化保存)
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS voice_clone_profiles (
+                    user_id INTEGER PRIMARY KEY,
+                    status TEXT NOT NULL DEFAULT 'none',
+                    consent_version TEXT NOT NULL DEFAULT '',
+                    consented_at TIMESTAMP,
+                    revoked_at TIMESTAMP,
+                    auto_collect_enabled INTEGER NOT NULL DEFAULT 0,
+                    wrapped_dek TEXT NOT NULL DEFAULT '',
+                    reference_rel_path TEXT NOT NULL DEFAULT '',
+                    reference_sha256 TEXT NOT NULL DEFAULT '',
+                    embedding_enc TEXT NOT NULL DEFAULT '',
+                    session_match_count INTEGER NOT NULL DEFAULT 0,
+                    last_session_id TEXT NOT NULL DEFAULT '',
+                    epoch INTEGER NOT NULL DEFAULT 1,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS voice_clone_samples (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    guild_id INTEGER NOT NULL DEFAULT 0,
+                    session_id TEXT NOT NULL DEFAULT '',
+                    source_type TEXT NOT NULL DEFAULT 'auto_vc',
+                    rel_path TEXT NOT NULL,
+                    duration_sec REAL NOT NULL DEFAULT 0.0,
+                    ecapa_similarity REAL,
+                    quality_score REAL,
+                    status TEXT NOT NULL DEFAULT 'queued',
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            await db.execute("""
+                CREATE INDEX IF NOT EXISTS idx_vc_samples_user_status
+                ON voice_clone_samples(user_id, status)
+            """)
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS voice_clone_reports (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    target_user_id INTEGER NOT NULL,
+                    reporter_user_id INTEGER NOT NULL,
+                    guild_id INTEGER NOT NULL DEFAULT 0,
+                    reason TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'open',
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    resolved_at TIMESTAMP
+                )
+            """)
+            await db.execute("""
+                CREATE INDEX IF NOT EXISTS idx_vc_reports_target_status
+                ON voice_clone_reports(target_user_id, status)
+            """)
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS voice_clone_collect_locks (
+                    user_id INTEGER PRIMARY KEY,
+                    bot_index INTEGER NOT NULL,
+                    guild_id INTEGER NOT NULL,
+                    session_id TEXT NOT NULL,
+                    expires_at REAL NOT NULL
+                )
+            """)
+            # Phase 2 / 3b マイグレーション: 共有許可・クラウド処理同意
+            async with db.execute("PRAGMA table_info(voice_clone_profiles)") as cur:
+                vcp_cols = {row[1] for row in await cur.fetchall()}
+            for col_name, col_ddl in (
+                ("share_mode", "TEXT NOT NULL DEFAULT 'private'"),
+                ("share_epoch", "INTEGER NOT NULL DEFAULT 1"),
+                ("share_consent_version", "TEXT NOT NULL DEFAULT ''"),
+                ("cloud_consent_version", "TEXT NOT NULL DEFAULT ''"),
+                ("cloud_inference_allowed", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if col_name not in vcp_cols:
+                    await db.execute(f"ALTER TABLE voice_clone_profiles ADD COLUMN {col_name} {col_ddl}")
+                    logger.info(f"Migrated voice_clone_profiles: added {col_name} column")
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS voice_clone_shares (
+                    owner_user_id INTEGER NOT NULL,
+                    guild_id INTEGER NOT NULL,
+                    grantee_user_id INTEGER NOT NULL DEFAULT 0,
+                    share_consent_version TEXT NOT NULL DEFAULT '',
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (owner_user_id, guild_id, grantee_user_id)
+                )
+            """)
+            await db.execute("""
+                CREATE INDEX IF NOT EXISTS idx_vc_shares_guild_grantee
+                ON voice_clone_shares(guild_id, grantee_user_id)
+            """)
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS voice_clone_usage_audit (
+                    owner_user_id INTEGER NOT NULL,
+                    grantee_user_id INTEGER NOT NULL,
+                    guild_id INTEGER NOT NULL,
+                    day TEXT NOT NULL,
+                    count INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (owner_user_id, grantee_user_id, guild_id, day)
                 )
             """)
 
@@ -1133,6 +1250,10 @@ class Database:
         strip_name_brackets: Optional[bool] = None
     ) -> Dict[str, Any]:
         """指定ギルドでのユーザー個別音声設定を更新"""
+        if is_clone_speaker_id(speaker_id) and not is_clone_owner(speaker_id, user_id):
+            owner_id = parse_clone_owner_id(speaker_id)
+            if not (owner_id and await self.check_voice_clone_share_grant(owner_id, guild_id, user_id)):
+                raise ValueError("Cannot assign another user's voice clone speaker")
         current = await self.get_guild_user_settings(guild_id, user_id)
         if not current:
             base = await self.get_user_settings(user_id)
@@ -1399,6 +1520,10 @@ class Database:
             if not source:
                 return None
 
+        src_speaker = source["speaker_id"]
+        if is_clone_speaker_id(src_speaker) and not is_clone_owner(src_speaker, user_id):
+            raise ValueError("Cannot sync another user's voice clone speaker")
+
         updated = await self.update_guild_user_settings(
             guild_id=to_guild_id,
             user_id=user_id,
@@ -1491,6 +1616,10 @@ class Database:
         """
         ユーザー設定を更新。guild_id が指定されている場合はギルド個別設定を更新。
         """
+        if is_clone_speaker_id(speaker_id) and not is_clone_owner(speaker_id, user_id):
+            owner_id = parse_clone_owner_id(speaker_id)
+            if not (guild_id and owner_id and await self.check_voice_clone_share_grant(owner_id, guild_id, user_id)):
+                raise ValueError("Cannot assign another user's voice clone speaker")
         if guild_id:
             return await self.update_guild_user_settings(
                 guild_id=guild_id,
@@ -4021,6 +4150,7 @@ class Database:
             "monthly_budget_usd": float(row_dict.get("monthly_budget_usd") or 28.0),
             "auto_resume_monthly": bool(row_dict.get("auto_resume_monthly", 1)),
             "allow_background": bool(row_dict.get("allow_background") or 0),
+            "app_kind": str(row_dict.get("app_kind") or "tts"),
             "exclusive_guild_id": str(row_dict["exclusive_guild_id"]) if row_dict.get("exclusive_guild_id") else None,
             "enabled": bool(row_dict.get("enabled", 1)),
             "status": str(row_dict.get("status") or "registered"),
@@ -4077,13 +4207,17 @@ class Database:
         auto_resume_monthly: bool = True,
         allow_background: bool = False,
         exclusive_guild_id: Optional[str] = None,
+        app_kind: str = "tts",
     ) -> Dict[str, Any]:
         """Modal ワーカーを新規登録 (API トークンは AES-256-GCM で暗号化保存)"""
+        eff_app_kind = "voice_clone" if str(app_kind or "tts").strip().lower() == "voice_clone" else "tts"
+        if eff_app_kind == "voice_clone" and not is_admin_worker:
+            raise PermissionError("VoiceClone Modal worker requires admin privileges")
         short = secrets.token_hex(6)
         worker_id = f"mw_{short}"
-        app_name = f"ttsbot-modal-{short}"
-        volume_name = f"ttsbot-ci-{short}"
-        eff_engines = list(engines) if engines else ["voicevox", "coeiroink"]
+        app_name = f"ttsbot-vc-modal-{short}" if eff_app_kind == "voice_clone" else f"ttsbot-modal-{short}"
+        volume_name = "" if eff_app_kind == "voice_clone" else f"ttsbot-ci-{short}"
+        eff_engines = [] if eff_app_kind == "voice_clone" else (list(engines) if engines else ["voicevox", "coeiroink"])
         ex_gid = str(exclusive_guild_id).strip() if exclusive_guild_id else None
         async with self.get_connection() as db:
             await db.execute(
@@ -4095,8 +4229,8 @@ class Database:
                     engines_json, coeiroink_sync_mode, gpu_type,
                     scaledown_seconds, max_containers, routing_mode,
                     monthly_budget_usd, auto_resume_monthly, allow_background, exclusive_guild_id,
-                    enabled, status
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'registered')
+                    app_kind, enabled, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'registered')
                 """,
                 (
                     worker_id,
@@ -4120,6 +4254,7 @@ class Database:
                     1 if auto_resume_monthly else 0,
                     1 if allow_background else 0,
                     ex_gid,
+                    eff_app_kind,
                 ),
             )
             await db.commit()
@@ -4469,6 +4604,1038 @@ class Database:
             )
             await db.commit()
             return cur.rowcount or 0
+
+    # --- 本人限定ボイスクローン プロファイル・サンプル・通報 CRUD ---
+
+    async def get_voice_clone_profile(self, user_id: int) -> Optional[Dict[str, Any]]:
+        """指定ユーザーのボイスクローンプロファイルを取得"""
+        uid = int(user_id)
+        if uid <= 0:
+            return None
+        async with self.get_connection() as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                """
+                SELECT user_id, status, consent_version, consented_at, revoked_at,
+                       auto_collect_enabled, wrapped_dek, reference_rel_path,
+                       reference_sha256, embedding_enc, session_match_count,
+                       last_session_id, epoch,
+                       share_mode, share_epoch, share_consent_version,
+                       cloud_consent_version, cloud_inference_allowed,
+                       created_at, updated_at
+                FROM voice_clone_profiles
+                WHERE user_id = ?
+                """,
+                (uid,),
+            ) as cur:
+                row = await cur.fetchone()
+                return dict(row) if row else None
+
+    async def is_voice_clone_active_for_epoch(
+        self,
+        user_id: int,
+        expected_epoch: Optional[int] = None,
+    ) -> Tuple[bool, int]:
+        """プロファイルが active かつ DEK 保有済みで、指定 epoch と一致するかを検証"""
+        try:
+            uid = int(user_id)
+        except (TypeError, ValueError):
+            return False, 0
+        if uid <= 0:
+            return False, 0
+        async with self.get_connection() as db:
+            async with db.execute(
+                "SELECT status, wrapped_dek, epoch FROM voice_clone_profiles WHERE user_id = ?",
+                (uid,),
+            ) as cur:
+                row = await cur.fetchone()
+        if not row:
+            return False, 0
+        status, wrapped_dek, epoch = row[0], row[1], int(row[2] or 0)
+        is_active = (status == "active") and bool(wrapped_dek)
+        if not is_active:
+            return False, epoch
+        if expected_epoch is not None and epoch != int(expected_epoch):
+            return False, epoch
+        return True, epoch
+
+    async def get_voice_clone_auth_record(self, user_id: int) -> Optional[Dict[str, Any]]:
+        """認可判定専用（キャッシュ非経由）でプロファイル最小限フィールドを取得。"""
+        try:
+            uid = int(user_id)
+        except (TypeError, ValueError):
+            return None
+        if uid <= 0:
+            return None
+        async with self.get_connection() as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                """
+                SELECT user_id, status, wrapped_dek, epoch,
+                       share_mode, share_epoch, share_consent_version,
+                       cloud_inference_allowed
+                FROM voice_clone_profiles
+                WHERE user_id = ?
+                """,
+                (uid,),
+            ) as cur:
+                row = await cur.fetchone()
+                return dict(row) if row else None
+
+    async def get_guild_voice_clone_share_policy(self, guild_id: int) -> Dict[str, bool]:
+        """ギルドの共有ポリシーを取得（U2 折衷: allowlist 既定 ON / guild_all 既定 OFF、キャッシュ非経由）。"""
+        gid = int(guild_id)
+        async with self.get_connection() as db:
+            async with db.execute(
+                "SELECT voice_clone_allowlist_enabled, voice_clone_guild_all_enabled FROM guild_settings WHERE guild_id = ?",
+                (gid,),
+            ) as cur:
+                row = await cur.fetchone()
+        if not row:
+            return {"allowlist_enabled": True, "guild_all_enabled": False}
+        return {
+            "allowlist_enabled": bool(1 if row[0] is None else row[0]),
+            "guild_all_enabled": bool(row[1] or 0),
+        }
+
+    async def set_guild_voice_clone_share_policy(
+        self,
+        guild_id: int,
+        allowlist_enabled: Optional[bool] = None,
+        guild_all_enabled: Optional[bool] = None,
+    ) -> Dict[str, bool]:
+        gid = int(guild_id)
+        cur_pol = await self.get_guild_voice_clone_share_policy(gid)
+        new_allow = cur_pol["allowlist_enabled"] if allowlist_enabled is None else bool(allowlist_enabled)
+        new_all = cur_pol["guild_all_enabled"] if guild_all_enabled is None else bool(guild_all_enabled)
+        async with self.get_connection() as db:
+            await db.execute(
+                """
+                INSERT INTO guild_settings (guild_id, voice_clone_allowlist_enabled, voice_clone_guild_all_enabled, updated_at)
+                VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(guild_id) DO UPDATE SET
+                    voice_clone_allowlist_enabled = excluded.voice_clone_allowlist_enabled,
+                    voice_clone_guild_all_enabled = excluded.voice_clone_guild_all_enabled,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (gid, 1 if new_allow else 0, 1 if new_all else 0),
+            )
+            await db.commit()
+        return {"allowlist_enabled": new_allow, "guild_all_enabled": new_all}
+
+    async def check_voice_clone_share_grant(self, owner_id: int, guild_id: int, requester_id: int) -> bool:
+        """キャッシュ非経由で共有許可とギルドポリシー（U2 折衷）を厳密検証。"""
+        oid, gid, rid = int(owner_id), int(guild_id), int(requester_id)
+        if oid <= 0 or gid <= 0 or rid <= 0 or oid == rid:
+            return False
+        pol = await self.get_guild_voice_clone_share_policy(gid)
+        if not pol["allowlist_enabled"] and not pol["guild_all_enabled"]:
+            return False
+        async with self.get_connection() as db:
+            async with db.execute(
+                """
+                SELECT grantee_user_id FROM voice_clone_shares
+                WHERE owner_user_id = ? AND guild_id = ? AND grantee_user_id IN (?, 0)
+                """,
+                (oid, gid, rid),
+            ) as cur:
+                rows = await cur.fetchall()
+        found = {int(r[0]) for r in rows}
+        if rid in found and pol["allowlist_enabled"]:
+            return True
+        if 0 in found and pol["guild_all_enabled"]:
+            return True
+        return False
+
+    async def _reset_other_users_clone_speaker(
+        self,
+        db: Any,
+        owner_id: int,
+        fallback_speaker: str = "nanami",
+        guild_id: Optional[int] = None,
+        only_grantee_id: Optional[int] = None,
+    ) -> List[int]:
+        """共有 OFF / 縮小 / 撤回時に他ユーザーの話者設定をリセットし、影響 user_id 一覧を返す。"""
+        clone_spk = f"{CLONE_SPEAKER_PREFIX}{int(owner_id)}"
+        affected: set[int] = set()
+        gu_where = ["speaker_id = ?", "user_id != ?"]
+        gu_params: List[Any] = [clone_spk, int(owner_id)]
+        if guild_id is not None:
+            gu_where.append("guild_id = ?")
+            gu_params.append(int(guild_id))
+        if only_grantee_id is not None:
+            gu_where.append("user_id = ?")
+            gu_params.append(int(only_grantee_id))
+        async with db.execute(f"SELECT DISTINCT user_id FROM guild_user_settings WHERE {' AND '.join(gu_where)}", tuple(gu_params)) as cur:
+            for r in await cur.fetchall():
+                affected.add(int(r[0]))
+        await db.execute(
+            f"UPDATE guild_user_settings SET speaker_id = ?, updated_at = CURRENT_TIMESTAMP WHERE {' AND '.join(gu_where)}",
+            (fallback_speaker, *gu_params),
+        )
+        u_where = ["speaker_id = ?", "user_id != ?"]
+        u_params: List[Any] = [clone_spk, int(owner_id)]
+        if only_grantee_id is not None:
+            u_where.append("user_id = ?")
+            u_params.append(int(only_grantee_id))
+        if guild_id is None or only_grantee_id is not None:
+            async with db.execute(f"SELECT DISTINCT user_id FROM user_settings WHERE {' AND '.join(u_where)}", tuple(u_params)) as cur:
+                for r in await cur.fetchall():
+                    affected.add(int(r[0]))
+            await db.execute(
+                f"UPDATE user_settings SET speaker_id = ?, updated_at = CURRENT_TIMESTAMP WHERE {' AND '.join(u_where)}",
+                (fallback_speaker, *u_params),
+            )
+        return sorted(affected)
+
+    async def set_voice_clone_share_config(
+        self,
+        owner_id: int,
+        guild_id: int,
+        mode: str,
+        grantee_ids: Optional[List[int]] = None,
+        share_consent_version: str = "2026-12-share-v1",
+        fallback_speaker: str = "nanami",
+    ) -> Dict[str, Any]:
+        """owner のサーバー単位共有設定を更新し、縮小・OFF 時は share_epoch++ と影響キャッシュ無効化を実行。"""
+        oid, gid = int(owner_id), int(guild_id)
+        norm_mode = str(mode or "private").strip().lower()
+        if norm_mode not in ("private", "guild_allowlist", "guild_all"):
+            raise ValueError(f"Invalid share_mode: {mode!r}")
+        if norm_mode != "private":
+            pol = await self.get_guild_voice_clone_share_policy(gid)
+            if norm_mode == "guild_allowlist" and not pol["allowlist_enabled"]:
+                raise PermissionError("このサーバーでは管理者が個別共有を禁止しています。")
+            if norm_mode == "guild_all" and not pol["guild_all_enabled"]:
+                raise PermissionError("このサーバーでは全員共有がまだ許可されていません（管理者許可が必要）。")
+
+        clean_grantees: List[int] = []
+        if norm_mode == "guild_allowlist":
+            for raw_id in (grantee_ids or []):
+                try:
+                    val = int(raw_id)
+                except (TypeError, ValueError):
+                    continue
+                if val > 0 and val != oid and val not in clean_grantees:
+                    clean_grantees.append(val)
+
+        affected_users: List[int] = []
+        async with self.get_connection() as db:
+            async with db.execute(
+                "SELECT grantee_user_id FROM voice_clone_shares WHERE owner_user_id = ? AND guild_id = ?",
+                (oid, gid),
+            ) as cur:
+                prev_grantees = {int(r[0]) for r in await cur.fetchall()}
+
+            await db.execute(
+                "DELETE FROM voice_clone_shares WHERE owner_user_id = ? AND guild_id = ?",
+                (oid, gid),
+            )
+            consent_ver = str(share_consent_version or "2026-12-share-v1") if norm_mode != "private" else ""
+            new_grantees_set: set[int] = set()
+            if norm_mode == "guild_allowlist":
+                for g_uid in clean_grantees:
+                    await db.execute(
+                        """
+                        INSERT OR REPLACE INTO voice_clone_shares (owner_user_id, guild_id, grantee_user_id, share_consent_version)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        (oid, gid, g_uid, consent_ver),
+                    )
+                    new_grantees_set.add(g_uid)
+            elif norm_mode == "guild_all":
+                await db.execute(
+                    """
+                    INSERT OR REPLACE INTO voice_clone_shares (owner_user_id, guild_id, grantee_user_id, share_consent_version)
+                    VALUES (?, ?, 0, ?)
+                    """,
+                    (oid, gid, consent_ver),
+                )
+                new_grantees_set.add(0)
+
+            shrunk = bool(prev_grantees - new_grantees_set) or norm_mode == "private"
+            if shrunk:
+                await db.execute(
+                    """
+                    UPDATE voice_clone_profiles
+                    SET share_mode = ?, share_epoch = share_epoch + 1,
+                        share_consent_version = CASE WHEN ? != '' THEN ? ELSE share_consent_version END,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE user_id = ?
+                    """,
+                    (norm_mode, consent_ver, consent_ver, oid),
+                )
+                if norm_mode == "private" or (0 in prev_grantees and 0 not in new_grantees_set):
+                    affected_users = await self._reset_other_users_clone_speaker(db, oid, fallback_speaker, guild_id=gid)
+                else:
+                    for rem_uid in (prev_grantees - new_grantees_set):
+                        if rem_uid > 0:
+                            affected_users.extend(
+                                await self._reset_other_users_clone_speaker(db, oid, fallback_speaker, guild_id=gid, only_grantee_id=rem_uid)
+                            )
+            else:
+                await db.execute(
+                    """
+                    UPDATE voice_clone_profiles
+                    SET share_mode = ?,
+                        share_consent_version = CASE WHEN ? != '' THEN ? ELSE share_consent_version END,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE user_id = ?
+                    """,
+                    (norm_mode, consent_ver, consent_ver, oid),
+                )
+            async with db.execute("SELECT share_epoch FROM voice_clone_profiles WHERE user_id = ?", (oid,)) as ecur:
+                erow = await ecur.fetchone()
+                new_share_epoch = int(erow[0]) if erow else 1
+            await db.commit()
+
+        for au in set(affected_users):
+            self.invalidate_user_cache(user_id=au)
+        return {
+            "share_mode": norm_mode,
+            "share_epoch": new_share_epoch,
+            "grantees": sorted(new_grantees_set),
+            "shrunk": shrunk,
+            "reset_users": len(set(affected_users)),
+        }
+
+    async def remove_voice_clone_share_grantee(
+        self,
+        owner_id: int,
+        guild_id: int,
+        grantee_id: int,
+        fallback_speaker: str = "nanami",
+    ) -> Dict[str, Any]:
+        """特定 grantee（または 0=全員）の共有を即時取消。"""
+        oid, gid, g_uid = int(owner_id), int(guild_id), int(grantee_id)
+        affected: List[int] = []
+        async with self.get_connection() as db:
+            cur = await db.execute(
+                "DELETE FROM voice_clone_shares WHERE owner_user_id = ? AND guild_id = ? AND grantee_user_id = ?",
+                (oid, gid, g_uid),
+            )
+            removed = cur.rowcount or 0
+            await db.execute(
+                "UPDATE voice_clone_profiles SET share_epoch = share_epoch + 1, updated_at = CURRENT_TIMESTAMP WHERE user_id = ?",
+                (oid,),
+            )
+            affected = await self._reset_other_users_clone_speaker(
+                db, oid, fallback_speaker, guild_id=gid, only_grantee_id=(None if g_uid == 0 else g_uid)
+            )
+            async with db.execute("SELECT share_epoch FROM voice_clone_profiles WHERE user_id = ?", (oid,)) as ecur:
+                erow = await ecur.fetchone()
+                new_sep = int(erow[0]) if erow else 1
+            await db.commit()
+        for au in set(affected):
+            self.invalidate_user_cache(user_id=au)
+        return {"removed": removed, "share_epoch": new_sep, "reset_users": len(set(affected))}
+
+    async def remove_grantee_shares_on_guild_leave(
+        self,
+        grantee_id: int,
+        guild_id: int,
+        fallback_speaker: str = "nanami",
+    ) -> int:
+        rid, gid = int(grantee_id), int(guild_id)
+        async with self.get_connection() as db:
+            cur = await db.execute(
+                "DELETE FROM voice_clone_shares WHERE grantee_user_id = ? AND guild_id = ?",
+                (rid, gid),
+            )
+            removed = cur.rowcount or 0
+            await db.execute(
+                """
+                UPDATE guild_user_settings
+                SET speaker_id = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE user_id = ? AND guild_id = ? AND speaker_id LIKE ?
+                """,
+                (fallback_speaker, rid, gid, f"{CLONE_SPEAKER_PREFIX}%"),
+            )
+            await db.commit()
+        if removed:
+            self.invalidate_user_cache(user_id=rid)
+        return removed
+
+    async def list_voice_clone_shares_by_owner(self, owner_id: int, guild_id: Optional[int] = None) -> List[Dict[str, Any]]:
+        oid = int(owner_id)
+        sql = "SELECT owner_user_id, guild_id, grantee_user_id, share_consent_version, created_at FROM voice_clone_shares WHERE owner_user_id = ?"
+        params: List[Any] = [oid]
+        if guild_id is not None:
+            sql += " AND guild_id = ?"
+            params.append(int(guild_id))
+        sql += " ORDER BY created_at DESC"
+        async with self.get_connection() as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(sql, tuple(params)) as cur:
+                return [dict(r) for r in await cur.fetchall()]
+
+    async def list_shared_voice_clones_for_user(self, requester_id: int, guild_id: int) -> List[Dict[str, Any]]:
+        rid, gid = int(requester_id), int(guild_id)
+        if rid <= 0 or gid <= 0:
+            return []
+        pol = await self.get_guild_voice_clone_share_policy(gid)
+        if not pol["allowlist_enabled"] and not pol["guild_all_enabled"]:
+            return []
+        async with self.get_connection() as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                """
+                SELECT DISTINCT s.owner_user_id, s.grantee_user_id, p.share_epoch
+                FROM voice_clone_shares s
+                JOIN voice_clone_profiles p ON p.user_id = s.owner_user_id
+                WHERE s.guild_id = ?
+                  AND s.owner_user_id != ?
+                  AND s.grantee_user_id IN (?, 0)
+                  AND p.status = 'active'
+                  AND p.wrapped_dek != ''
+                  AND p.share_consent_version != ''
+                """,
+                (gid, rid, rid),
+            ) as cur:
+                rows = await cur.fetchall()
+        seen: set[int] = set()
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            oid = int(r["owner_user_id"])
+            gr = int(r["grantee_user_id"])
+            if gr == rid and not pol["allowlist_enabled"]:
+                continue
+            if gr == 0 and not pol["guild_all_enabled"]:
+                continue
+            if oid not in seen:
+                seen.add(oid)
+                out.append({"owner_user_id": oid, "share_epoch": int(r["share_epoch"] or 1)})
+        return out
+
+    async def record_voice_clone_share_usage(
+        self,
+        owner_id: int,
+        grantee_id: int,
+        guild_id: int,
+        daily_limit: int = 50,
+    ) -> Tuple[bool, int]:
+        """共有利用回数を日次監査テーブルへ加算し、上限以内なら (True, count) を返す（本文は保存しない）。"""
+        from datetime import datetime, timezone
+        oid, rid, gid = int(owner_id), int(grantee_id), int(guild_id)
+        day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        async with self.get_connection() as db:
+            async with db.execute(
+                "SELECT count FROM voice_clone_usage_audit WHERE owner_user_id = ? AND grantee_user_id = ? AND guild_id = ? AND day = ?",
+                (oid, rid, gid, day),
+            ) as cur:
+                row = await cur.fetchone()
+            cur_cnt = int(row[0]) if row else 0
+            if cur_cnt >= int(daily_limit):
+                return False, cur_cnt
+            await db.execute(
+                """
+                INSERT INTO voice_clone_usage_audit (owner_user_id, grantee_user_id, guild_id, day, count)
+                VALUES (?, ?, ?, ?, 1)
+                ON CONFLICT(owner_user_id, grantee_user_id, guild_id, day) DO UPDATE SET
+                    count = voice_clone_usage_audit.count + 1
+                """,
+                (oid, rid, gid, day),
+            )
+            await db.commit()
+        return True, cur_cnt + 1
+
+    async def list_voice_clone_usage_audit(self, owner_id: int, limit: int = 100) -> List[Dict[str, Any]]:
+        oid = int(owner_id)
+        async with self.get_connection() as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                """
+                SELECT owner_user_id, grantee_user_id, guild_id, day, count
+                FROM voice_clone_usage_audit
+                WHERE owner_user_id = ?
+                ORDER BY day DESC, count DESC
+                LIMIT ?
+                """,
+                (oid, max(1, min(500, int(limit or 100)))),
+            ) as cur:
+                return [dict(r) for r in await cur.fetchall()]
+
+    async def set_voice_clone_cloud_consent(
+        self,
+        user_id: int,
+        allowed: bool,
+        consent_version: str = "2026-12-cloud-v1",
+    ) -> Optional[Dict[str, Any]]:
+        uid = int(user_id)
+        async with self.get_connection() as db:
+            await db.execute(
+                """
+                UPDATE voice_clone_profiles
+                SET cloud_inference_allowed = ?,
+                    cloud_consent_version = CASE WHEN ? THEN ? ELSE '' END,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE user_id = ?
+                """,
+                (1 if allowed else 0, 1 if allowed else 0, str(consent_version), uid),
+            )
+            await db.commit()
+        return await self.get_voice_clone_profile(uid)
+
+    async def emergency_disable_all_voice_clone_sharing(self, fallback_speaker: str = "nanami") -> Dict[str, Any]:
+        """緊急ロールバック: 全共有を即時解除し、他人の clone:* 話者設定を一括リセット。"""
+        affected: set[int] = set()
+        async with self.get_connection() as db:
+            cur_s = await db.execute("DELETE FROM voice_clone_shares")
+            deleted_shares = cur_s.rowcount or 0
+            await db.execute(
+                "UPDATE voice_clone_profiles SET share_mode = 'private', share_epoch = share_epoch + 1, updated_at = CURRENT_TIMESTAMP"
+            )
+            async with db.execute("SELECT user_id, guild_id, speaker_id FROM guild_user_settings WHERE speaker_id LIKE ?", (f"{CLONE_SPEAKER_PREFIX}%",)) as cur:
+                g_rows = await cur.fetchall()
+            reset_gu = 0
+            for uid_r, gid_r, spk_r in g_rows:
+                if spk_r != f"{CLONE_SPEAKER_PREFIX}{uid_r}":
+                    affected.add(int(uid_r))
+                    await db.execute(
+                        "UPDATE guild_user_settings SET speaker_id = ?, updated_at = CURRENT_TIMESTAMP WHERE guild_id = ? AND user_id = ?",
+                        (fallback_speaker, gid_r, uid_r),
+                    )
+                    reset_gu += 1
+            async with db.execute("SELECT user_id, speaker_id FROM user_settings WHERE speaker_id LIKE ?", (f"{CLONE_SPEAKER_PREFIX}%",)) as cur:
+                u_rows = await cur.fetchall()
+            reset_u = 0
+            for uid_r, spk_r in u_rows:
+                if spk_r != f"{CLONE_SPEAKER_PREFIX}{uid_r}":
+                    affected.add(int(uid_r))
+                    await db.execute(
+                        "UPDATE user_settings SET speaker_id = ?, updated_at = CURRENT_TIMESTAMP WHERE user_id = ?",
+                        (fallback_speaker, uid_r),
+                    )
+                    reset_u += 1
+            await db.commit()
+        for au in affected:
+            self.invalidate_user_cache(user_id=au)
+        return {"deleted_shares": deleted_shares, "reset_settings": reset_gu + reset_u}
+
+    async def upsert_voice_clone_consent(
+        self,
+        user_id: int,
+        consent_version: str,
+        wrapped_dek: str,
+        auto_collect_enabled: bool = True,
+    ) -> Dict[str, Any]:
+        """同意記録とラップ済み DEK を保存し、epoch をインクリメントして collecting へ遷移"""
+        uid = int(user_id)
+        if uid <= 0:
+            raise ValueError("user_id must be a positive integer")
+        if not consent_version or not wrapped_dek:
+            raise ValueError("consent_version and wrapped_dek are required")
+        auto_int = 1 if auto_collect_enabled else 0
+        async with self.get_connection() as db:
+            await db.execute(
+                "DELETE FROM voice_clone_samples WHERE user_id = ?",
+                (uid,),
+            )
+            await db.execute(
+                """
+                INSERT INTO voice_clone_profiles (
+                    user_id, status, consent_version, consented_at, revoked_at,
+                    auto_collect_enabled, wrapped_dek, reference_rel_path,
+                    reference_sha256, embedding_enc, session_match_count,
+                    last_session_id, epoch, created_at, updated_at
+                )
+                VALUES (?, 'collecting', ?, CURRENT_TIMESTAMP, NULL, ?, ?, '', '', '', 0, '', 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    status = 'collecting',
+                    consent_version = excluded.consent_version,
+                    consented_at = CURRENT_TIMESTAMP,
+                    revoked_at = NULL,
+                    auto_collect_enabled = excluded.auto_collect_enabled,
+                    wrapped_dek = excluded.wrapped_dek,
+                    reference_rel_path = '',
+                    reference_sha256 = '',
+                    embedding_enc = '',
+                    session_match_count = 0,
+                    last_session_id = '',
+                    epoch = voice_clone_profiles.epoch + 1,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (uid, str(consent_version), auto_int, str(wrapped_dek)),
+            )
+            await db.commit()
+        return await self.get_voice_clone_profile(uid) or {}
+
+    async def update_voice_clone_profile_state(
+        self,
+        user_id: int,
+        *,
+        status: Optional[str] = None,
+        reference_rel_path: Optional[str] = None,
+        reference_sha256: Optional[str] = None,
+        embedding_enc: Optional[str] = None,
+        session_match_count: Optional[int] = None,
+        last_session_id: Optional[str] = None,
+        auto_collect_enabled: Optional[bool] = None,
+        bump_epoch: bool = False,
+        expected_epoch: Optional[int] = None,
+        allowed_current_statuses: Optional[Tuple[str, ...]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """ボイスクローンプロファイルの許可された状態列のみを更新 (任意で epoch / 現在 status 条件付き)。"""
+        uid = int(user_id)
+        if uid <= 0:
+            return None
+        allowed_statuses = {"none", "collecting", "pending_approval", "active", "revoked"}
+        sets: List[str] = []
+        params: List[Any] = []
+        if status is not None:
+            if status not in allowed_statuses:
+                raise ValueError(f"Invalid voice clone status: {status}")
+            sets.append("status = ?")
+            params.append(status)
+        if reference_rel_path is not None:
+            sets.append("reference_rel_path = ?")
+            params.append(str(reference_rel_path))
+        if reference_sha256 is not None:
+            sets.append("reference_sha256 = ?")
+            params.append(str(reference_sha256))
+        if embedding_enc is not None:
+            sets.append("embedding_enc = ?")
+            params.append(str(embedding_enc))
+        if session_match_count is not None:
+            sets.append("session_match_count = ?")
+            params.append(int(session_match_count))
+        if last_session_id is not None:
+            sets.append("last_session_id = ?")
+            params.append(str(last_session_id))
+        if auto_collect_enabled is not None:
+            sets.append("auto_collect_enabled = ?")
+            params.append(1 if auto_collect_enabled else 0)
+        if bump_epoch:
+            sets.append("epoch = epoch + 1")
+        if not sets:
+            return await self.get_voice_clone_profile(uid)
+        sets.append("updated_at = CURRENT_TIMESTAMP")
+        where_clauses = ["user_id = ?"]
+        where_params: List[Any] = [uid]
+        if expected_epoch is not None:
+            where_clauses.append("epoch = ?")
+            where_params.append(int(expected_epoch))
+        if allowed_current_statuses:
+            placeholders = ", ".join("?" for _ in allowed_current_statuses)
+            where_clauses.append(f"status IN ({placeholders})")
+            where_params.extend(str(s) for s in allowed_current_statuses)
+        params.extend(where_params)
+        async with self.get_connection() as db:
+            cur = await db.execute(
+                f"UPDATE voice_clone_profiles SET {', '.join(sets)} WHERE {' AND '.join(where_clauses)}",
+                tuple(params),
+            )
+            await db.commit()
+            if (cur.rowcount or 0) == 0:
+                return None
+        return await self.get_voice_clone_profile(uid)
+
+    async def delete_voice_clone_sample(self, user_id: int, sample_id: int) -> bool:
+        """競合ロールバック用に指定ユーザーの単一サンプル行を削除"""
+        uid = int(user_id)
+        sid = int(sample_id)
+        if uid <= 0 or sid <= 0:
+            return False
+        async with self.get_connection() as db:
+            cur = await db.execute(
+                "DELETE FROM voice_clone_samples WHERE user_id = ? AND id = ?",
+                (uid, sid),
+            )
+            await db.commit()
+            return (cur.rowcount or 0) > 0
+
+    async def add_voice_clone_sample(
+        self,
+        user_id: int,
+        guild_id: int,
+        session_id: str,
+        rel_path: str,
+        duration_sec: float = 0.0,
+        source_type: str = "auto_vc",
+        ecapa_similarity: Optional[float] = None,
+        quality_score: Optional[float] = None,
+        status: str = "queued",
+    ) -> int:
+        """ボイスクローン候補音声メタデータを登録"""
+        uid = int(user_id)
+        if uid <= 0:
+            raise ValueError("user_id must be a positive integer")
+        async with self.get_connection() as db:
+            cur = await db.execute(
+                """
+                INSERT INTO voice_clone_samples (
+                    user_id, guild_id, session_id, source_type, rel_path,
+                    duration_sec, ecapa_similarity, quality_score, status
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    uid,
+                    int(guild_id or 0),
+                    str(session_id or ""),
+                    str(source_type or "auto_vc"),
+                    str(rel_path),
+                    float(duration_sec or 0.0),
+                    float(ecapa_similarity) if ecapa_similarity is not None else None,
+                    float(quality_score) if quality_score is not None else None,
+                    str(status or "queued"),
+                ),
+            )
+            await db.commit()
+            return int(cur.lastrowid or 0)
+
+    async def list_voice_clone_samples(
+        self,
+        user_id: int,
+        status: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """指定ユーザーのボイスクローン候補サンプル一覧を取得"""
+        uid = int(user_id)
+        if uid <= 0:
+            return []
+        async with self.get_connection() as db:
+            db.row_factory = aiosqlite.Row
+            if status:
+                sql = (
+                    "SELECT id, user_id, guild_id, session_id, source_type, rel_path, "
+                    "duration_sec, ecapa_similarity, quality_score, status, created_at "
+                    "FROM voice_clone_samples WHERE user_id = ? AND status = ? ORDER BY id DESC"
+                )
+                params: Tuple[Any, ...] = (uid, str(status))
+            else:
+                sql = (
+                    "SELECT id, user_id, guild_id, session_id, source_type, rel_path, "
+                    "duration_sec, ecapa_similarity, quality_score, status, created_at "
+                    "FROM voice_clone_samples WHERE user_id = ? ORDER BY id DESC"
+                )
+                params = (uid,)
+            async with db.execute(sql, params) as cur:
+                rows = await cur.fetchall()
+                return [dict(r) for r in rows]
+
+    async def reset_guild_user_clone_speaker(
+        self,
+        guild_id: int,
+        user_id: int,
+        fallback_speaker: str = "nanami",
+    ) -> int:
+        """指定ギルドのクローン話者設定を既定話者へリセット (他ギルドにクローン設定が無ければグローバルも解除)"""
+        gid = int(guild_id)
+        uid = int(user_id)
+        prefix_like = f"{CLONE_SPEAKER_PREFIX}%"
+        reset_count = 0
+        async with self.get_connection() as db:
+            cur = await db.execute(
+                """
+                UPDATE guild_user_settings
+                SET speaker_id = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE guild_id = ? AND user_id = ? AND speaker_id LIKE ?
+                """,
+                (fallback_speaker, gid, uid, prefix_like),
+            )
+            reset_count += cur.rowcount or 0
+            async with db.execute(
+                "SELECT COUNT(*) FROM guild_user_settings WHERE user_id = ? AND speaker_id LIKE ?",
+                (uid, prefix_like),
+            ) as ccur:
+                remaining_row = await ccur.fetchone()
+                remaining = int(remaining_row[0]) if remaining_row else 0
+            if remaining == 0:
+                gcur = await db.execute(
+                    """
+                    UPDATE user_settings
+                    SET speaker_id = ?, updated_at = CURRENT_TIMESTAMP
+                    WHERE user_id = ? AND speaker_id LIKE ?
+                    """,
+                    (fallback_speaker, uid, prefix_like),
+                )
+                reset_count += gcur.rowcount or 0
+            await db.commit()
+        if reset_count > 0:
+            self.invalidate_user_cache(user_id=uid)
+        return reset_count
+
+    async def revoke_and_purge_voice_clone_db(
+        self,
+        user_id: int,
+        fallback_speaker: str = "nanami",
+    ) -> Dict[str, Any]:
+        """同意撤回・削除時に DEK 破棄・epoch インクリメント・サンプル全削除・話者リセットを冪等に実行"""
+        uid = int(user_id)
+        if uid <= 0:
+            return {"epoch": 0, "deleted_samples": 0, "reset_settings": 0}
+        prefix_like = f"{CLONE_SPEAKER_PREFIX}%"
+        owner_spk = f"{CLONE_SPEAKER_PREFIX}{uid}"
+        affected_users: set[int] = {uid}
+        async with self.get_connection() as db:
+            cur_s = await db.execute("DELETE FROM voice_clone_samples WHERE user_id = ?", (uid,))
+            deleted_samples = cur_s.rowcount or 0
+            await db.execute("DELETE FROM voice_clone_shares WHERE owner_user_id = ? OR grantee_user_id = ?", (uid, uid))
+            await db.execute("DELETE FROM voice_clone_usage_audit WHERE owner_user_id = ? OR grantee_user_id = ?", (uid, uid))
+            await db.execute(
+                """
+                INSERT INTO voice_clone_profiles (
+                    user_id, status, consent_version, consented_at, revoked_at,
+                    auto_collect_enabled, wrapped_dek, reference_rel_path,
+                    reference_sha256, embedding_enc, session_match_count,
+                    last_session_id, epoch, share_mode, share_epoch,
+                    share_consent_version, cloud_consent_version, cloud_inference_allowed,
+                    created_at, updated_at
+                )
+                VALUES (?, 'revoked', '', NULL, CURRENT_TIMESTAMP, 0, '', '', '', '', 0, '', 1, 'private', 1, '', '', 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    status = 'revoked',
+                    revoked_at = CURRENT_TIMESTAMP,
+                    auto_collect_enabled = 0,
+                    wrapped_dek = '',
+                    reference_rel_path = '',
+                    reference_sha256 = '',
+                    embedding_enc = '',
+                    session_match_count = 0,
+                    last_session_id = '',
+                    share_mode = 'private',
+                    share_epoch = voice_clone_profiles.share_epoch + 1,
+                    share_consent_version = '',
+                    cloud_consent_version = '',
+                    cloud_inference_allowed = 0,
+                    epoch = voice_clone_profiles.epoch + 1,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (uid,),
+            )
+            async with db.execute(
+                "SELECT epoch FROM voice_clone_profiles WHERE user_id = ?",
+                (uid,),
+            ) as ecur:
+                erow = await ecur.fetchone()
+                new_epoch = int(erow[0]) if erow else 1
+            async with db.execute(
+                "SELECT DISTINCT user_id FROM guild_user_settings WHERE (user_id = ? AND speaker_id LIKE ?) OR speaker_id = ?",
+                (uid, prefix_like, owner_spk),
+            ) as ucur1:
+                for r in await ucur1.fetchall():
+                    affected_users.add(int(r[0]))
+            async with db.execute(
+                "SELECT DISTINCT user_id FROM user_settings WHERE (user_id = ? AND speaker_id LIKE ?) OR speaker_id = ?",
+                (uid, prefix_like, owner_spk),
+            ) as ucur2:
+                for r in await ucur2.fetchall():
+                    affected_users.add(int(r[0]))
+            cur_gu = await db.execute(
+                """
+                UPDATE guild_user_settings
+                SET speaker_id = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE (user_id = ? AND speaker_id LIKE ?) OR speaker_id = ?
+                """,
+                (fallback_speaker, uid, prefix_like, owner_spk),
+            )
+            cur_u = await db.execute(
+                """
+                UPDATE user_settings
+                SET speaker_id = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE (user_id = ? AND speaker_id LIKE ?) OR speaker_id = ?
+                """,
+                (fallback_speaker, uid, prefix_like, owner_spk),
+            )
+            reset_settings = (cur_gu.rowcount or 0) + (cur_u.rowcount or 0)
+            await db.commit()
+        for au in affected_users:
+            self.invalidate_user_cache(user_id=au)
+        return {
+            "epoch": new_epoch,
+            "deleted_samples": deleted_samples,
+            "reset_settings": reset_settings,
+        }
+
+    async def list_active_or_collecting_voice_clone_user_ids(self) -> List[int]:
+        """active / collecting / pending_approval のボイスクローンユーザー ID 一覧を返す"""
+        async with self.get_connection() as db:
+            async with db.execute(
+                """
+                SELECT user_id FROM voice_clone_profiles
+                WHERE status IN ('collecting', 'pending_approval', 'active')
+                """
+            ) as cur:
+                rows = await cur.fetchall()
+                return [int(r[0]) for r in rows if r and r[0]]
+
+    async def create_voice_clone_report(
+        self,
+        target_user_id: int,
+        reporter_user_id: int,
+        guild_id: int,
+        reason: str,
+    ) -> int:
+        """ボイスクローンに関する第三者通報を記録"""
+        clean_reason = str(reason or "").strip()[:500]
+        async with self.get_connection() as db:
+            cur = await db.execute(
+                """
+                INSERT INTO voice_clone_reports (target_user_id, reporter_user_id, guild_id, reason, status)
+                VALUES (?, ?, ?, ?, 'open')
+                """,
+                (int(target_user_id), int(reporter_user_id), int(guild_id or 0), clean_reason),
+            )
+            await db.commit()
+            return int(cur.lastrowid or 0)
+
+    async def get_voice_clone_admin_stats(self) -> Dict[str, int]:
+        """管理者向けボイスクローン利用状況・未処理通報サマリーを取得"""
+        stats = {
+            "total": 0,
+            "active": 0,
+            "pending_approval": 0,
+            "collecting": 0,
+            "revoked": 0,
+            "open_reports": 0,
+        }
+        async with self.get_connection() as db:
+            async with db.execute(
+                "SELECT status, COUNT(*) FROM voice_clone_profiles GROUP BY status"
+            ) as cur:
+                rows = await cur.fetchall()
+            for st, cnt in rows:
+                c_int = int(cnt or 0)
+                stats["total"] += c_int
+                if st in ("active", "pending_approval", "collecting", "revoked"):
+                    stats[st] = c_int
+            async with db.execute(
+                "SELECT COUNT(*) FROM voice_clone_reports WHERE status = 'open'"
+            ) as rcur:
+                rrow = await rcur.fetchone()
+                stats["open_reports"] = int(rrow[0]) if rrow else 0
+        return stats
+
+    async def list_voice_clone_reports(
+        self,
+        status: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        """ボイスクローン通報一覧を取得 (管理者 UI 用)"""
+        lim = max(1, min(500, int(limit or 100)))
+        async with self.get_connection() as db:
+            db.row_factory = aiosqlite.Row
+            if status:
+                sql = (
+                    "SELECT id, target_user_id, reporter_user_id, guild_id, reason, status, created_at, resolved_at "
+                    "FROM voice_clone_reports WHERE status = ? ORDER BY id DESC LIMIT ?"
+                )
+                params: Tuple[Any, ...] = (str(status), lim)
+            else:
+                sql = (
+                    "SELECT id, target_user_id, reporter_user_id, guild_id, reason, status, created_at, resolved_at "
+                    "FROM voice_clone_reports ORDER BY id DESC LIMIT ?"
+                )
+                params = (lim,)
+            async with db.execute(sql, params) as cur:
+                rows = await cur.fetchall()
+                return [dict(r) for r in rows]
+
+    async def resolve_voice_clone_report(
+        self,
+        report_id: int,
+        status: str = "resolved",
+    ) -> Optional[Dict[str, Any]]:
+        """ボイスクローン通報のステータスを解決/却下へ更新"""
+        allowed = {"open", "resolved", "dismissed"}
+        st = str(status or "resolved").strip().lower()
+        if st not in allowed:
+            raise ValueError(f"Invalid report status: {st}")
+        rid = int(report_id)
+        async with self.get_connection() as db:
+            cur = await db.execute(
+                """
+                UPDATE voice_clone_reports
+                SET status = ?, resolved_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                """,
+                (st, rid),
+            )
+            await db.commit()
+            if (cur.rowcount or 0) == 0:
+                return None
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                "SELECT id, target_user_id, reporter_user_id, guild_id, reason, status, created_at, resolved_at "
+                "FROM voice_clone_reports WHERE id = ?",
+                (rid,),
+            ) as rcur:
+                row = await rcur.fetchone()
+                return dict(row) if row else None
+
+    async def acquire_voice_clone_collect_lock(
+        self,
+        user_id: int,
+        bot_index: int,
+        guild_id: int,
+        session_id: str,
+        ttl_sec: float = 120.0,
+    ) -> bool:
+        """マルチ Bot 環境での同一ユーザー重複収集を排他する DB ロックを取得・延長"""
+        uid = int(user_id)
+        bidx = int(bot_index)
+        gid = int(guild_id)
+        sid = str(session_id or "")
+        now = time.time()
+        expires = now + max(10.0, float(ttl_sec or 120.0))
+        async with self.get_connection() as db:
+            async with db.execute(
+                "SELECT bot_index, session_id, expires_at FROM voice_clone_collect_locks WHERE user_id = ?",
+                (uid,),
+            ) as cur:
+                row = await cur.fetchone()
+            if row is not None:
+                cur_bot, cur_sid, cur_exp = int(row[0]), str(row[1]), float(row[2] or 0.0)
+                if cur_exp > now and not (cur_bot == bidx and cur_sid == sid):
+                    return False
+                await db.execute(
+                    """
+                    UPDATE voice_clone_collect_locks
+                    SET bot_index = ?, guild_id = ?, session_id = ?, expires_at = ?
+                    WHERE user_id = ?
+                    """,
+                    (bidx, gid, sid, expires, uid),
+                )
+            else:
+                await db.execute(
+                    """
+                    INSERT OR IGNORE INTO voice_clone_collect_locks (user_id, bot_index, guild_id, session_id, expires_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (uid, bidx, gid, sid, expires),
+                )
+                async with db.execute(
+                    "SELECT bot_index, session_id FROM voice_clone_collect_locks WHERE user_id = ?",
+                    (uid,),
+                ) as ccur:
+                    check = await ccur.fetchone()
+                if not check or int(check[0]) != bidx or str(check[1]) != sid:
+                    await db.commit()
+                    return False
+            await db.commit()
+            return True
+
+    async def release_voice_clone_collect_lock(
+        self,
+        user_id: int,
+        bot_index: int,
+        session_id: Optional[str] = None,
+    ) -> None:
+        """保持中の収集ロックを解放"""
+        uid = int(user_id)
+        bidx = int(bot_index)
+        async with self.get_connection() as db:
+            if session_id:
+                await db.execute(
+                    "DELETE FROM voice_clone_collect_locks WHERE user_id = ? AND bot_index = ? AND session_id = ?",
+                    (uid, bidx, str(session_id)),
+                )
+            else:
+                await db.execute(
+                    "DELETE FROM voice_clone_collect_locks WHERE user_id = ? AND bot_index = ?",
+                    (uid, bidx),
+                )
+            await db.commit()
 
 
 

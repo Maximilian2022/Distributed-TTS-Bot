@@ -58,6 +58,29 @@ from src.utils.latency_profiler import latency_profiler
 from src.utils.alert_service import alert_service, SEVERITY_INFO, CATEGORY_BOT
 from src.utils.worker_log_collector import worker_log_collector
 from src.utils.model_manifest import build_all_models_summary, build_model_manifest
+from src.utils.voice_clone_policy import authorize_clone_use
+from src.utils.voice_clone_crypto import (
+    derive_voice_clone_node_secret,
+    CLONE_PROVIDER,
+    VoiceCloneCrypto,
+    is_clone_owner,
+    is_clone_speaker_id,
+    make_clone_speaker_id,
+    provision_local_kek,
+    remove_local_kek,
+)
+from src.utils.voice_clone_storage import (
+    load_encrypted_audio_blob,
+    purge_user_voice_clone_all,
+    save_encrypted_audio_blob,
+)
+
+_CLONE_PREVIEW_ALLOWLIST = frozenset({
+    "こんにちは！これはテスト読み上げです。",
+    "こんにちは！これはマイボイスのテスト読み上げです。",
+    "こんにちは！超低遅延で自然な音声をお届けします。",
+    "おはよう、今日もよろしくね。",
+})
 from src.utils.text_cleaner import TextCleaner
 from src.cogs.vc_handler import QueueItem
 import src.tts.node_pool as node_pool
@@ -197,8 +220,11 @@ class WebServer:
         self._modal_deploy_tasks: Dict[str, asyncio.Task] = {}
         self._modal_jobs: set = set()  # デプロイ・同期・停止・撤去の実行中ワーカー (二重実行防止)
         self._modal_resume_attempts: Dict[str, float] = {}
+        self._modal_auto_update_cooldown: Dict[str, float] = {}
+        self._modal_auto_update_checked_marker: Dict[str, float] = {}
         if tts_manager is not None:
             tts_manager.modal_resume_handler = self.resume_budget_paused_modal_workers
+            tts_manager.modal_idle_update_handler = self.check_and_auto_update_modal_workers
         self._worker_settings_cache: Optional[Dict[str, Dict[str, Any]]] = None
         # Master → Agent 呼び出しに付与する共有トークン (入れ替えに追従するため設定から都度取得)
         configure_agent_auth(lambda: getattr(self.config, "worker_shared_secret", ""))
@@ -622,6 +648,29 @@ class WebServer:
         self.app.router.add_post("/api/me/dict", self.api_upsert_my_dict)
         self.app.router.add_delete("/api/me/dict", self.api_delete_my_dict)
         self.app.router.add_delete("/api/me/dict/{word}", self.api_delete_my_dict)
+        # 本人限定ボイスクローン & 通報・管理 API
+        self.app.router.add_get("/api/me/voice_clone", self.api_get_my_voice_clone)
+        self.app.router.add_get("/api/me/voice_clone/progress", self.api_get_my_voice_clone_progress)
+        self.app.router.add_get("/api/me/voice_clone/shares", self.api_get_my_voice_clone_shares)
+        self.app.router.add_post("/api/me/voice_clone/shares", self.api_set_my_voice_clone_shares)
+        self.app.router.add_delete("/api/me/voice_clone/shares/{guild_id}/{grantee_id}", self.api_delete_my_voice_clone_share)
+        self.app.router.add_post("/api/me/voice_clone/cloud_consent", self.api_set_my_voice_clone_cloud_consent)
+        self.app.router.add_post("/api/admin/voice_clone/emergency_stop_sharing", self.api_admin_voice_clone_emergency_stop_sharing)
+        self.app.router.add_post("/api/me/voice_clone/consent", self.api_voice_clone_consent)
+        self.app.router.add_post("/api/me/voice_clone/autocollect", self.api_voice_clone_autocollect)
+        self.app.router.add_get("/api/me/voice_clone/sample/{sample_id}/audio", self.api_voice_clone_sample_audio)
+        self.app.router.add_post("/api/me/voice_clone/approve", self.api_voice_clone_approve)
+        self.app.router.add_delete("/api/me/voice_clone", self.api_voice_clone_delete)
+        self.app.router.add_post("/api/me/voice_clone/report", self.api_voice_clone_report)
+        self.app.router.add_get("/api/admin/voice_clone/reports", self.api_admin_voice_clone_reports)
+        self.app.router.add_post("/api/admin/voice_clone/reports/{report_id}/resolve", self.api_admin_resolve_voice_clone_report)
+        self.app.router.add_get("/api/admin/voice_clone/overview", self.api_admin_voice_clone_overview)
+        self.app.router.add_post("/api/admin/voice_clone/setup_key", self.api_admin_voice_clone_setup_key)
+        self.app.router.add_post("/api/admin/voice_clone/config", self.api_admin_voice_clone_config)
+        self.app.router.add_post("/api/admin/voice_clone/deploy", self.api_admin_voice_clone_deploy)
+        self.app.router.add_post("/api/admin/voice_clone/stop", self.api_admin_voice_clone_stop)
+        self.app.router.add_get("/api/admin/voice_clone/worker_status", self.api_admin_voice_clone_worker_status)
+        self.app.router.add_get("/api/worker/voice_clone/bundle", self.api_worker_voice_clone_bundle)
         self.app.router.add_post("/api/preview", self.api_preview_audio)
         self.app.router.add_get("/api/voices", self.api_get_voices)
         self.app.router.add_get("/api/guilds", self.api_get_guilds)
@@ -915,7 +964,7 @@ class WebServer:
                 if not user:
                     return web.json_response({"error": "Forbidden: WAN access requires authentication"}, status=403)
             # 例外2: リモート Worker / クラスタ Worker 接続エンドポイント (/api/worker/ws, /api/worker/register, /api/worker/heartbeat, /api/worker/manifest, /api/worker/models/)
-            elif path in ("/api/worker/ws", "/api/worker/register", "/api/worker/heartbeat", "/api/worker/manifest") or path.startswith("/api/worker/models/"):
+            elif path in ("/api/worker/ws", "/api/worker/register", "/api/worker/heartbeat", "/api/worker/manifest", "/api/worker/voice_clone/bundle") or path.startswith("/api/worker/models/"):
                 raw_token = self._extract_worker_token(request)
                 is_personal_ws = path == "/api/worker/ws" and raw_token.startswith(VOLUNTEER_TOKEN_PREFIX)
                 valid_setup_token = False
@@ -999,7 +1048,20 @@ class WebServer:
         window = 60.0
 
         is_heavy = (
-            any(path.startswith(p) for p in ("/api/preview", "/api/cache/purge", "/api/cache/scan", "/api/dict/import"))
+            any(path.startswith(p) for p in (
+                "/api/preview",
+                "/api/cache/purge",
+                "/api/cache/scan",
+                "/api/dict/import",
+            ))
+            or (
+                path.startswith("/api/me/voice_clone")
+                and not (request.method == "GET" and path in ("/api/me/voice_clone", "/api/me/voice_clone/progress", "/api/me/voice_clone/shares"))
+            )
+            or (
+                path.startswith("/api/admin/voice_clone")
+                and not (request.method == "GET" and path in ("/api/admin/voice_clone/overview", "/api/admin/voice_clone/worker_status"))
+            )
             or path.startswith("/api/modal/workers/verify")
             or (path.startswith("/api/modal/") and request.method in ("POST", "PUT", "PATCH", "DELETE"))
         )
@@ -1924,6 +1986,12 @@ class WebServer:
         "cache_metadata",
         "latency_incidents",
         "playback_latency_history",
+        "voice_clone_profiles",
+        "voice_clone_samples",
+        "voice_clone_reports",
+        "voice_clone_collect_locks",
+        "voice_clone_shares",
+        "voice_clone_usage_audit",
     )
 
     def reload_state_files_from_disk(self) -> None:
@@ -2231,7 +2299,10 @@ class WebServer:
             cur = con.cursor()
             cur.execute(
                 "SELECT cache_key, provider FROM cache_metadata "
-                "WHERE hit_count >= 2 ORDER BY hit_count DESC, created_at DESC LIMIT ?;",
+                "WHERE hit_count >= 2 "
+                "AND COALESCE(provider, '') != 'voice_clone' "
+                "AND COALESCE(speaker_id, '') NOT LIKE 'clone:%' "
+                "ORDER BY hit_count DESC, created_at DESC LIMIT ?;",
                 (MAX_FILES,)
             )
             rows = cur.fetchall()
@@ -2253,6 +2324,8 @@ class WebServer:
                     for cache_key, provider in rows:
                         if uncompressed_bytes >= MAX_UNCOMPRESSED_BYTES:
                             break
+                        if str(provider or "").lower() == CLONE_PROVIDER or "/" in str(cache_key or "") or str(cache_key or "").startswith("u"):
+                            continue
 
                         file_path = self.cache_manager.get_file_path(cache_key, provider)
                         if not file_path.exists():
@@ -3162,7 +3235,17 @@ class WebServer:
             except (ValueError, TypeError):
                 guild_id = None
 
-        if not speaker_id or speaker_id not in self.config.voices:
+        if not speaker_id:
+            return web.json_response({"error": "Invalid speaker_id"}, status=400)
+
+        if is_clone_speaker_id(speaker_id):
+            uid = int(user.get("user_id") or 0)
+            if not self._get_vc_crypto().is_enabled():
+                return web.json_response({"error": "Voice clone feature is disabled"}, status=400)
+            grant = await authorize_clone_use(self.db, speaker_id, uid, guild_id=guild_id)
+            if grant is None:
+                return web.json_response({"error": "Forbidden: voice clone not authorized in this guild"}, status=403)
+        elif speaker_id not in self.config.voices:
             return web.json_response({"error": "Invalid speaker_id"}, status=400)
 
         try:
@@ -3184,15 +3267,18 @@ class WebServer:
 
         strip_brackets_val = bool(strip_name_brackets) if strip_name_brackets is not None else None
 
-        updated = await self.db.update_user_settings(
-            user_id=user["user_id"],
-            speaker_id=speaker_id,
-            pitch=str(pitch) if pitch is not None else "0%",
-            speed=speed_val,
-            volume=volume_val,
-            strip_name_brackets=strip_brackets_val,
-            guild_id=guild_id
-        )
+        try:
+            updated = await self.db.update_user_settings(
+                user_id=user["user_id"],
+                speaker_id=speaker_id,
+                pitch=str(pitch) if pitch is not None else "0%",
+                speed=speed_val,
+                volume=volume_val,
+                strip_name_brackets=strip_brackets_val,
+                guild_id=guild_id
+            )
+        except ValueError:
+            return web.json_response({"error": "Forbidden speaker selection"}, status=403)
 
         # ローカル音声モデルの場合はバックグラウンドで先行ウォームアップ（モデルロード）を実行
         if hasattr(self, "resource_manager") and self.resource_manager:
@@ -3371,11 +3457,25 @@ class WebServer:
         except (ValueError, TypeError):
             return web.json_response({"error": "Invalid guild IDs"}, status=400)
 
-        updated = await self.db.sync_guild_user_settings(
-            user_id=user_id,
-            from_guild_id=from_id,
-            to_guild_id=to_id
-        )
+        src_settings = await self.db.get_guild_user_settings(from_id, user_id) or await self.db.get_user_settings(user_id)
+        if src_settings and is_clone_speaker_id(src_settings.get("speaker_id")):
+            src_spk = src_settings.get("speaker_id")
+            if not is_clone_owner(src_spk, user_id):
+                return web.json_response({"error": "Forbidden: cannot sync another user's voice clone"}, status=403)
+            if not self._get_vc_crypto().is_enabled():
+                return web.json_response({"error": "Voice clone feature is disabled"}, status=400)
+            is_active, _ = await self.db.is_voice_clone_active_for_epoch(int(user_id))
+            if not is_active:
+                return web.json_response({"error": "Voice clone profile is not active"}, status=400)
+
+        try:
+            updated = await self.db.sync_guild_user_settings(
+                user_id=user_id,
+                from_guild_id=from_id,
+                to_guild_id=to_id
+            )
+        except ValueError:
+            return web.json_response({"error": "Forbidden speaker sync"}, status=403)
 
         if not updated:
             return web.json_response({"error": "Source guild voice settings not found"}, status=404)
@@ -3385,7 +3485,7 @@ class WebServer:
 
     async def api_preview_audio(self, request: web.Request) -> web.Response:
         """ブラウザ上で音声をテスト試聴するためのエンドポイント"""
-        self._require_auth(request)
+        user = self._require_auth(request)
         data = await request.json()
 
         text = data.get("text", "こんにちは！これはテスト読み上げです。").strip()
@@ -3399,11 +3499,25 @@ class WebServer:
         if not text:
             return web.json_response({"error": "Text is empty"}, status=400)
 
+        preview_user_id = 0
+        if is_clone_speaker_id(speaker_id):
+            uid = int(user.get("user_id") or 0)
+            if not is_clone_owner(speaker_id, uid):
+                return web.json_response({"error": "Forbidden: cannot preview another user's voice clone"}, status=403)
+            if not self._get_vc_crypto().is_enabled():
+                return web.json_response({"error": "Voice clone feature is disabled"}, status=400)
+            is_active, _ = await self.db.is_voice_clone_active_for_epoch(uid)
+            if not is_active:
+                return web.json_response({"error": "Voice clone profile is not active"}, status=400)
+            if text not in _CLONE_PREVIEW_ALLOWLIST:
+                return web.json_response({"error": "Voice clone preview only allows preset phrases"}, status=400)
+            preview_user_id = uid
+
         try:
-            # プレビュー用音声の取得 (キャッシュ機構を利用)
+            # プレビュー用音声の取得 (通常は共有ID=0、クローンは本人IDで厳格分離)
             with background_synthesis():
                 audio_path = await self.tts_manager.get_audio_path(
-                    user_id=0,  # プレビュー共有用ID
+                    user_id=preview_user_id,
                     speaker_id=speaker_id,
                     pitch=str(pitch),
                     speed=speed,
@@ -3418,7 +3532,7 @@ class WebServer:
             return web.json_response({"error": str(e)}, status=500)
 
     async def api_get_voices(self, request: web.Request) -> web.Response:
-        self._require_auth(request)
+        user = self._require_auth(request)
         voices_list = []
         for v_id, v in self.config.voices.items():
             # フォールバック専用話者 (Edge-TTS や hidden 指定) はユーザー選択肢から除外
@@ -3434,7 +3548,1251 @@ class WebServer:
                 "google_voice": v.google_voice,
                 "style_id": v.style_id
             })
+        uid = int(user.get("user_id") or 0)
+        if uid > 0 and self._get_vc_crypto().is_enabled() and self.db and hasattr(self.db, "is_voice_clone_active_for_epoch"):
+            try:
+                is_active, _ = await self.db.is_voice_clone_active_for_epoch(uid)
+                if is_active:
+                    voices_list.insert(0, {
+                        "id": make_clone_speaker_id(uid),
+                        "name": "マイボイス (合成音声)",
+                        "gender": "custom",
+                        "description": "本人限定ボイスクローン (合成音声)",
+                        "provider": CLONE_PROVIDER,
+                        "azure_voice": "",
+                        "google_voice": "",
+                        "style_id": None,
+                        "is_clone": True,
+                    })
+            except Exception as e:
+                logger.debug(f"Failed to check user voice clone status in api_get_voices: {e}")
+        req_gid_raw = request.query.get("guild_id")
+        if uid > 0 and req_gid_raw and self._get_vc_crypto().is_enabled() and self.db and hasattr(self.db, "list_shared_voice_clones_for_user"):
+            try:
+                req_gid = int(req_gid_raw)
+                shared_list = await self.db.list_shared_voice_clones_for_user(uid, req_gid)
+                for sh in shared_list:
+                    oid = int(sh["owner_user_id"])
+                    voices_list.append({
+                        "id": make_clone_speaker_id(oid),
+                        "name": f"共有マイボイス (ID:{str(oid)[-4:]}・合成音声)",
+                        "gender": "custom",
+                        "description": "他メンバーからこのサーバーで共有許可された合成音声",
+                        "provider": CLONE_PROVIDER,
+                        "azure_voice": "",
+                        "google_voice": "",
+                        "style_id": None,
+                        "is_clone": True,
+                        "is_shared_clone": True,
+                    })
+            except Exception as e:
+                logger.debug(f"Failed to list shared voice clones in api_get_voices: {e}")
         return web.json_response({"voices": voices_list})
+
+    # --- 本人限定ボイスクローン API (/api/me/voice_clone/*) & 管理者通報 API ---
+
+    async def api_get_my_voice_clone(self, request: web.Request) -> web.Response:
+        user = self._require_auth(request)
+        uid = int(user.get("user_id") or 0)
+        enabled = self._get_vc_crypto().is_enabled()
+        if uid <= 0 or not enabled:
+            return web.json_response(
+                {"enabled": enabled, "profile": None, "samples": [], "requires_discord_login": uid <= 0},
+                headers={"Cache-Control": "no-store"},
+            )
+        prof = await self.db.get_voice_clone_profile(uid)
+        safe_prof = None
+        if prof:
+            safe_prof = {
+                "user_id": str(prof["user_id"]),
+                "status": prof.get("status", "none"),
+                "consent_version": prof.get("consent_version", ""),
+                "consented_at": prof.get("consented_at"),
+                "revoked_at": prof.get("revoked_at"),
+                "auto_collect_enabled": bool(prof.get("auto_collect_enabled", 0)),
+                "session_match_count": int(prof.get("session_match_count", 0) or 0),
+                "has_reference": bool(prof.get("reference_rel_path")),
+                "epoch": int(prof.get("epoch", 1) or 1),
+                "share_mode": str(prof.get("share_mode") or "private"),
+                "share_epoch": int(prof.get("share_epoch", 1) or 1),
+                "cloud_inference_allowed": bool(prof.get("cloud_inference_allowed", 0)),
+            }
+        raw_samples = await self.db.list_voice_clone_samples(uid)
+        samples = [
+            {
+                "id": s["id"],
+                "source_type": s.get("source_type", ""),
+                "duration_sec": s.get("duration_sec", 0.0),
+                "ecapa_similarity": s.get("ecapa_similarity"),
+                "quality_score": s.get("quality_score"),
+                "status": s.get("status", ""),
+                "created_at": s.get("created_at"),
+            }
+            for s in raw_samples
+        ]
+        return web.json_response(
+            {"enabled": True, "profile": safe_prof, "samples": samples, "requires_discord_login": False},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    _VC_PROGRESS_EVENT_ALLOWED_KEYS = (
+        "ts",
+        "guild_id",
+        "source_type",
+        "accepted",
+        "reason",
+        "duration_sec",
+        "quality_score",
+        "similarity_bucket",
+    )
+
+    @classmethod
+    def _sanitize_vc_progress_event(cls, ev: Dict[str, Any]) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        for k in cls._VC_PROGRESS_EVENT_ALLOWED_KEYS:
+            if k in ev:
+                v = ev[k]
+                if k == "guild_id":
+                    out[k] = str(v) if v is not None else "0"
+                else:
+                    out[k] = v
+        return out
+
+    def _purge_user_vc_collector_memory(self, uid: int) -> None:
+        for cog in self._iter_vc_cogs():
+            coll = getattr(cog, "voice_clone_collector", None)
+            if coll and hasattr(coll, "purge_user_memory"):
+                try:
+                    coll.purge_user_memory(uid)
+                except Exception:
+                    pass
+
+    def _aggregate_user_vc_progress(self, uid: int) -> Dict[str, Any]:
+        started_candidates: List[float] = []
+        listening_guilds: set = set()
+        tap_modes: set = set()
+        buffer_sec = 0.0
+        last_packet_at = 0.0
+        last_accept_at = 0.0
+        last_reject_at = 0.0
+        last_reject_reason = ""
+        reason_counts: Dict[str, int] = {}
+        events: List[Dict[str, Any]] = []
+        in_same_vc = False
+
+        for cog in self._iter_vc_cogs():
+            coll = getattr(cog, "voice_clone_collector", None)
+            if coll and hasattr(coll, "get_user_progress_snapshot"):
+                snap = coll.get_user_progress_snapshot(uid)
+                st_at = float(snap.get("started_at") or 0.0)
+                if st_at > 0:
+                    started_candidates.append(st_at)
+                for gid in (snap.get("listening_guilds") or []):
+                    listening_guilds.add(int(gid))
+                for tm in (snap.get("tap_modes") or []):
+                    if tm:
+                        tap_modes.add(str(tm))
+                buffer_sec = max(buffer_sec, float(snap.get("buffer_sec") or 0.0))
+                lp = float(snap.get("last_packet_at") or 0.0)
+                if lp > last_packet_at:
+                    last_packet_at = lp
+                la = float(snap.get("last_accept_at") or 0.0)
+                if la > last_accept_at:
+                    last_accept_at = la
+                lr = float(snap.get("last_reject_at") or 0.0)
+                if lr >= last_reject_at and snap.get("last_reject_reason"):
+                    last_reject_at = lr
+                    last_reject_reason = str(snap.get("last_reject_reason") or "")
+                for rk, rv in (snap.get("reason_counts") or {}).items():
+                    key = str(rk)[:64]
+                    reason_counts[key] = reason_counts.get(key, 0) + int(rv or 0)
+                for ev in (snap.get("recent_events") or []):
+                    if isinstance(ev, dict):
+                        events.append(self._sanitize_vc_progress_event(ev))
+
+            bot_obj = getattr(cog, "bot", None)
+            for g in (getattr(bot_obj, "guilds", None) or []):
+                vc = getattr(g, "voice_client", None)
+                if not vc or not getattr(vc, "is_connected", lambda: False)():
+                    continue
+                ch = getattr(vc, "channel", None)
+                if not ch:
+                    continue
+                for m in (getattr(ch, "members", None) or []):
+                    if getattr(m, "id", None) == uid and not getattr(m, "bot", False):
+                        in_same_vc = True
+                        break
+
+        events.sort(key=lambda x: float(x.get("ts") or 0.0), reverse=True)
+        return {
+            "started_at": min(started_candidates) if started_candidates else time.time(),
+            "in_same_vc_with_bot": in_same_vc,
+            "listening": bool(listening_guilds),
+            "tap_modes": sorted(tap_modes),
+            "buffer_sec": round(buffer_sec, 2),
+            "last_packet_at": last_packet_at,
+            "last_accept_at": last_accept_at,
+            "last_reject_at": last_reject_at,
+            "last_reject_reason": last_reject_reason,
+            "reason_counts": reason_counts,
+            "recent_events": events[:20],
+        }
+
+    def _aggregate_admin_vc_collectors(self) -> Dict[str, Any]:
+        started_candidates: List[float] = []
+        active_guilds = 0
+        eligible_users = 0
+        global_reasons: Dict[str, int] = {}
+        bots: List[Dict[str, Any]] = []
+        for cog in self._iter_vc_cogs():
+            coll = getattr(cog, "voice_clone_collector", None)
+            if not coll or not hasattr(coll, "get_admin_collector_summary"):
+                continue
+            s = coll.get_admin_collector_summary()
+            st_at = float(s.get("started_at") or 0.0)
+            if st_at > 0:
+                started_candidates.append(st_at)
+            active_guilds += int(s.get("active_guilds") or 0)
+            eligible_users += int(s.get("eligible_users_count") or 0)
+            for rk, rv in (s.get("global_reason_counts") or {}).items():
+                key = str(rk)[:64]
+                global_reasons[key] = global_reasons.get(key, 0) + int(rv or 0)
+            bots.append({
+                "bot_index": int(s.get("bot_index") or 1),
+                "active_guilds": int(s.get("active_guilds") or 0),
+                "eligible_users_count": int(s.get("eligible_users_count") or 0),
+                "tap_modes": dict(s.get("tap_modes") or {}),
+            })
+        return {
+            "started_at": min(started_candidates) if started_candidates else time.time(),
+            "active_guilds": active_guilds,
+            "eligible_users_count": eligible_users,
+            "global_reason_counts": global_reasons,
+            "bots": bots,
+        }
+
+    async def api_get_my_voice_clone_progress(self, request: web.Request) -> web.Response:
+        from src.stt.voice_clone_collector import (
+            MAX_SAMPLES_PER_USER,
+            PROMOTION_MIN_BEST_QUALITY,
+            PROMOTION_MIN_SAMPLES,
+            PROMOTION_MIN_TOTAL_SEC,
+        )
+        user = self._require_auth(request)
+        uid = int(user.get("user_id") or 0)
+        enabled = self._get_vc_crypto().is_enabled()
+        agg = self._aggregate_user_vc_progress(uid) if uid > 0 else {
+            "started_at": time.time(),
+            "in_same_vc_with_bot": False,
+            "listening": False,
+            "tap_modes": [],
+            "buffer_sec": 0.0,
+            "last_packet_at": 0.0,
+            "last_accept_at": 0.0,
+            "last_reject_at": 0.0,
+            "last_reject_reason": "",
+            "reason_counts": {},
+            "recent_events": [],
+        }
+        engine_configured = bool(str(getattr(self.config, "voice_clone_engine_url", "") or "").strip())
+
+        if uid <= 0 or not enabled:
+            return web.json_response(
+                {
+                    "enabled": enabled,
+                    "requires_discord_login": uid <= 0,
+                    "started_at": agg["started_at"],
+                    "stage": "disabled" if not enabled else "consent",
+                    "stage_index": 0,
+                    "lamp": "gray",
+                    "lamp_text": "機能無効" if not enabled else "未ログイン",
+                    "next_action": "管理者が暗号鍵を設定すると利用できます。" if not enabled else "Discordアカウントでログインしてください。",
+                    "metrics": {
+                        "sample_count": 0,
+                        "max_samples": MAX_SAMPLES_PER_USER,
+                        "total_duration_sec": 0.0,
+                        "target_total_sec": PROMOTION_MIN_TOTAL_SEC,
+                        "target_min_samples": PROMOTION_MIN_SAMPLES,
+                        "best_quality_score": 0.0,
+                        "target_min_quality": PROMOTION_MIN_BEST_QUALITY,
+                        "session_match_count": 0,
+                        "auto_collect_enabled": False,
+                        "has_reference": False,
+                        "status": "none",
+                        "reason_counts": {},
+                    },
+                    "live": {
+                        "in_same_vc_with_bot": False,
+                        "listening": False,
+                        "tap_modes": [],
+                        "last_packet_at": 0.0,
+                        "last_accept_at": 0.0,
+                        "last_reject_at": 0.0,
+                        "last_reject_reason": "",
+                        "buffer_sec": 0.0,
+                    },
+                    "diagnostics": [
+                        {"key": "crypto", "label": "サーバー暗号鍵", "ok": enabled, "detail": "有効" if enabled else "未設定"},
+                        {"key": "engine", "label": "推論エンジン", "ok": engine_configured, "detail": "設定済み" if engine_configured else "未設定"},
+                    ],
+                    "recent_events": [],
+                },
+                headers={"Cache-Control": "no-store"},
+            )
+
+        prof = await self.db.get_voice_clone_profile(uid)
+        samples = await self.db.list_voice_clone_samples(uid) if hasattr(self.db, "list_voice_clone_samples") else []
+        status = str((prof or {}).get("status") or "none")
+        auto_collect = bool((prof or {}).get("auto_collect_enabled", 0))
+        has_ref = bool((prof or {}).get("reference_rel_path"))
+        session_count = int((prof or {}).get("session_match_count") or 0)
+        sample_count = len(samples)
+        total_dur = round(sum(float(s.get("duration_sec") or 0.0) for s in samples), 2)
+        best_q = round(max((float(s.get("quality_score") or 0.0) for s in samples), default=0.0), 4)
+        now_ts = time.time()
+        recent_pkt = agg["last_packet_at"] > 0 and (now_ts - agg["last_packet_at"]) <= 10.0
+
+        if status in ("none", "revoked"):
+            stage, stage_index = status if status == "revoked" else "consent", 0
+            lamp, lamp_text = "gray", "未登録" if status == "none" else "削除・撤回済み"
+            next_action = "上の「同意して開始」ボタンを押して音声収集を始めてください。"
+        elif status == "collecting":
+            has_enough_raw = sample_count >= PROMOTION_MIN_SAMPLES and total_dur >= PROMOTION_MIN_TOTAL_SEC
+            stage = "collecting"
+            stage_index = 2 if has_enough_raw else 1
+            if not auto_collect:
+                lamp, lamp_text = "yellow", "自動収集OFF"
+                next_action = "「自動収集をON」にするか、Discordで `/myvoice enroll` を実行してください。"
+            elif recent_pkt and agg["listening"]:
+                lamp, lamp_text = "green", "音声受信・選別中"
+                if has_enough_raw:
+                    next_action = f"最良品質が {best_q:.2f}/{PROMOTION_MIN_BEST_QUALITY:.2f} です。ノイズの少ない環境で1〜2文話してください。"
+                else:
+                    next_action = f"あと {max(0, PROMOTION_MIN_SAMPLES - sample_count)}件 / {max(0.0, PROMOTION_MIN_TOTAL_SEC - total_dur):.1f}秒 ほどクリアに話すと承認待ちへ進みます。"
+            elif agg["in_same_vc_with_bot"] and agg["listening"]:
+                lamp, lamp_text = "green", "VC待機中（発話待ち）"
+                next_action = "Bot と同じ VC で 2〜5 秒ほど話すと自動で採用判定が始まります。"
+            elif agg["in_same_vc_with_bot"]:
+                lamp, lamp_text = "yellow", "収集タップ未開始"
+                next_action = "Bot が収集タップを同期中です。数秒待つか VC に入り直してください。"
+            else:
+                lamp, lamp_text = "yellow", "VC未接続"
+                next_action = "Bot と同じボイスチャンネルに入室して少し話してください（または `/myvoice enroll`）。"
+        elif status == "pending_approval":
+            stage, stage_index = "pending_approval", 3
+            lamp, lamp_text = "green", "承認待ち"
+            next_action = "候補が揃いました。試聴して「マイボイスを有効化」を押すと利用できます。"
+        elif status == "active":
+            stage, stage_index = "active", 4
+            if engine_configured:
+                lamp, lamp_text = "green", "利用可能"
+                next_action = "「★ このサーバーのデフォルト声に設定」から読み上げ声として使えます。"
+            else:
+                lamp, lamp_text = "red", "推論エンジン未設定"
+                next_action = "管理者が推論エンジン URL を設定すると読み上げに利用できます。"
+        else:
+            stage, stage_index = status, 0
+            lamp, lamp_text = "gray", status
+            next_action = "状態を確認してください。"
+
+        if status == "collecting" and sample_count >= MAX_SAMPLES_PER_USER:
+            lamp, lamp_text = "yellow", "候補上限到達"
+            next_action = f"候補が上限（{MAX_SAMPLES_PER_USER}件）に達しました。管理者に確認するか再同意してください。"
+
+        diagnostics = [
+            {"key": "crypto", "label": "サーバー暗号鍵", "ok": True, "detail": "有効"},
+            {"key": "consent", "label": "利用同意", "ok": status in ("collecting", "pending_approval", "active"), "detail": status},
+            {"key": "auto_collect", "label": "自動収集", "ok": auto_collect, "detail": "ON" if auto_collect else "OFF"},
+            {"key": "in_vc", "label": "Botと同じVC", "ok": agg["in_same_vc_with_bot"], "detail": "同席中" if agg["in_same_vc_with_bot"] else "未入室"},
+            {"key": "receiving", "label": "音声受信", "ok": recent_pkt, "detail": "受信中" if recent_pkt else ("待機中" if agg["listening"] else "停止中")},
+            {"key": "promotion", "label": "昇格条件", "ok": (sample_count >= PROMOTION_MIN_SAMPLES and total_dur >= PROMOTION_MIN_TOTAL_SEC and best_q >= PROMOTION_MIN_BEST_QUALITY), "detail": f"{sample_count}/{PROMOTION_MIN_SAMPLES}件・{total_dur:.1f}/{PROMOTION_MIN_TOTAL_SEC:.1f}秒・品質{best_q:.2f}"},
+            {"key": "engine", "label": "推論エンジン", "ok": engine_configured, "detail": "設定済み" if engine_configured else "未設定"},
+        ]
+
+        return web.json_response(
+            {
+                "enabled": True,
+                "requires_discord_login": False,
+                "started_at": agg["started_at"],
+                "stage": stage,
+                "stage_index": stage_index,
+                "lamp": lamp,
+                "lamp_text": lamp_text,
+                "next_action": next_action,
+                "metrics": {
+                    "sample_count": sample_count,
+                    "max_samples": MAX_SAMPLES_PER_USER,
+                    "total_duration_sec": total_dur,
+                    "target_total_sec": PROMOTION_MIN_TOTAL_SEC,
+                    "target_min_samples": PROMOTION_MIN_SAMPLES,
+                    "best_quality_score": best_q,
+                    "target_min_quality": PROMOTION_MIN_BEST_QUALITY,
+                    "session_match_count": session_count,
+                    "auto_collect_enabled": auto_collect,
+                    "has_reference": has_ref,
+                    "status": status,
+                    "reason_counts": agg["reason_counts"],
+                },
+                "live": {
+                    "in_same_vc_with_bot": agg["in_same_vc_with_bot"],
+                    "listening": agg["listening"],
+                    "tap_modes": agg["tap_modes"],
+                    "last_packet_at": agg["last_packet_at"],
+                    "last_accept_at": agg["last_accept_at"],
+                    "last_reject_at": agg["last_reject_at"],
+                    "last_reject_reason": agg["last_reject_reason"],
+                    "buffer_sec": agg["buffer_sec"],
+                },
+                "diagnostics": diagnostics,
+                "recent_events": agg["recent_events"],
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def api_voice_clone_consent(self, request: web.Request) -> web.Response:
+        user = self._require_auth(request)
+        uid = int(user.get("user_id") or 0)
+        if uid <= 0:
+            return web.json_response({"error": "Discordアカウントでログインしてください。"}, status=403)
+        crypto = self._get_vc_crypto()
+        if not crypto.is_enabled():
+            return web.json_response({"error": "Voice clone feature is disabled"}, status=400)
+        existing = await self.db.get_voice_clone_profile(uid) if self.db and hasattr(self.db, "get_voice_clone_profile") else None
+        if existing and existing.get("status") in ("collecting", "pending_approval", "active") and existing.get("wrapped_dek"):
+            return web.json_response(
+                {"error": "既に同意済みです。最初から作り直す場合は先に全削除してください。", "status": existing.get("status")},
+                status=409,
+            )
+        if existing and existing.get("status") == "revoked":
+            await purge_user_voice_clone_all(
+                self.db,
+                self.cache_manager,
+                self._get_vc_data_dir(),
+                uid,
+                fallback_speaker=self.config.default_speaker or "nanami",
+            )
+        try:
+            data = await request.json()
+        except Exception:
+            data = {}
+        auto_collect = bool(data.get("auto_collect_enabled", True))
+        dek = crypto.generate_user_dek()
+        wrapped_dek = crypto.wrap_dek(dek, uid)
+        prof = await self.db.upsert_voice_clone_consent(uid, "2026-12-v1", wrapped_dek, auto_collect_enabled=auto_collect)
+        return web.json_response({
+            "success": True,
+            "status": prof.get("status"),
+            "consent_version": prof.get("consent_version"),
+            "auto_collect_enabled": bool(prof.get("auto_collect_enabled", 0)),
+            "epoch": int(prof.get("epoch", 1) or 1),
+        })
+
+    async def api_voice_clone_autocollect(self, request: web.Request) -> web.Response:
+        user = self._require_auth(request)
+        uid = int(user.get("user_id") or 0)
+        if uid <= 0:
+            return web.json_response({"error": "Discordアカウントでログインしてください。"}, status=403)
+        try:
+            data = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
+        enabled = bool(data.get("enabled", False))
+        prof = await self.db.get_voice_clone_profile(uid)
+        if not prof or prof.get("status") == "revoked":
+            return web.json_response({"error": "Consent is required first"}, status=400)
+        await self.db.update_voice_clone_profile_state(uid, auto_collect_enabled=enabled)
+        return web.json_response({"success": True, "auto_collect_enabled": enabled})
+
+    async def api_voice_clone_sample_audio(self, request: web.Request) -> web.Response:
+        user = self._require_auth(request)
+        uid = int(user.get("user_id") or 0)
+        if uid <= 0:
+            return web.json_response({"error": "Forbidden"}, status=403)
+        crypto = self._get_vc_crypto()
+        if not crypto.is_enabled():
+            return web.json_response({"error": "Voice clone feature is disabled"}, status=400)
+        try:
+            sample_id = int(request.match_info.get("sample_id", "0"))
+        except ValueError:
+            return web.json_response({"error": "Invalid sample_id"}, status=400)
+        prof = await self.db.get_voice_clone_profile(uid)
+        if not prof or not prof.get("wrapped_dek") or prof.get("status") == "revoked":
+            return web.json_response({"error": "Not found"}, status=404)
+        samples = await self.db.list_voice_clone_samples(uid)
+        target = next((s for s in samples if int(s["id"]) == sample_id), None)
+        if not target:
+            return web.json_response({"error": "Forbidden or sample not found"}, status=403)
+        try:
+            dek = crypto.unwrap_dek(str(prof["wrapped_dek"]), uid)
+            data_dir = getattr(self.config, "data_dir", str(Path(self.config.db_path).parent))
+            raw_wav = await asyncio.to_thread(
+                load_encrypted_audio_blob,
+                crypto,
+                data_dir,
+                uid,
+                dek,
+                "sample_audio",
+                str(target["rel_path"]),
+            )
+            return web.Response(
+                body=raw_wav,
+                content_type="audio/wav",
+                headers={
+                    "Cache-Control": "no-store",
+                    "X-Content-Type-Options": "nosniff",
+                    "X-Synthetic-Voice": "false-candidate",
+                },
+            )
+        except Exception:
+            return web.json_response({"error": "Sample audio unavailable"}, status=404)
+
+    async def api_voice_clone_approve(self, request: web.Request) -> web.Response:
+        user = self._require_auth(request)
+        uid = int(user.get("user_id") or 0)
+        if uid <= 0:
+            return web.json_response({"error": "Forbidden"}, status=403)
+        crypto = self._get_vc_crypto()
+        if not crypto.is_enabled():
+            return web.json_response({"error": "Voice clone feature is disabled"}, status=400)
+        try:
+            data = await request.json()
+        except Exception:
+            data = {}
+        prof = await self.db.get_voice_clone_profile(uid)
+        if not prof or not prof.get("wrapped_dek") or prof.get("status") == "revoked":
+            return web.json_response({"error": "Voice clone profile not ready"}, status=400)
+
+        sample_id = data.get("sample_id")
+        ref_rel = prof.get("reference_rel_path") or ""
+        ref_sha = prof.get("reference_sha256") or ""
+        if sample_id is not None:
+            try:
+                sid_int = int(sample_id)
+            except (TypeError, ValueError):
+                return web.json_response({"error": "Invalid sample_id"}, status=400)
+            samples = await self.db.list_voice_clone_samples(uid)
+            target = next((s for s in samples if int(s["id"]) == sid_int), None)
+            if not target:
+                return web.json_response({"error": "Sample not found"}, status=404)
+            try:
+                dek = crypto.unwrap_dek(str(prof["wrapped_dek"]), uid)
+                data_dir = getattr(self.config, "data_dir", str(Path(self.config.db_path).parent))
+                raw_wav = await asyncio.to_thread(
+                    load_encrypted_audio_blob, crypto, data_dir, uid, dek, "sample_audio", str(target["rel_path"])
+                )
+                ref_rel = await asyncio.to_thread(
+                    save_encrypted_audio_blob, crypto, data_dir, uid, dek, "reference_audio", "ref.wav.enc", raw_wav
+                )
+                ref_sha = hashlib.sha256(raw_wav).hexdigest()
+            except Exception:
+                return web.json_response({"error": "Failed to promote sample"}, status=500)
+
+        if not ref_rel:
+            return web.json_response({"error": "No reference audio available"}, status=400)
+
+        updated = await self.db.update_voice_clone_profile_state(
+            uid,
+            status="active",
+            reference_rel_path=ref_rel,
+            reference_sha256=ref_sha,
+        )
+        updated_voice = None
+        if data.get("use_now", False):
+            guild_id_raw = data.get("guild_id")
+            gid = int(guild_id_raw) if (guild_id_raw and str(guild_id_raw).isdigit()) else None
+            updated_voice = await self.db.update_user_settings(uid, make_clone_speaker_id(uid), guild_id=gid)
+        return web.json_response({
+            "success": True,
+            "status": (updated or {}).get("status", "active"),
+            "speaker_id": make_clone_speaker_id(uid),
+            "voice": updated_voice,
+        })
+
+    async def api_voice_clone_delete(self, request: web.Request) -> web.Response:
+        user = self._require_auth(request)
+        uid = int(user.get("user_id") or 0)
+        if uid <= 0:
+            return web.json_response({"error": "Forbidden"}, status=403)
+        data_dir = getattr(self.config, "data_dir", str(Path(self.config.db_path).parent))
+        res = await purge_user_voice_clone_all(
+            self.db,
+            self.cache_manager,
+            data_dir,
+            uid,
+            fallback_speaker=self.config.default_speaker or "nanami",
+        )
+        self._purge_user_vc_collector_memory(uid)
+        return web.json_response({"success": True, **res})
+
+    async def api_voice_clone_report(self, request: web.Request) -> web.Response:
+        user = self._require_auth(request)
+        reporter_uid = int(user.get("user_id") or 0)
+        if reporter_uid <= 0:
+            return web.json_response({"error": "Discordアカウントでログインしてください。"}, status=403)
+        try:
+            data = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
+        try:
+            target_uid = int(data.get("target_user_id") or 0)
+            guild_id = int(data.get("guild_id") or 0)
+        except (TypeError, ValueError):
+            return web.json_response({"error": "Invalid ID format"}, status=400)
+        reason = str(data.get("reason") or "").strip()
+        if target_uid <= 0 or not reason:
+            return web.json_response({"error": "target_user_id and reason are required"}, status=400)
+        report_id = await self.db.create_voice_clone_report(target_uid, reporter_uid, guild_id, reason)
+        return web.json_response({"success": True, "report_id": report_id})
+
+
+    async def api_get_my_voice_clone_shares(self, request: web.Request) -> web.Response:
+        user = self._require_auth(request)
+        uid = int(user.get("user_id") or 0)
+        if uid <= 0:
+            return web.json_response({"error": "Discordアカウントでログインしてください。"}, status=403)
+        guild_id_raw = request.query.get("guild_id")
+        gid: Optional[int] = None
+        if guild_id_raw:
+            try:
+                gid = int(guild_id_raw)
+            except (TypeError, ValueError):
+                gid = None
+        prof = await self.db.get_voice_clone_profile(uid)
+        shares = await self.db.list_voice_clone_shares_by_owner(uid, guild_id=gid) if hasattr(self.db, "list_voice_clone_shares_by_owner") else []
+        for s in shares:
+            s["owner_user_id"] = str(s["owner_user_id"])
+            s["guild_id"] = str(s["guild_id"])
+            s["grantee_user_id"] = str(s["grantee_user_id"])
+        audit = await self.db.list_voice_clone_usage_audit(uid, limit=50) if hasattr(self.db, "list_voice_clone_usage_audit") else []
+        for a in audit:
+            a["owner_user_id"] = str(a["owner_user_id"])
+            a["grantee_user_id"] = str(a["grantee_user_id"])
+            a["guild_id"] = str(a["guild_id"])
+        guild_policy = (
+            await self.db.get_guild_voice_clone_share_policy(gid)
+            if (gid and hasattr(self.db, "get_guild_voice_clone_share_policy"))
+            else {"allowlist_enabled": True, "guild_all_enabled": False}
+        )
+        return web.json_response(
+            {
+                "share_mode": str((prof or {}).get("share_mode") or "private"),
+                "share_epoch": int((prof or {}).get("share_epoch", 1) or 1),
+                "cloud_inference_allowed": bool((prof or {}).get("cloud_inference_allowed", 0)),
+                "guild_policy": guild_policy,
+                "shares": shares,
+                "audit": audit,
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def api_set_my_voice_clone_shares(self, request: web.Request) -> web.Response:
+        user = self._require_auth(request)
+        uid = int(user.get("user_id") or 0)
+        if uid <= 0:
+            return web.json_response({"error": "Discordアカウントでログインしてください。"}, status=403)
+        try:
+            data = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
+        try:
+            gid = int(data.get("guild_id") or 0)
+        except (TypeError, ValueError):
+            gid = 0
+        if gid <= 0:
+            return web.json_response({"error": "対象サーバー (guild_id) を選択してください。"}, status=400)
+        mode = str(data.get("mode") or "private").strip().lower()
+        if mode != "private" and not bool(data.get("share_consent_accepted", False)):
+            return web.json_response({"error": "共有を有効にするには追加同意へのチェックが必要です。"}, status=400)
+        raw_grantees = data.get("grantee_ids") or []
+        if isinstance(raw_grantees, str):
+            raw_grantees = [x.strip() for x in raw_grantees.replace("、", ",").split(",") if x.strip()]
+        try:
+            res = await self.db.set_voice_clone_share_config(
+                owner_id=uid,
+                guild_id=gid,
+                mode=mode,
+                grantee_ids=raw_grantees,
+                share_consent_version="2026-12-share-v1",
+                fallback_speaker=self.config.default_speaker or "nanami",
+            )
+            if res.get("shrunk") and self.cache_manager and hasattr(self.cache_manager, "purge_user_voice_clone_shared_cache"):
+                await self.cache_manager.purge_user_voice_clone_shared_cache(uid)
+            return web.json_response({"success": True, **res})
+        except PermissionError as pe:
+            return web.json_response({"error": str(pe)}, status=403)
+        except ValueError as ve:
+            return web.json_response({"error": str(ve)}, status=400)
+
+    async def api_delete_my_voice_clone_share(self, request: web.Request) -> web.Response:
+        user = self._require_auth(request)
+        uid = int(user.get("user_id") or 0)
+        if uid <= 0:
+            return web.json_response({"error": "Forbidden"}, status=403)
+        try:
+            gid = int(request.match_info.get("guild_id", "0"))
+            grantee_id = int(request.match_info.get("grantee_id", "0"))
+        except ValueError:
+            return web.json_response({"error": "Invalid ID"}, status=400)
+        res = await self.db.remove_voice_clone_share_grantee(
+            owner_id=uid,
+            guild_id=gid,
+            grantee_id=grantee_id,
+            fallback_speaker=self.config.default_speaker or "nanami",
+        )
+        if self.cache_manager and hasattr(self.cache_manager, "purge_user_voice_clone_shared_cache"):
+            await self.cache_manager.purge_user_voice_clone_shared_cache(uid)
+        return web.json_response({"success": True, **res})
+
+    async def api_set_my_voice_clone_cloud_consent(self, request: web.Request) -> web.Response:
+        user = self._require_auth(request)
+        uid = int(user.get("user_id") or 0)
+        if uid <= 0:
+            return web.json_response({"error": "Forbidden"}, status=403)
+        try:
+            data = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
+        allowed = bool(data.get("allowed", False))
+        prof = await self.db.set_voice_clone_cloud_consent(uid, allowed=allowed)
+        if not prof:
+            return web.json_response({"error": "先にマイボイスクローンの利用同意を完了してください。"}, status=404)
+        return web.json_response({
+            "success": True,
+            "cloud_inference_allowed": bool(prof.get("cloud_inference_allowed", 0)),
+        })
+
+    async def api_admin_voice_clone_emergency_stop_sharing(self, request: web.Request) -> web.Response:
+        await self._require_admin(request)
+        res = await self.db.emergency_disable_all_voice_clone_sharing(
+            fallback_speaker=self.config.default_speaker or "nanami"
+        )
+        return web.json_response({"success": True, **res})
+
+    async def api_admin_voice_clone_reports(self, request: web.Request) -> web.Response:
+        await self._require_admin(request)
+        status_filter = request.query.get("status")
+        reports = await self.db.list_voice_clone_reports(status=status_filter or None, limit=100)
+        for r in reports:
+            r["target_user_id"] = str(r["target_user_id"])
+            r["reporter_user_id"] = str(r["reporter_user_id"])
+            r["guild_id"] = str(r["guild_id"])
+        return web.json_response({"reports": reports}, headers={"Cache-Control": "no-store"})
+
+    async def api_admin_resolve_voice_clone_report(self, request: web.Request) -> web.Response:
+        await self._require_admin(request)
+        try:
+            report_id = int(request.match_info.get("report_id", "0"))
+        except ValueError:
+            return web.json_response({"error": "Invalid report_id"}, status=400)
+        try:
+            data = await request.json()
+        except Exception:
+            data = {}
+        new_status = str(data.get("status") or "resolved").strip().lower()
+        purge_target = bool(data.get("purge_target", False))
+        try:
+            updated = await self.db.resolve_voice_clone_report(report_id, status=new_status)
+        except ValueError as e:
+            return web.json_response({"error": str(e)}, status=400)
+        if not updated:
+            return web.json_response({"error": "Report not found"}, status=404)
+        purged = None
+        if purge_target and int(updated.get("target_user_id") or 0) > 0:
+            data_dir = getattr(self.config, "data_dir", str(Path(self.config.db_path).parent))
+            purged = await purge_user_voice_clone_all(
+                self.db,
+                self.cache_manager,
+                data_dir,
+                int(updated["target_user_id"]),
+                fallback_speaker=self.config.default_speaker or "nanami",
+            )
+            self._purge_user_vc_collector_memory(int(updated["target_user_id"]))
+        return web.json_response({"success": True, "report": updated, "purged": purged})
+
+    # --- ボイスクローン 推論エンジン自動配布・ワンクリック管理 API ---
+
+    _VC_BUNDLE_FILES = ("Dockerfile", "requirements.txt", "server.py", "docker-compose.yml")
+    _VC_MIN_AGENT_VERSION = "3.15.18"
+    _VC_ENGINE_PORT = 50041
+
+    @staticmethod
+    def _resolve_voice_clone_vram_fraction(vram_gb: float, requested: Any = None) -> float:
+        """GPU 総 VRAM 容量に応じて Chatterbox 推論枠を自動算出し、明示指定があれば [0.1, 0.9] で採用する。"""
+        if requested is not None and str(requested).strip().lower() not in ("", "auto"):
+            try:
+                return round(max(0.1, min(0.9, float(requested))), 2)
+            except (TypeError, ValueError):
+                pass
+        v = float(vram_gb or 0.0)
+        if v <= 0:
+            return 0.33
+        if v >= 20.0:
+            return 0.33
+        if v >= 14.0:
+            return 0.50
+        if v >= 10.0:
+            return 0.72
+        return 0.85
+
+    def _get_vc_data_dir(self) -> str:
+        return getattr(self.config, "data_dir", str(Path(self.config.db_path).parent))
+
+    def _get_vc_crypto(self) -> VoiceCloneCrypto:
+        return VoiceCloneCrypto(data_dir=self._get_vc_data_dir())
+
+    async def _ensure_voice_clone_engine_secret(self) -> str:
+        """推論エンジン専用シークレットを取得し、未設定ならランダム発行して DB へ秘密保存する (#1+B-2)。"""
+        cur = str(getattr(self.config, "voice_clone_engine_secret", "") or "").strip()
+        if cur:
+            return cur
+        sec = secrets.token_hex(32)
+        if self.db and hasattr(self.db, "set_credential"):
+            await self.db.set_credential("voice_clone_engine_secret", sec, is_secret=True)
+        self.config.voice_clone_engine_secret = sec
+        return sec
+
+    def _resolve_vc_target_worker(self, node_id: str = "", ip: str = "") -> Optional[Dict[str, Any]]:
+        cw_map = getattr(self, "cluster_workers", None) or {}
+        if node_id and node_id in cw_map:
+            return dict(cw_map[node_id])
+        if ip:
+            for w in cw_map.values():
+                if str(w.get("ip") or "") == ip:
+                    return dict(w)
+        # プール内ノードからのフォールバック解決
+        tts = getattr(self, "tts_manager", None)
+        if tts:
+            for pool in (
+                getattr(tts, "voicevox_pool", None),
+                getattr(tts, "coeiroink_pool", None),
+                getattr(tts, "sharevox_pool", None),
+            ):
+                if not pool:
+                    continue
+                for n in getattr(pool, "nodes", None) or []:
+                    nhost = str(getattr(n, "_host", "") or "")
+                    nid = str(getattr(n, "id", "") or "")
+                    if (node_id and (nid == node_id or nid.startswith(node_id))) or (ip and nhost == ip):
+                        if nhost and nhost not in ("localhost", "127.0.0.1"):
+                            return {
+                                "node_id": nid,
+                                "node_name": getattr(n, "hostname", None) or nid,
+                                "ip": nhost,
+                                "agent_port": int(getattr(n, "agent_port", 50030) or 50030),
+                                "specs": getattr(n, "specs", {}) or {},
+                            }
+        return None
+
+    async def api_worker_voice_clone_bundle(self, request: web.Request) -> web.Response:
+        """Worker Agent へボイスクローン推論エンジン定義 4 ファイルを配布する。"""
+        authed_worker, _ = await self._verify_worker_or_setup_token(request)
+        if not authed_worker:
+            return web.json_response({"error": "Unauthorized worker request"}, status=401)
+        bundle_root = Path(__file__).resolve().parent.parent.parent / "worker" / "voice_clone_engine"
+        if not bundle_root.is_dir():
+            return web.json_response({"error": "Voice clone engine bundle directory not found"}, status=404)
+        files: Dict[str, Dict[str, Any]] = {}
+        for fname in self._VC_BUNDLE_FILES:
+            fpath = (bundle_root / fname).resolve()
+            if not str(fpath).startswith(str(bundle_root.resolve()) + os.sep) or not fpath.is_file():
+                return web.json_response({"error": f"Bundle file missing: {fname}"}, status=404)
+            raw = fpath.read_text(encoding="utf-8")
+            files[fname] = {
+                "content": raw,
+                "sha256": hashlib.sha256(raw.encode("utf-8")).hexdigest(),
+                "size": len(raw.encode("utf-8")),
+            }
+        extra_files: Dict[str, Dict[str, Any]] = {}
+        for efname in ("VERSION", "docker-compose.build.yml", "docker-compose.cpu.yml", ".dockerignore"):
+            efpath = (bundle_root / efname).resolve()
+            if str(efpath).startswith(str(bundle_root.resolve()) + os.sep) and efpath.is_file():
+                eraw = efpath.read_text(encoding="utf-8")
+                extra_files[efname] = {
+                    "content": eraw,
+                    "sha256": hashlib.sha256(eraw.encode("utf-8")).hexdigest(),
+                    "size": len(eraw.encode("utf-8")),
+                }
+        vc_ver_file = bundle_root / "VERSION"
+        vc_ver = vc_ver_file.read_text(encoding="utf-8").strip() if vc_ver_file.is_file() else "1.0.0"
+        vc_image = f"madpiero/ttsbot-voice-clone:cu124-v{vc_ver}"
+        return web.json_response({
+            "bundle_version": AGENT_VERSION,
+            "engine_version": vc_ver,
+            "image": vc_image,
+            "port": self._VC_ENGINE_PORT,
+            "files": files,
+            "extra_files": extra_files,
+        })
+
+    async def _fetch_worker_vc_status(self, w: Dict[str, Any]) -> Dict[str, Any]:
+        ip = str(w.get("ip") or "").strip()
+        port = int(w.get("agent_port", 50030) or 50030)
+        specs = w.get("specs") or {}
+        has_gpu = bool(specs.get("gpu", False))
+        vram_mb = int(specs.get("gpu_vram_mb") or 0)
+        if vram_mb > 0:
+            vram_gb = round(vram_mb / 1024.0, 1)
+        elif specs.get("vram_gb"):
+            vram_gb = float(specs["vram_gb"])
+        else:
+            vram_gb = 0.0
+        agent_ver = str(w.get("agent_version") or specs.get("agent_version") or "")
+        info: Dict[str, Any] = {
+            "node_id": str(w.get("node_id") or ip),
+            "node_name": str(w.get("node_name") or w.get("node_id") or ip),
+            "ip": ip,
+            "agent_port": port,
+            "has_gpu": has_gpu,
+            "gpu_name": str(specs.get("gpu_name") or ""),
+            "vram_gb": vram_gb,
+            "agent_version": agent_ver,
+            "online": False,
+            "supports_voice_clone_deploy": bool(
+                agent_ver and not _version_is_newer(self._VC_MIN_AGENT_VERSION, agent_ver)
+            ),
+            "voice_clone": {"running": False, "deploy": {"state": "unknown"}},
+        }
+        if not ip or not validate_safe_worker_ip(ip):
+            return info
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=7.0)) as sess:
+                async with sess.get(f"http://{ip}:{port}/voice_clone/status", headers=agent_auth_headers()) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        info["online"] = True
+                        info["voice_clone"] = data
+                        if data.get("agent_version"):
+                            info["agent_version"] = str(data["agent_version"])
+                        w_specs = data.get("specs") or {}
+                        if w_specs.get("gpu_name"):
+                            info["gpu_name"] = w_specs["gpu_name"]
+                        if w_specs.get("gpu_vram_mb"):
+                            info["vram_gb"] = round(int(w_specs["gpu_vram_mb"]) / 1024.0, 1)
+                        elif w_specs.get("vram_gb"):
+                            info["vram_gb"] = float(w_specs["vram_gb"])
+                        if "has_gpu" in w_specs:
+                            info["has_gpu"] = bool(w_specs["has_gpu"])
+                    elif resp.status == 404:
+                        info["online"] = True
+                        info["supports_voice_clone_deploy"] = False
+                        info["voice_clone"] = {"running": False, "deploy": {"state": "needs_agent_update"}}
+                if info["online"] and not info["agent_version"]:
+                    try:
+                        async with sess.get(f"http://{ip}:{port}/health", headers=agent_auth_headers()) as hresp:
+                            if hresp.status == 200:
+                                hdata = await hresp.json()
+                                if isinstance(hdata, dict) and hdata.get("agent_version"):
+                                    info["agent_version"] = str(hdata["agent_version"])
+                    except Exception:
+                        pass
+                if info["online"]:
+                    info["supports_voice_clone_deploy"] = bool(
+                        info["agent_version"]
+                        and not _version_is_newer(self._VC_MIN_AGENT_VERSION, info["agent_version"])
+                    )
+        except Exception:
+            pass
+        info["recommended_vram_fraction"] = self._resolve_voice_clone_vram_fraction(float(info.get("vram_gb") or 0))
+        if info["online"]:
+            cw_map = getattr(self, "cluster_workers", None) or {}
+            cw_key = info["node_id"]
+            if cw_key in cw_map and isinstance(cw_map[cw_key], dict):
+                cw_specs = dict(cw_map[cw_key].get("specs") or {})
+                cw_specs["gpu"] = info["has_gpu"]
+                if info["gpu_name"]:
+                    cw_specs["gpu_name"] = info["gpu_name"]
+                if info["vram_gb"]:
+                    cw_specs["vram_gb"] = info["vram_gb"]
+                if info["agent_version"]:
+                    cw_specs["agent_version"] = info["agent_version"]
+                    cw_map[cw_key]["agent_version"] = info["agent_version"]
+                cw_map[cw_key]["specs"] = cw_specs
+        return info
+
+    async def api_admin_voice_clone_overview(self, request: web.Request) -> web.Response:
+        await self._require_admin(request)
+        data_dir = self._get_vc_data_dir()
+        crypto = VoiceCloneCrypto(data_dir=data_dir)
+        engine_url = str(getattr(self.config, "voice_clone_engine_url", "") or "").strip()
+        selector_url = str(getattr(self.config, "voice_clone_selector_url", "") or "").strip()
+        timeout_sec = float(getattr(self.config, "voice_clone_timeout_seconds", 60.0) or 60.0)
+        secret_configured = bool(str(getattr(self.config, "voice_clone_engine_secret", "") or "").strip())
+
+        async def _check_engine_health() -> Dict[str, Any]:
+            if not engine_url:
+                return {"available": False, "status": "unconfigured"}
+            try:
+                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=3.0)) as sess:
+                    async with sess.get(f"{engine_url.rstrip('/')}/health") as hresp:
+                        if hresp.status == 200:
+                            return {"available": True, **(await hresp.json())}
+                        return {"available": False, "status": f"http_{hresp.status}"}
+            except Exception as e:
+                return {"available": False, "status": "unreachable", "error": str(e)[:120]}
+
+        async def _fetch_all_workers() -> List[Dict[str, Any]]:
+            seen_ips: set = set()
+            raw_workers: List[Dict[str, Any]] = []
+            for w in (getattr(self, "cluster_workers", None) or {}).values():
+                wip = str(w.get("ip") or "").strip()
+                if wip and wip not in seen_ips:
+                    seen_ips.add(wip)
+                    raw_workers.append(dict(w))
+            if not raw_workers:
+                return []
+            res_w = await asyncio.gather(*[self._fetch_worker_vc_status(w) for w in raw_workers])
+            return sorted(
+                res_w,
+                key=lambda x: (not x["has_gpu"], -float(x.get("vram_gb") or 0), not x["online"], x["node_name"]),
+            )
+
+        async def _fetch_stats() -> Dict[str, Any]:
+            if self.db and hasattr(self.db, "get_voice_clone_admin_stats"):
+                return await self.db.get_voice_clone_admin_stats()
+            return {"total": 0, "active": 0, "pending_approval": 0, "collecting": 0, "revoked": 0, "open_reports": 0}
+
+        async def _fetch_reports() -> List[Dict[str, Any]]:
+            if self.db and hasattr(self.db, "list_voice_clone_reports"):
+                return await self.db.list_voice_clone_reports(limit=50)
+            return []
+
+        health, workers, stats, reports = await asyncio.gather(
+            _check_engine_health(),
+            _fetch_all_workers(),
+            _fetch_stats(),
+            _fetch_reports(),
+        )
+        for r in reports:
+            r["target_user_id"] = str(r["target_user_id"])
+            r["reporter_user_id"] = str(r["reporter_user_id"])
+            r["guild_id"] = str(r["guild_id"])
+
+        return web.json_response({
+            "crypto": {"enabled": crypto.is_enabled(), "key_source": crypto.key_source},
+            "engine": {
+                "url": engine_url,
+                "selector_url": selector_url,
+                "timeout_seconds": timeout_sec,
+                "secret_configured": secret_configured,
+                "health": health,
+            },
+            "workers": workers,
+            "stats": stats,
+            "collector": self._aggregate_admin_vc_collectors(),
+            "pool": (
+                self.tts_manager.voice_clone_client.get_pool_status()
+                if (getattr(self, "tts_manager", None) and getattr(self.tts_manager, "voice_clone_client", None))
+                else []
+            ),
+            "reports": reports,
+            "min_agent_version": self._VC_MIN_AGENT_VERSION,
+        }, headers={"Cache-Control": "no-store"})
+
+    async def api_admin_voice_clone_setup_key(self, request: web.Request) -> web.Response:
+        await self._require_admin(request)
+        try:
+            data = await request.json()
+        except Exception:
+            data = {}
+        action = str(data.get("action") or "generate").strip().lower()
+        data_dir = self._get_vc_data_dir()
+        if action == "generate":
+            cur = VoiceCloneCrypto(data_dir=data_dir)
+            if cur.key_source == "env":
+                return web.json_response({"success": True, "enabled": True, "key_source": "env", "already_env": True})
+            await asyncio.to_thread(provision_local_kek, data_dir, False)
+            after = VoiceCloneCrypto(data_dir=data_dir)
+            return web.json_response({"success": True, "enabled": after.is_enabled(), "key_source": after.key_source})
+        if action == "disable":
+            cur = VoiceCloneCrypto(data_dir=data_dir)
+            removed = await asyncio.to_thread(remove_local_kek, data_dir)
+            after = VoiceCloneCrypto(data_dir=data_dir)
+            return web.json_response({
+                "success": True,
+                "removed_local_key": removed,
+                "enabled": after.is_enabled(),
+                "key_source": after.key_source,
+                "env_still_active": cur.key_source == "env",
+            })
+        return web.json_response({"error": "Invalid action"}, status=400)
+
+    async def api_admin_voice_clone_config(self, request: web.Request) -> web.Response:
+        await self._require_admin(request)
+        try:
+            data = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
+
+        engine_url = str(data.get("engine_url") or "").strip().rstrip("/")
+        selector_url = str(data.get("selector_url") or "").strip().rstrip("/")
+        for label, url_val in (("engine_url", engine_url), ("selector_url", selector_url)):
+            if url_val:
+                parsed = urlparse(url_val)
+                if parsed.scheme not in ("http", "https") or not parsed.hostname:
+                    return web.json_response({"error": f"Invalid {label}"}, status=400)
+                if not validate_safe_worker_ip(parsed.hostname):
+                    return web.json_response({"error": f"Disallowed host in {label} (SSRF guard)"}, status=400)
+
+        try:
+            timeout_sec = max(10.0, min(180.0, float(data.get("timeout_seconds", 60.0))))
+        except (TypeError, ValueError):
+            return web.json_response({"error": "Invalid timeout_seconds"}, status=400)
+
+        await self.db.set_credential("voice_clone_engine_url", engine_url, is_secret=False)
+        await self.db.set_credential("voice_clone_selector_url", selector_url, is_secret=False)
+        await self.db.set_credential("voice_clone_timeout_seconds", str(timeout_sec), is_secret=False)
+
+        self.config.voice_clone_engine_url = engine_url
+        self.config.voice_clone_selector_url = selector_url
+        self.config.voice_clone_timeout_seconds = timeout_sec
+        return web.json_response({
+            "success": True,
+            "engine_url": engine_url,
+            "selector_url": selector_url,
+            "timeout_seconds": timeout_sec,
+        })
+
+    async def api_admin_voice_clone_deploy(self, request: web.Request) -> web.Response:
+        await self._require_admin(request)
+        try:
+            data = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
+
+        node_id = str(data.get("node_id") or "").strip()
+        req_ip = str(data.get("ip") or "").strip()
+        worker = self._resolve_vc_target_worker(node_id=node_id, ip=req_ip)
+        if not worker:
+            return web.json_response({"error": "Target worker not found"}, status=404)
+        ip = str(worker.get("ip") or "").strip()
+        port = int(worker.get("agent_port", 50030) or 50030)
+        if not ip or not validate_safe_worker_ip(ip):
+            return web.json_response({"error": "Disallowed worker IP (SSRF guard)"}, status=400)
+
+        worker_specs = worker.get("specs") or {}
+        known_ver = str(worker.get("agent_version") or worker_specs.get("agent_version") or "").strip()
+        if known_ver and _version_is_newer(self._VC_MIN_AGENT_VERSION, known_ver):
+            return web.json_response({
+                "success": False,
+                "needs_agent_update": True,
+                "min_agent_version": self._VC_MIN_AGENT_VERSION,
+                "error": f"このWorkerのAgent (v{known_ver}) は旧バージョンのため自動デプロイ未対応です。先に v{self._VC_MIN_AGENT_VERSION} 以上へ更新してください。",
+            }, status=409)
+
+        data_dir = self._get_vc_data_dir()
+        key_generated = False
+        if data.get("auto_setup_key", True) and not VoiceCloneCrypto(data_dir=data_dir).is_enabled():
+            await asyncio.to_thread(provision_local_kek, data_dir, False)
+            key_generated = True
+
+        target_vram_mb = int(worker_specs.get("gpu_vram_mb") or 0)
+        if target_vram_mb > 0:
+            target_vram_gb = round(target_vram_mb / 1024.0, 1)
+        elif worker_specs.get("vram_gb"):
+            target_vram_gb = float(worker_specs["vram_gb"])
+        else:
+            target_vram_gb = 0.0
+        req_vram = data.get("vram_fraction")
+        if target_vram_gb <= 0 and (req_vram is None or str(req_vram).strip().lower() in ("", "auto")):
+            live_info = await self._fetch_worker_vc_status(worker)
+            target_vram_gb = float(live_info.get("vram_gb") or 0.0)
+        vram_fraction = self._resolve_voice_clone_vram_fraction(target_vram_gb, req_vram)
+        master_secret = await self._ensure_voice_clone_engine_secret()
+        target_nid = str(worker.get("node_id") or ip)
+        node_secret = derive_voice_clone_node_secret(master_secret, target_nid) or master_secret
+        deploy_mode = "build" if str(data.get("deploy_mode") or "pull").strip().lower() == "build" else "pull"
+        compute_mode = "cpu" if str(data.get("compute_mode") or "gpu").strip().lower() == "cpu" else "gpu"
+        image_ref = str(data.get("image_ref") or "").strip() or None
+
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10.0)) as sess:
+                async with sess.post(
+                    f"http://{ip}:{port}/voice_clone/deploy",
+                    json={
+                        "engine_secret": node_secret,
+                        "vram_fraction": vram_fraction,
+                        "deploy_mode": deploy_mode,
+                        "compute_mode": compute_mode,
+                        "image_ref": image_ref,
+                    },
+                    headers=agent_auth_headers(),
+                ) as resp:
+                    if resp.status == 404:
+                        return web.json_response({
+                            "success": False,
+                            "needs_agent_update": True,
+                            "min_agent_version": self._VC_MIN_AGENT_VERSION,
+                            "error": f"このWorkerのAgentが旧バージョンのため自動デプロイ未対応です。先に v{self._VC_MIN_AGENT_VERSION} 以上へ更新してください。",
+                        }, status=409)
+                    body = await resp.json()
+                    if resp.status not in (200, 202):
+                        return web.json_response({"success": False, **body}, status=resp.status)
+        except Exception as e:
+            return web.json_response({"success": False, "error": f"Worker通信失敗: {e}"}, status=502)
+
+        auto_url = f"http://{ip}:{self._VC_ENGINE_PORT}"
+        cur_url = str(getattr(self.config, "voice_clone_engine_url", "") or "").strip().rstrip("/")
+        url_configured = False
+        url_switch_pending = False
+        if data.get("auto_configure_url", True):
+            if not cur_url or cur_url == auto_url:
+                await self.db.set_credential("voice_clone_engine_url", auto_url, is_secret=False)
+                self.config.voice_clone_engine_url = auto_url
+                url_configured = True
+            else:
+                url_switch_pending = True
+
+        return web.json_response({
+            "success": True,
+            "node_id": worker.get("node_id"),
+            "ip": ip,
+            "engine_url": auto_url if url_configured else cur_url,
+            "target_engine_url": auto_url,
+            "url_configured": url_configured,
+            "url_switch_pending": url_switch_pending,
+            "key_generated": key_generated,
+            "vram_fraction": vram_fraction,
+            "worker_response": body,
+        }, status=202)
+
+    async def api_admin_voice_clone_stop(self, request: web.Request) -> web.Response:
+        await self._require_admin(request)
+        try:
+            data = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
+        worker = self._resolve_vc_target_worker(
+            node_id=str(data.get("node_id") or "").strip(),
+            ip=str(data.get("ip") or "").strip(),
+        )
+        if not worker:
+            return web.json_response({"error": "Target worker not found"}, status=404)
+        ip = str(worker.get("ip") or "").strip()
+        port = int(worker.get("agent_port", 50030) or 50030)
+        if not ip or not validate_safe_worker_ip(ip):
+            return web.json_response({"error": "Disallowed worker IP (SSRF guard)"}, status=400)
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=65.0)) as sess:
+                async with sess.post(
+                    f"http://{ip}:{port}/voice_clone/stop",
+                    json={},
+                    headers=agent_auth_headers(),
+                ) as resp:
+                    body = await resp.json()
+                    return web.json_response(body, status=resp.status)
+        except Exception as e:
+            return web.json_response({"success": False, "error": f"Worker通信失敗: {e}"}, status=502)
+
+    async def api_admin_voice_clone_worker_status(self, request: web.Request) -> web.Response:
+        await self._require_admin(request)
+        worker = self._resolve_vc_target_worker(
+            node_id=str(request.query.get("node_id") or "").strip(),
+            ip=str(request.query.get("ip") or "").strip(),
+        )
+        if not worker:
+            return web.json_response({"error": "Target worker not found"}, status=404)
+        info = await self._fetch_worker_vc_status(worker)
+        return web.json_response(info, headers={"Cache-Control": "no-store"})
 
     # --- ギルド切り替え & ロール関連 API ---
 
@@ -5767,7 +7125,15 @@ class WebServer:
         volume = data.get("volume")
         strip_name_brackets = data.get("strip_name_brackets")
 
-        if not speaker_id or speaker_id not in self.config.voices:
+        if not speaker_id:
+            return web.json_response({"error": "Invalid speaker_id"}, status=400)
+
+        if is_clone_speaker_id(speaker_id):
+            return web.json_response(
+                {"error": "Forbidden: voice clone speaker is strictly self-only"},
+                status=403,
+            )
+        if speaker_id not in self.config.voices:
             return web.json_response({"error": "Invalid speaker_id"}, status=400)
 
         try:
@@ -6496,6 +7862,31 @@ class WebServer:
                 if not history_deque or (point["timestamp"] - history_deque[-1].get("timestamp", 0) >= 5):
                     history_deque.append(point)
                 self.workers_latest_resources[host_k] = point
+
+        # Phase 3a: heartbeat の voice_clone 状態から分散プールへ自動登録・更新
+        hb_vc = data.get("voice_clone")
+        vc_cli = getattr(getattr(self, "tts_manager", None), "voice_clone_client", None)
+        if isinstance(hb_vc, dict) and vc_cli is not None and cand_ip and validate_safe_worker_ip(cand_ip):
+            try:
+                master_vc_sec = str(getattr(self.config, "voice_clone_engine_secret", "") or "").strip()
+                node_vc_sec = derive_voice_clone_node_secret(master_vc_sec, str(node_id)) if master_vc_sec else ""
+                vc_port = int(hb_vc.get("port") or 50041)
+                if node_vc_sec and hasattr(vc_cli, "sync_lan_engine"):
+                    vc_cli.sync_lan_engine(
+                        node_id=str(node_id),
+                        url=f"http://{cand_ip}:{vc_port}",
+                        secret=node_vc_sec,
+                        running=bool(hb_vc.get("running", False)),
+                        healthy=bool(hb_vc.get("healthy", hb_vc.get("running", False))),
+                        compute_mode=str(hb_vc.get("compute_mode") or "gpu"),
+                        active=int(hb_vc.get("active") or 0),
+                        waiting=int(hb_vc.get("waiting") or 0),
+                        label=f"VoiceClone ({node_id[:8]})",
+                        image_tag=str(hb_vc.get("image_tag") or ""),
+                        image_digest=str(hb_vc.get("image_digest") or ""),
+                    )
+            except Exception as vc_hb_err:
+                logger.debug(f"[VoiceClone] heartbeat pool sync failed for {node_id}: {vc_hb_err}")
 
         any_human = False
         rm = getattr(self.tts_manager, "resource_manager", None)
@@ -7345,7 +8736,21 @@ class WebServer:
                 "      options:\n"
                 "        max-size: \"10m\"\n"
                 "        max-file: \"2\"\n"
-            )
+            ),
+            "optional_services": {
+                "voice_clone_engine": {
+                    "port": 50041,
+                    "health_path": "/health",
+                    "min_vram_gb": 8,
+                    "cuda_version": "12.4",
+                    "cuda_variant": "cu124",
+                    "version": "1.0.0",
+                    "image": "madpiero/ttsbot-voice-clone:cu124-v1.0.0",
+                    "source_dir": "worker/voice_clone_engine",
+                    "watermarker": "audioseal",
+                    "excluded_packages": ["pykakasi", "spacy-pkuseg"],
+                }
+            },
         }
 
     async def api_worker_models_list(self, request: web.Request) -> web.Response:
@@ -9265,6 +10670,11 @@ class WebServer:
         """DB レコード (include_secrets=True) から ModalServerlessNode を構築・プール登録"""
         if not self.tts_manager:
             return None
+        if str(rec.get("app_kind") or "tts").strip().lower() == "voice_clone":
+            vc_cli = getattr(self.tts_manager, "voice_clone_client", None)
+            if vc_cli and hasattr(vc_cli, "register_modal_engine") and bool(rec.get("is_admin_worker", False)):
+                vc_cli.register_modal_engine(rec)
+            return None
         endpoint = str(rec.get("endpoint_url") or "")
         if not validate_modal_endpoint_url(endpoint):
             return None
@@ -9334,7 +10744,102 @@ class WebServer:
             pass
         return pins
 
-    async def _run_modal_deploy_task(self, worker_id: str) -> None:
+    async def _inspect_modal_worker_updates(self, rec: Dict[str, Any]) -> Dict[str, Any]:
+        """Modal ワーカーのテンプレート更新・未デプロイモデル・ローカル新規 COEIROINK モデルを判定"""
+        reasons: List[str] = []
+        needs_model_sync = False
+        missing_models: List[str] = []
+
+        cur_tpl = str(rec.get("deployed_template_version") or "")
+        if cur_tpl != MODAL_APP_TEMPLATE_VERSION:
+            reasons.append(f"template {cur_tpl or 'legacy'} -> {MODAL_APP_TEMPLATE_VERSION}")
+
+        if "coeiroink" in (rec.get("engines") or []):
+            pending_cnt = self._modal_models_pending(rec)
+            if pending_cnt > 0:
+                reasons.append(f"pending_models={pending_cnt}")
+            model_dir = Path(os.getenv("COEIROINK_MODEL_DIR", "/app/coeiroink_models"))
+            sync_mode = str(rec.get("coeiroink_sync_mode") or "all")
+            pins = await self._get_pinned_coeiroink_dirs() if sync_mode == "pinned" else None
+
+            def _scan_ready_models() -> List[str]:
+                targets = self.modal_deployer.select_coeiroink_models_to_sync(model_dir, sync_mode, pins)
+                return [name for name, path in targets if (path / "metas.json").is_file()]
+
+            ready_target_names = await asyncio.to_thread(_scan_ready_models)
+            deployed_raw = rec.get("deployed_models") if isinstance(rec.get("deployed_models"), list) else (rec.get("synced_models") or [])
+            deployed_set = {str(m).strip().lower() for m in deployed_raw if str(m).strip()}
+            missing_models = [name for name in ready_target_names if name.lower() not in deployed_set]
+            if missing_models:
+                needs_model_sync = True
+                reasons.append(f"new_coeiroink_models={len(missing_models)}")
+
+        return {
+            "needs_update": bool(reasons),
+            "needs_model_sync": needs_model_sync,
+            "reasons": reasons,
+            "missing_models": missing_models,
+        }
+
+    async def check_and_auto_update_modal_workers(self) -> List[str]:
+        """仕事終了・スリープ後の Modal ワーカーを検出し、追加 GPU 課金ゼロで裏更新を実行"""
+        if not self.db or not self.tts_manager:
+            return []
+        live_nodes = list(getattr(self.tts_manager, "modal_worker_nodes", {}).values())
+        now_mono = time.monotonic()
+        started: List[str] = []
+
+        for node in live_nodes:
+            wid = str(getattr(node, "worker_id", "") or "")
+            if not wid or node.status != "deployed" or not node.enabled or node.budget_paused:
+                continue
+            if float(getattr(node, "effective_cost_usd", 0.0)) >= float(getattr(node, "monthly_budget_usd", 28.0)):
+                continue
+            if not hasattr(node, "is_idle_after_work") or not node.is_idle_after_work(now_mono=now_mono):
+                continue
+            marker = node.work_activity_marker()
+            if self._modal_auto_update_checked_marker.get(wid, -1.0) == marker:
+                continue
+            if now_mono < self._modal_auto_update_cooldown.get(wid, 0.0):
+                continue
+            if wid in self._modal_jobs or self.modal_deployer.get_worker_lock(wid).locked():
+                continue
+
+            rec = await self.db.get_modal_worker(wid, include_secrets=False)
+            if not rec or rec.get("status") != "deployed" or not rec.get("enabled"):
+                continue
+
+            info = await self._inspect_modal_worker_updates(rec)
+            if not info["needs_update"]:
+                self._modal_auto_update_checked_marker[wid] = marker
+                continue
+
+            if not self._reserve_modal_job(wid):
+                continue
+            skip_sync = not info["needs_model_sync"]
+            initial_status = "syncing_models" if info["needs_model_sync"] else "deploying"
+            reason_text = ", ".join(info["reasons"])
+            logger.info(f"🔄 [Modal Auto-Update] Scheduled post-work update for '{wid}' ({node.label}): {reason_text}")
+            await self._start_modal_job(
+                wid,
+                rec,
+                initial_status,
+                lambda w, _skip=skip_sync, _r=reason_text: self._run_modal_deploy_task(
+                    w,
+                    skip_model_sync=_skip,
+                    trigger_reason=f"auto_post_work: {_r}",
+                ),
+            )
+            started.append(wid)
+        return started
+
+    async def _run_modal_deploy_task(
+        self,
+        worker_id: str,
+        *,
+        skip_model_sync: bool = False,
+        trigger_reason: str = "manual",
+    ) -> None:
         """バックグラウンド非同期タスク: Proxy Token 発行 -> モデル差分同期 -> Modal deploy -> プール登録"""
         lock = self.modal_deployer.get_worker_lock(worker_id)
         if lock.locked():
@@ -9359,6 +10864,9 @@ class WebServer:
                 if not tid or not tsec:
                     raise RuntimeError("保存済みの Modal API トークンを復号できませんでした。トークンを再登録してください。")
 
+                if trigger_reason != "manual":
+                    await append_log(f"仕事完了後の自動更新を開始します ({trigger_reason})...")
+
                 await append_log("Proxy Auth トークンを確認・準備中...")
                 proxy_info = await self.modal_deployer.ensure_proxy_token(
                     tid,
@@ -9378,7 +10886,7 @@ class WebServer:
                 )
 
                 synced_models = list(rec.get("synced_models") or [])
-                if "coeiroink" in (rec.get("engines") or []):
+                if "coeiroink" in (rec.get("engines") or []) and not skip_model_sync:
                     await self.db.update_modal_worker(worker_id, {"status": "syncing_models"})
                     await append_log("COEIROINK モデルの Modal Volume 差分同期を開始します...")
                     model_dir = Path(os.getenv("COEIROINK_MODEL_DIR", "/app/coeiroink_models"))
@@ -9430,6 +10938,8 @@ class WebServer:
                     return
                 await self.db.clear_modal_budget_paused(worker_id, current_utc_year_month())
                 self._modal_resume_attempts.pop(worker_id, None)
+                self._modal_auto_update_cooldown.pop(worker_id, None)
+                self._modal_auto_update_checked_marker.pop(worker_id, None)
                 final_rec = await self.db.get_modal_worker(worker_id, include_secrets=True)
                 if final_rec and final_rec.get("enabled"):
                     self._register_modal_worker_record(final_rec)
@@ -9437,6 +10947,8 @@ class WebServer:
                     f"☁️ [Modal] Deployed worker '{worker_id}' (template=v{deploy_res.get('template_version') or MODAL_APP_TEMPLATE_VERSION}) -> {endpoint_url}"
                 )
             except Exception as e:
+                if trigger_reason != "manual":
+                    self._modal_auto_update_cooldown[worker_id] = time.monotonic() + 21600.0
                 err_msg = sanitize_modal_output(str(e))
                 await append_log(f"ERROR: {err_msg}")
                 await self.db.update_modal_worker(
@@ -9573,6 +11085,12 @@ class WebServer:
         owner_name = str(user.get("global_name") or user.get("username") or user["user_id"])
         raw_admin_flag = body.get("is_admin_worker")
         is_admin_flag = (True if raw_admin_flag is None else bool(raw_admin_flag)) and is_sys_admin
+        app_kind = "voice_clone" if str(body.get("app_kind") or "tts").strip().lower() == "voice_clone" else "tts"
+        if app_kind == "voice_clone" and not (is_sys_admin and is_admin_flag):
+            return web.json_response(
+                {"status": "error", "message": "VoiceClone 用 Modal ワーカーは管理者専用アカウントでのみ登録できます。"},
+                status=403,
+            )
         created = await self.db.create_modal_worker(
             discord_user_id=int(user["user_id"]),
             owner_name=owner_name,
@@ -9590,6 +11108,7 @@ class WebServer:
             auto_resume_monthly=validated["auto_resume_monthly"],
             allow_background=validated["allow_background"],
             exclusive_guild_id=validated.get("exclusive_guild_id"),
+            app_kind=app_kind,
         )
         logger.info(f"☁️ [Modal] Registered worker '{created.get('worker_id')}' ({validated['label']}) by user {user['user_id']}")
         return web.json_response({"status": "ok", "worker": created}, status=201)
@@ -9597,9 +11116,10 @@ class WebServer:
     async def api_modal_workers_update(self, request: web.Request) -> web.Response:
         """Modal ワーカー設定を更新"""
         worker_id = request.match_info.get("worker_id", "")
-        rec, err_resp, is_sys_admin = await self._get_modal_worker_with_auth(request, worker_id, include_secrets=False)
+        rec, err_resp, _user = await self._get_modal_worker_with_auth(request, worker_id, include_secrets=False)
         if err_resp or not rec:
             return err_resp or web.json_response({"status": "error"}, status=404)
+        is_sys_admin = await self._is_admin_user(request)
         if worker_id in self._modal_jobs or self.modal_deployer.get_worker_lock(worker_id).locked():
             return web.json_response({"status": "error", "message": self._MODAL_BUSY_MESSAGE}, status=409)
         try:
@@ -9870,6 +11390,9 @@ class WebServer:
             async with self.modal_deployer.get_worker_lock(worker_id):
                 if self.tts_manager:
                     self.tts_manager.unregister_modal_worker_node(worker_id)
+                    vc_cli = getattr(self.tts_manager, "voice_clone_client", None)
+                    if vc_cli and hasattr(vc_cli, "unregister_modal_engine"):
+                        vc_cli.unregister_modal_engine(worker_id)
                 ok, msg = await self.modal_deployer.stop_worker(rec.get("token_id") or "", rec.get("token_secret") or "", rec.get("app_name") or "")
                 await self.db.update_modal_worker(
                     worker_id,
@@ -9896,6 +11419,9 @@ class WebServer:
             async with self.modal_deployer.get_worker_lock(worker_id):
                 if self.tts_manager:
                     self.tts_manager.unregister_modal_worker_node(worker_id)
+                    vc_cli = getattr(self.tts_manager, "voice_clone_client", None)
+                    if vc_cli and hasattr(vc_cli, "unregister_modal_engine"):
+                        vc_cli.unregister_modal_engine(worker_id)
                 teardown = await self.modal_deployer.teardown_worker(rec)
                 if teardown.get("warnings") and not force:
                     detail = sanitize_modal_output(" / ".join(str(m) for m in teardown["warnings"]))[:400]

@@ -55,6 +55,8 @@ class VoiceStreamReceiver:
         token: str = "",
         target_user_ids: Optional[Set[int]] = None,  # None または空なら All (全員)
         max_speakers: int = 8,
+        hayamimi_enabled: bool = True,
+        pcm_tap_callback: Optional[Callable[[int, int, bytes, float, int], None]] = None,
     ):
         self.vc = voice_client
         self.dispatcher = dispatcher
@@ -65,9 +67,13 @@ class VoiceStreamReceiver:
         self.token = token
         self.target_user_ids: Set[int] = target_user_ids if target_user_ids is not None else set()
         self.max_speakers = max(1, min(16, max_speakers))
+        self.hayamimi_enabled = bool(hayamimi_enabled)
+        self.pcm_tap_callback = pcm_tap_callback
 
         # SSRC -> user_id, user_name の対応テーブル
         self._ssrc_to_user: Dict[int, int] = {}
+        # op=5 または DAVE 復号で話者が真に確定した SSRC -> user_id (ボイスクローン収集用)
+        self._verified_ssrc_to_user: Dict[int, int] = {}
         self._user_to_name: Dict[int, str] = {}
 
         # ssrc -> HayamimiSession (SSRCごとに独立セッションを保持して音声混在・VAD誤爆を100%防止)
@@ -175,6 +181,29 @@ class VoiceStreamReceiver:
         except Exception as e:
             logger.warning(f"⚠️ [VoiceStreamReceiver] Failed to prime voice pipe: {e}")
 
+    def set_pcm_tap_callback(self, callback: Optional[Callable[[int, int, bytes, float, int], None]]) -> None:
+        """稼働中の STT レシーバーへ確定 SSRC 音声タップを動的に着脱する"""
+        self.pcm_tap_callback = callback
+
+    def _evict_ssrc(self, ssrc: int) -> None:
+        """指定 SSRC のマッピング・デコーダー・保留バッファ・セッションを即時破棄する"""
+        self._ssrc_to_user.pop(ssrc, None)
+        self._verified_ssrc_to_user.pop(ssrc, None)
+        self._decoders.pop(ssrc, None)
+        self._last_recv_time.pop(ssrc, None)
+        self._silence_injected.pop(ssrc, None)
+        self._pending_pcm.pop(ssrc, None)
+        self._connecting_ssrcs.discard(ssrc)
+        self._ssrc_pkt_counts.pop(ssrc, None)
+        self._pushed_frame_counts.pop(ssrc, None)
+        self._last_push_log_time.pop(ssrc, None)
+        dead_sess = self._sessions.pop(ssrc, None)
+        if dead_sess:
+            try:
+                asyncio.create_task(dead_sess.close())
+            except RuntimeError:
+                pass
+
     def _install_ws_hook(self) -> None:
         """Discord Voice WebSocket から Opcode 5 (SPEAKING) や Opcode 12 (CLIENT_CONNECT) を購読"""
         state = getattr(self.vc, "_connection", None)
@@ -199,11 +228,27 @@ class VoiceStreamReceiver:
                     logger.info(f"📡 [VoiceWS] Opcode {op} received: {data}")
 
                 if isinstance(data, dict):
+                    # op=13 (CLIENT_DISCONNECT): 退室ユーザーの SSRC マッピング等を即時完全破棄 (SSRC 再利用混入防止)
+                    if op == 13 and data.get("user_id"):
+                        disc_uid = int(data["user_id"])
+                        stale_ssrcs = [
+                            s for s, uid in list(self._ssrc_to_user.items()) if uid == disc_uid
+                        ] + [
+                            s for s, uid in list(self._verified_ssrc_to_user.items()) if uid == disc_uid
+                        ]
+                        for stale_s in set(stale_ssrcs):
+                            self._evict_ssrc(stale_s)
+                        self._user_to_name.pop(disc_uid, None)
+                        logger.info(
+                            f"🧹 [VoiceReceiver] op=13 cleared {len(set(stale_ssrcs))} SSRC mapping(s) for disconnected user {disc_uid}"
+                        )
                     ssrc = data.get("ssrc") or data.get("audio_ssrc")
                     u_id_raw = data.get("user_id")
-                    if ssrc and u_id_raw:
+                    if ssrc and u_id_raw and op != 13:
                         u_id = int(u_id_raw)
                         self._ssrc_to_user[ssrc] = u_id
+                        if op == 5:
+                            self._verified_ssrc_to_user[ssrc] = u_id
                         member = self.vc.guild.get_member(u_id) if self.vc and self.vc.guild else None
                         display_name = member.display_name if member else f"User_{u_id}"
                         self._user_to_name[u_id] = display_name
@@ -424,6 +469,7 @@ class VoiceStreamReceiver:
                         # 真に DAVE 暗号化されたパケットが target_id の鍵で復号された場合のみ確定マッピング
                         if decrypted != payload:
                             self._ssrc_to_user[ssrc] = target_id
+                            self._verified_ssrc_to_user[ssrc] = target_id
                             user_id = target_id
                             member = self.vc.guild.get_member(target_id) if self.vc and self.vc.guild else None
                             if member:
@@ -453,6 +499,7 @@ class VoiceStreamReceiver:
                                 if decrypted != payload:
                                     # DAVE 復号に真に成功した話者へ確定マッピング
                                     self._ssrc_to_user[ssrc] = u
+                                    self._verified_ssrc_to_user[ssrc] = u
                                     user_id = u
                                     member = self.vc.guild.get_member(u) if self.vc and self.vc.guild else None
                                     if member:
@@ -499,6 +546,25 @@ class VoiceStreamReceiver:
                 return
 
             self._decoded_frame_count += 1
+            self._last_recv_time[ssrc] = now
+
+            # 確定 SSRC のみ軽量音声タップへ非ブロッキング送出 (ボイスクローン収集用)
+            tap_cb = self.pcm_tap_callback
+            if tap_cb is not None:
+                verified_uid = self._verified_ssrc_to_user.get(ssrc)
+                if verified_uid:
+                    other_active = sum(
+                        1 for s, t in self._last_recv_time.items()
+                        if s != ssrc and (now - t) <= 0.25
+                    )
+                    try:
+                        tap_cb(verified_uid, ssrc, pcm, now, other_active)
+                    except Exception as tap_err:
+                        logger.debug(f"pcm_tap_callback error: {tap_err}")
+
+            # 軽量収集モード (Hayamimi STT 非稼働) の場合はここで終了
+            if not self.hayamimi_enabled:
+                return
 
             # 5. SSRC 専用の早耳 Live セッションへの送信 (音声混在を物理的に遮断)
             session = self._sessions.get(ssrc) or (self._sessions.get(user_id) if user_id else None)
