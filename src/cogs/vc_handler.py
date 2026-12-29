@@ -4091,6 +4091,23 @@ class VCHandlerCog(commands.Cog):
 
         return _tap
 
+    def _make_clone_transcript_hook(self, guild_id: int):
+        gid = int(guild_id)
+        collector = self.voice_clone_collector
+        hooks = getattr(self, "_vc_clone_transcript_hooks", None)
+        if hooks is None:
+            hooks = {}
+            self._vc_clone_transcript_hooks = hooks
+        if gid in hooks:
+            return hooks[gid]
+
+        def _hook(user_id: int, text: str, ts: float) -> None:
+            if hasattr(collector, "record_hayamimi_transcript"):
+                collector.record_hayamimi_transcript(gid, user_id, text, ts)
+
+        hooks[gid] = _hook
+        return _hook
+
     async def stop_voice_clone_collection(self, guild_id: int) -> None:
         """指定ギルドの軽量収集レシーバー停止とバッファ破棄"""
         gid = int(guild_id)
@@ -4162,7 +4179,7 @@ class VCHandlerCog(commands.Cog):
                 prof = await self.db.get_voice_clone_profile(uid)
                 if (
                     prof
-                    and prof.get("status") in ("collecting", "pending_approval")
+                    and prof.get("status") in ("collecting", "pending_approval", "active")
                     and bool(prof.get("auto_collect_enabled", 0))
                     and prof.get("wrapped_dek")
                 ):
@@ -4182,9 +4199,11 @@ class VCHandlerCog(commands.Cog):
             from src.stt.manager import STTManager
             stt_mgr = STTManager.get_instance()
             if stt_mgr and stt_mgr.is_active(guild.id, bot_index=self.bot_index):
-                rec, _ = stt_mgr.get_session_pair(guild.id, bot_index=self.bot_index)
+                rec, disp = stt_mgr.get_session_pair(guild.id, bot_index=self.bot_index)
                 if rec and hasattr(rec, "set_pcm_tap_callback"):
                     rec.set_pcm_tap_callback(tap_cb)
+                    if disp and hasattr(disp, "set_transcript_hook"):
+                        disp.set_transcript_hook(self._make_clone_transcript_hook(guild.id))
                     if hasattr(self.voice_clone_collector, "set_guild_tap_mode"):
                         self.voice_clone_collector.set_guild_tap_mode(guild.id, "stt_piggyback")
                     self._ensure_vc_clone_flush_task()

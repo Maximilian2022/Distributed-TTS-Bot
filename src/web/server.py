@@ -59,6 +59,12 @@ from src.utils.alert_service import alert_service, SEVERITY_INFO, CATEGORY_BOT
 from src.utils.worker_log_collector import worker_log_collector
 from src.utils.model_manifest import build_all_models_summary, build_model_manifest
 from src.utils.voice_clone_policy import authorize_clone_use
+from src.utils.voice_clone_composite import (
+    COMPOSITE_SOURCE_TYPES,
+    SINGLE_SOURCE_TYPES,
+    parse_composite_source_ids,
+)
+from src.utils.voice_clone_crypto import validate_user_relative_file
 from src.utils.voice_clone_crypto import (
     derive_voice_clone_node_secret,
     CLONE_PROVIDER,
@@ -660,6 +666,8 @@ class WebServer:
         self.app.router.add_post("/api/me/voice_clone/autocollect", self.api_voice_clone_autocollect)
         self.app.router.add_get("/api/me/voice_clone/sample/{sample_id}/audio", self.api_voice_clone_sample_audio)
         self.app.router.add_post("/api/me/voice_clone/approve", self.api_voice_clone_approve)
+        self.app.router.add_post("/api/me/voice_clone/composite/rebuild", self.api_voice_clone_composite_rebuild)
+        self.app.router.add_delete("/api/me/voice_clone/sample/{sample_id}", self.api_voice_clone_sample_delete)
         self.app.router.add_delete("/api/me/voice_clone", self.api_voice_clone_delete)
         self.app.router.add_post("/api/me/voice_clone/report", self.api_voice_clone_report)
         self.app.router.add_get("/api/admin/voice_clone/reports", self.api_admin_voice_clone_reports)
@@ -3626,18 +3634,47 @@ class WebServer:
                 "cloud_inference_allowed": bool(prof.get("cloud_inference_allowed", 0)),
             }
         raw_samples = await self.db.list_voice_clone_samples(uid)
-        samples = [
-            {
+        crypto = self._get_vc_crypto()
+        dek: Optional[bytes] = None
+        if prof and prof.get("wrapped_dek") and prof.get("status") != "revoked":
+            try:
+                dek = crypto.unwrap_dek(str(prof["wrapped_dek"]), uid)
+            except Exception:
+                dek = None
+        prof_sha = str((prof or {}).get("reference_sha256") or "")
+        samples = []
+        active_ref_q = -1.0
+        for s in raw_samples:
+            src_type = str(s.get("source_type") or "")
+            is_comp = src_type in COMPOSITE_SOURCE_TYPES
+            audio_sha = str(s.get("audio_sha256") or "")
+            is_active_ref = bool(prof_sha and audio_sha and audio_sha == prof_sha)
+            if is_active_ref:
+                active_ref_q = max(active_ref_q, float(s.get("quality_score") or 0.0))
+            txt = ""
+            if dek is not None and s.get("transcript_enc"):
+                txt = crypto.decrypt_transcript(str(s.get("transcript_enc") or ""), dek, uid)[:80]
+            samples.append({
                 "id": s["id"],
-                "source_type": s.get("source_type", ""),
+                "source_type": src_type,
                 "duration_sec": s.get("duration_sec", 0.0),
                 "ecapa_similarity": s.get("ecapa_similarity"),
                 "quality_score": s.get("quality_score"),
                 "status": s.get("status", ""),
                 "created_at": s.get("created_at"),
-            }
-            for s in raw_samples
-        ]
+                "transcript": txt,
+                "is_composite": is_comp,
+                "composite_source_ids": parse_composite_source_ids(s.get("composite_source_ids")),
+                "is_active_reference": is_active_ref,
+            })
+        if safe_prof is not None:
+            has_newer_comp = any(
+                s["is_composite"]
+                and not s["is_active_reference"]
+                and (float(s.get("quality_score") or 0.0) >= active_ref_q or active_ref_q < 0.0)
+                for s in samples
+            )
+            safe_prof["has_newer_composite_candidate"] = bool(has_newer_comp)
         return web.json_response(
             {"enabled": True, "profile": safe_prof, "samples": samples, "requires_discord_login": False},
             headers={"Cache-Control": "no-store"},
@@ -3854,9 +3891,12 @@ class WebServer:
         auto_collect = bool((prof or {}).get("auto_collect_enabled", 0))
         has_ref = bool((prof or {}).get("reference_rel_path"))
         session_count = int((prof or {}).get("session_match_count") or 0)
-        sample_count = len(samples)
-        total_dur = round(sum(float(s.get("duration_sec") or 0.0) for s in samples), 2)
-        best_q = round(max((float(s.get("quality_score") or 0.0) for s in samples), default=0.0), 4)
+        single_samples = [s for s in samples if str(s.get("source_type") or "") in SINGLE_SOURCE_TYPES]
+        composite_samples = [s for s in samples if str(s.get("source_type") or "") in COMPOSITE_SOURCE_TYPES]
+        sample_count = len(single_samples)
+        composite_count = len(composite_samples)
+        total_dur = round(sum(float(s.get("duration_sec") or 0.0) for s in single_samples), 2)
+        best_q = round(max((float(s.get("quality_score") or 0.0) for s in single_samples), default=0.0), 4)
         now_ts = time.time()
         recent_pkt = agg["last_packet_at"] > 0 and (now_ts - agg["last_packet_at"]) <= 10.0
 
@@ -3893,8 +3933,11 @@ class WebServer:
         elif status == "active":
             stage, stage_index = "active", 4
             if engine_configured:
-                lamp, lamp_text = "green", "利用可能"
-                next_action = "「★ このサーバーのデフォルト声に設定」から読み上げ声として使えます。"
+                lamp, lamp_text = "green", "利用可能（継続収集中）" if auto_collect else "利用可能"
+                if auto_collect:
+                    next_action = "運用中も高品質な発話を裏で継続収集し、自動結合候補を保持します。試聴してワンクリックで入れ替えできます。"
+                else:
+                    next_action = "「★ このサーバーのデフォルト声に設定」から読み上げ声として使えます。"
             else:
                 lamp, lamp_text = "red", "推論エンジン未設定"
                 next_action = "管理者が推論エンジン URL を設定すると読み上げに利用できます。"
@@ -3929,6 +3972,8 @@ class WebServer:
                 "next_action": next_action,
                 "metrics": {
                     "sample_count": sample_count,
+                    "single_sample_count": sample_count,
+                    "composite_count": composite_count,
                     "max_samples": MAX_SAMPLES_PER_USER,
                     "total_duration_sec": total_dur,
                     "target_total_sec": PROMOTION_MIN_TOTAL_SEC,
@@ -4098,12 +4143,21 @@ class WebServer:
         if not ref_rel:
             return web.json_response({"error": "No reference audio available"}, status=400)
 
+        prev_sha = str(prof.get("reference_sha256") or "")
         updated = await self.db.update_voice_clone_profile_state(
             uid,
             status="active",
             reference_rel_path=ref_rel,
             reference_sha256=ref_sha,
         )
+        if ref_sha and ref_sha != prev_sha and self.cache_manager:
+            try:
+                if hasattr(self.cache_manager, "purge_clone_user"):
+                    await self.cache_manager.purge_clone_user(uid)
+                if hasattr(self.cache_manager, "purge_user_voice_clone_shared_cache"):
+                    await self.cache_manager.purge_user_voice_clone_shared_cache(uid)
+            except Exception as pe:
+                logger.warning(f"[VoiceClone] Failed to purge cache on reference switch for user {uid}: {pe}")
         updated_voice = None
         if data.get("use_now", False):
             guild_id_raw = data.get("guild_id")
@@ -4115,6 +4169,89 @@ class WebServer:
             "speaker_id": make_clone_speaker_id(uid),
             "voice": updated_voice,
         })
+
+    async def api_voice_clone_composite_rebuild(self, request: web.Request) -> web.Response:
+        """自動結合（Hayamimi 語彙重複ガード付き）または指定 2〜4 件の手動結合候補を生成。"""
+        user = self._require_auth(request)
+        uid = int(user.get("user_id") or 0)
+        if uid <= 0:
+            return web.json_response({"error": "Forbidden"}, status=403)
+        try:
+            data = await request.json()
+        except Exception:
+            data = {}
+        raw_ids = data.get("sample_ids")
+        sample_ids: Optional[List[int]] = None
+        if raw_ids is not None:
+            if not isinstance(raw_ids, list):
+                return web.json_response({"error": "sample_ids must be a list"}, status=400)
+            try:
+                sample_ids = [int(x) for x in raw_ids if not isinstance(x, bool)]
+            except (TypeError, ValueError):
+                return web.json_response({"error": "Invalid sample_ids"}, status=400)
+        apply_now = bool(data.get("apply_now", False))
+        try:
+            from src.stt.voice_clone_collector import rebuild_composite_for_user
+            res = await rebuild_composite_for_user(
+                self.db,
+                self.config,
+                uid,
+                sample_ids=sample_ids,
+                apply_now=apply_now,
+            )
+            if apply_now and res.get("created") and self.cache_manager:
+                try:
+                    if hasattr(self.cache_manager, "purge_clone_user"):
+                        await self.cache_manager.purge_clone_user(uid)
+                    if hasattr(self.cache_manager, "purge_user_voice_clone_shared_cache"):
+                        await self.cache_manager.purge_user_voice_clone_shared_cache(uid)
+                except Exception:
+                    pass
+            return web.json_response({"success": True, **res}, headers={"Cache-Control": "no-store"})
+        except PermissionError as e:
+            return web.json_response({"error": str(e)}, status=400)
+        except LookupError as e:
+            return web.json_response({"error": str(e)}, status=404)
+        except ValueError as e:
+            return web.json_response({"error": str(e)}, status=400)
+        except Exception as e:
+            logger.warning(f"[VoiceClone] composite rebuild failed for user {uid}: {e}")
+            return web.json_response({"error": "結合候補の生成に失敗しました。"}, status=500)
+
+    async def api_voice_clone_sample_delete(self, request: web.Request) -> web.Response:
+        """本人所有の不要サンプル／結合候補を削除（現在適用中の参照音声は 409 で保護）。"""
+        user = self._require_auth(request)
+        uid = int(user.get("user_id") or 0)
+        if uid <= 0:
+            return web.json_response({"error": "Forbidden"}, status=403)
+        try:
+            sample_id = int(request.match_info.get("sample_id", "0"))
+        except ValueError:
+            return web.json_response({"error": "Invalid sample_id"}, status=400)
+        prof = await self.db.get_voice_clone_profile(uid)
+        if not prof or prof.get("status") == "revoked":
+            return web.json_response({"error": "Not found"}, status=404)
+        samples = await self.db.list_voice_clone_samples(uid)
+        target = next((s for s in samples if int(s["id"]) == sample_id), None)
+        if not target:
+            return web.json_response({"error": "Sample not found"}, status=404)
+        prof_sha = str(prof.get("reference_sha256") or "")
+        target_sha = str(target.get("audio_sha256") or "")
+        if prof_sha and target_sha and prof_sha == target_sha:
+            return web.json_response(
+                {"error": "現在適用中の参照音声は削除できません。先に別の候補へ切り替えてください。"},
+                status=409,
+            )
+        await self.db.delete_voice_clone_sample(uid, sample_id)
+        rp = str(target.get("rel_path") or "")
+        if rp:
+            try:
+                data_dir = self._get_vc_data_dir()
+                p = validate_user_relative_file(data_dir, uid, rp)
+                p.unlink(missing_ok=True)
+            except Exception:
+                pass
+        return web.json_response({"success": True, "deleted_sample_id": sample_id}, headers={"Cache-Control": "no-store"})
 
     async def api_voice_clone_delete(self, request: web.Request) -> web.Response:
         user = self._require_auth(request)

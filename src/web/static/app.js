@@ -12218,7 +12218,76 @@ window.loadModalWorkers = loadModalWorkers;
       }
 
       const samples = Array.isArray(data.samples) ? data.samples : [];
-      samples.forEach((s) => {
+      const compositeSamples = samples.filter((s) => Boolean(s.is_composite));
+      const singleSamples = samples.filter((s) => !s.is_composite);
+      const selectedForMerge = new Set();
+
+      if (prof && (prof.status === "collecting" || prof.status === "pending_approval" || prof.status === "active")) {
+        const toolbar = document.createElement("div");
+        toolbar.style.display = "flex";
+        toolbar.style.flexWrap = "wrap";
+        toolbar.style.alignItems = "center";
+        toolbar.style.gap = "8px";
+        toolbar.style.marginBottom = "8px";
+
+        toolbar.appendChild(makeBtn("✨ 自動結合を再生成（語彙被り回避）", "btn btn-secondary btn-sm", async () => {
+          const r = await fetch("/api/me/voice_clone/composite/rebuild", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({}),
+          });
+          const res = await r.json().catch(() => ({}));
+          if (r.ok) {
+            if (res.created) {
+              showToast("自動結合候補 #" + String(res.sample_id) + " (" + String(res.duration_sec) + "s) を生成しました", "success");
+            } else if (res.already_latest) {
+              showToast("現在の単体サンプルに対する最新の自動結合候補は既に作成済みです", "info");
+            } else {
+              showToast("結合に必要な多様な単体サンプル（合計8秒以上）がまだ不足しています", "info");
+            }
+            loadMyVoiceClone();
+          } else {
+            showToast(res.error || "自動結合の生成に失敗しました", "error");
+          }
+        }));
+
+        toolbar.appendChild(makeBtn("🧩 選択サンプルを結合（2〜4件）", "btn btn-secondary btn-sm", async () => {
+          const ids = Array.from(selectedForMerge);
+          if (ids.length < 2 || ids.length > 4) {
+            showToast("下の単体サンプルから 2〜4 件チェックしてください", "info");
+            return;
+          }
+          const r = await fetch("/api/me/voice_clone/composite/rebuild", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ sample_ids: ids }),
+          });
+          const res = await r.json().catch(() => ({}));
+          if (r.ok && res.created) {
+            showToast("手動結合候補 #" + String(res.sample_id) + " (" + String(res.duration_sec) + "s) を生成しました", "success");
+            loadMyVoiceClone();
+          } else {
+            showToast(res.error || "手動結合に失敗しました", "error");
+          }
+        }));
+
+        if (prof.has_newer_composite_candidate) {
+          const notice = document.createElement("span");
+          notice.style.fontSize = "12px";
+          notice.style.padding = "3px 8px";
+          notice.style.borderRadius = "999px";
+          notice.style.background = "rgba(34, 197, 94, 0.16)";
+          notice.style.color = "#4ade80";
+          notice.style.border = "1px solid rgba(34, 197, 94, 0.4)";
+          notice.textContent = "✨ 新しい結合候補があります";
+          toolbar.appendChild(notice);
+        }
+        list.appendChild(toolbar);
+      }
+
+      const renderSampleRow = (s, allowCheck) => {
         const row = document.createElement("div");
         row.style.display = "flex";
         row.style.flexWrap = "wrap";
@@ -12227,19 +12296,80 @@ window.loadModalWorkers = loadModalWorkers;
         row.style.gap = "8px";
         row.style.padding = "8px 10px";
         row.style.borderRadius = "8px";
-        row.style.border = "1px solid var(--border-color)";
+        row.style.border = s.is_active_reference ? "1px solid #4ade80" : "1px solid var(--border-color)";
 
-        const info = document.createElement("div");
-        info.style.fontSize = "12px";
-        info.textContent =
-          "ID #" + String(s.id) +
-          " (" + String(s.source_type || "-") + ") " +
+        const left = document.createElement("div");
+        left.style.display = "flex";
+        left.style.alignItems = "flex-start";
+        left.style.gap = "8px";
+        left.style.flex = "1";
+        left.style.minWidth = "220px";
+
+        if (allowCheck) {
+          const chk = document.createElement("input");
+          chk.type = "checkbox";
+          chk.style.marginTop = "3px";
+          chk.addEventListener("change", () => {
+            if (chk.checked) {
+              if (selectedForMerge.size >= 4) {
+                chk.checked = false;
+                showToast("手動結合は最大 4 件まで選択できます", "info");
+                return;
+              }
+              selectedForMerge.add(s.id);
+            } else {
+              selectedForMerge.delete(s.id);
+            }
+          });
+          left.appendChild(chk);
+        }
+
+        const infoWrap = document.createElement("div");
+        infoWrap.style.display = "flex";
+        infoWrap.style.flexDirection = "column";
+        infoWrap.style.gap = "3px";
+
+        const metaLine = document.createElement("div");
+        metaLine.style.fontSize = "12px";
+        const typeLabelMap = {
+          auto_composite: "自動結合",
+          manual_composite: "手動結合",
+          auto_vc: "自動収集",
+          enroll: "手動録音",
+        };
+        const tLabel = typeLabelMap[s.source_type] || String(s.source_type || "-");
+        const srcIds = Array.isArray(s.composite_source_ids) ? s.composite_source_ids : [];
+        let lineText =
+          "ID #" + String(s.id) + " [" + tLabel + "] " +
           String(Number(s.duration_sec || 0).toFixed(1)) + "s | 品質: " +
           String(s.quality_score ?? "-") + " | 類似度: " +
           String(s.ecapa_similarity ?? "-");
+        if (srcIds.length > 0) {
+          lineText += " | 結合元: " + srcIds.map((id) => "#" + String(id)).join(" + ");
+        }
+        metaLine.textContent = lineText;
+        if (s.is_active_reference) {
+          const badgeEl = document.createElement("span");
+          badgeEl.textContent = " ★ 現在適用中";
+          badgeEl.style.color = "#4ade80";
+          badgeEl.style.fontWeight = "600";
+          metaLine.appendChild(badgeEl);
+        }
+        infoWrap.appendChild(metaLine);
+
+        if (s.transcript) {
+          const txtEl = document.createElement("div");
+          txtEl.style.fontSize = "11px";
+          txtEl.style.opacity = "0.8";
+          txtEl.textContent = "📝 " + String(s.transcript);
+          infoWrap.appendChild(txtEl);
+        }
+
+        left.appendChild(infoWrap);
 
         const right = document.createElement("div");
         right.style.display = "flex";
+        right.style.flexWrap = "wrap";
         right.style.alignItems = "center";
         right.style.gap = "8px";
 
@@ -12250,31 +12380,70 @@ window.loadModalWorkers = loadModalWorkers;
         audio.style.height = "30px";
         right.appendChild(audio);
 
-        right.appendChild(makeBtn("この候補で承認", "btn btn-secondary btn-sm", async () => {
+        const applyLabel = s.is_active_reference ? "適用中" : (s.is_composite ? "この候補に切替" : "この単体で適用");
+        const applyBtn = makeBtn(applyLabel, "btn btn-secondary btn-sm", async () => {
           const r = await fetch("/api/me/voice_clone/approve", {
             method: "POST",
             credentials: "same-origin",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ sample_id: s.id, use_now: true, guild_id: currentGuildId || null }),
           });
-          const data = await r.json().catch(() => ({}));
+          const resData = await r.json().catch(() => ({}));
           if (r.ok) {
-            if (data.voice) {
-              currentVoiceSettings = data.voice;
-              currentSelectedSpeakerId = data.voice.speaker_id;
+            if (resData.voice) {
+              currentVoiceSettings = resData.voice;
+              currentSelectedSpeakerId = resData.voice.speaker_id;
             }
-            showToast("候補 #" + String(s.id) + " を承認し、このサーバーの声に設定しました", "success");
+            showToast("候補 #" + String(s.id) + " を適用しました（古いキャッシュも自動更新済み）", "success");
             if (typeof loadVoices === "function") loadVoices();
           } else {
-            showToast(data.error || "承認に失敗しました", "error");
+            showToast(resData.error || "適用に失敗しました", "error");
           }
           loadMyVoiceClone();
-        }));
+        });
+        if (s.is_active_reference) applyBtn.disabled = true;
+        right.appendChild(applyBtn);
 
-        row.appendChild(info);
+        const delBtn = makeBtn("削除", "btn btn-danger btn-sm", async () => {
+          const r = await fetch("/api/me/voice_clone/sample/" + encodeURIComponent(String(s.id)), {
+            method: "DELETE",
+            credentials: "same-origin",
+          });
+          const resData = await r.json().catch(() => ({}));
+          if (r.ok) {
+            showToast("サンプル #" + String(s.id) + " を削除しました", "success");
+            loadMyVoiceClone();
+          } else {
+            showToast(resData.error || "削除に失敗しました", "error");
+          }
+        });
+        if (s.is_active_reference) delBtn.disabled = true;
+        right.appendChild(delBtn);
+
+        row.appendChild(left);
         row.appendChild(right);
-        list.appendChild(row);
-      });
+        return row;
+      };
+
+      if (compositeSamples.length > 0) {
+        const compTitle = document.createElement("div");
+        compTitle.style.fontSize = "12px";
+        compTitle.style.fontWeight = "600";
+        compTitle.style.marginTop = "4px";
+        compTitle.textContent = "🧩 結合リファレンス候補 (" + String(compositeSamples.length) + "件)";
+        list.appendChild(compTitle);
+        compositeSamples.forEach((s) => list.appendChild(renderSampleRow(s, false)));
+      }
+
+      if (singleSamples.length > 0) {
+        const singleTitle = document.createElement("div");
+        singleTitle.style.fontSize = "12px";
+        singleTitle.style.fontWeight = "600";
+        singleTitle.style.marginTop = "8px";
+        singleTitle.textContent = "🎙️ 単体サンプル (" + String(singleSamples.length) + "件)";
+        list.appendChild(singleTitle);
+        singleSamples.forEach((s) => list.appendChild(renderSampleRow(s, true)));
+      }
       loadMyVoiceCloneProgress();
       loadMyVoiceCloneShares();
     } catch (_e) {

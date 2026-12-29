@@ -911,6 +911,9 @@ class Database:
                     ecapa_similarity REAL,
                     quality_score REAL,
                     status TEXT NOT NULL DEFAULT 'queued',
+                    transcript_enc TEXT NOT NULL DEFAULT '',
+                    composite_source_ids TEXT NOT NULL DEFAULT '',
+                    audio_sha256 TEXT NOT NULL DEFAULT '',
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )
             """)
@@ -956,6 +959,17 @@ class Database:
                 if col_name not in vcp_cols:
                     await db.execute(f"ALTER TABLE voice_clone_profiles ADD COLUMN {col_name} {col_ddl}")
                     logger.info(f"Migrated voice_clone_profiles: added {col_name} column")
+            # v2.1 マイグレーション: Hayamimi 字幕暗号化・結合元ID・音声SHA256
+            async with db.execute("PRAGMA table_info(voice_clone_samples)") as cur:
+                vcs_cols = {row[1] for row in await cur.fetchall()}
+            for col_name, col_ddl in (
+                ("transcript_enc", "TEXT NOT NULL DEFAULT ''"),
+                ("composite_source_ids", "TEXT NOT NULL DEFAULT ''"),
+                ("audio_sha256", "TEXT NOT NULL DEFAULT ''"),
+            ):
+                if col_name not in vcs_cols:
+                    await db.execute(f"ALTER TABLE voice_clone_samples ADD COLUMN {col_name} {col_ddl}")
+                    logger.info(f"Migrated voice_clone_samples: added {col_name} column")
             await db.execute("""
                 CREATE TABLE IF NOT EXISTS voice_clone_shares (
                     owner_user_id INTEGER NOT NULL,
@@ -5255,6 +5269,9 @@ class Database:
         ecapa_similarity: Optional[float] = None,
         quality_score: Optional[float] = None,
         status: str = "queued",
+        transcript_enc: str = "",
+        composite_source_ids: str = "",
+        audio_sha256: str = "",
     ) -> int:
         """ボイスクローン候補音声メタデータを登録"""
         uid = int(user_id)
@@ -5265,9 +5282,10 @@ class Database:
                 """
                 INSERT INTO voice_clone_samples (
                     user_id, guild_id, session_id, source_type, rel_path,
-                    duration_sec, ecapa_similarity, quality_score, status
+                    duration_sec, ecapa_similarity, quality_score, status,
+                    transcript_enc, composite_source_ids, audio_sha256
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     uid,
@@ -5279,10 +5297,31 @@ class Database:
                     float(ecapa_similarity) if ecapa_similarity is not None else None,
                     float(quality_score) if quality_score is not None else None,
                     str(status or "queued"),
+                    str(transcript_enc or ""),
+                    str(composite_source_ids or ""),
+                    str(audio_sha256 or ""),
                 ),
             )
             await db.commit()
             return int(cur.lastrowid or 0)
+
+    async def update_voice_clone_sample_transcript(
+        self,
+        user_id: int,
+        sample_id: int,
+        transcript_enc: str,
+    ) -> bool:
+        """遅延到着した Hayamimi 確定字幕を既存サンプルへ暗号化保存"""
+        uid, sid = int(user_id), int(sample_id)
+        if uid <= 0 or sid <= 0:
+            return False
+        async with self.get_connection() as db:
+            cur = await db.execute(
+                "UPDATE voice_clone_samples SET transcript_enc = ? WHERE user_id = ? AND id = ?",
+                (str(transcript_enc or ""), uid, sid),
+            )
+            await db.commit()
+            return (cur.rowcount or 0) > 0
 
     async def list_voice_clone_samples(
         self,
@@ -5298,14 +5337,16 @@ class Database:
             if status:
                 sql = (
                     "SELECT id, user_id, guild_id, session_id, source_type, rel_path, "
-                    "duration_sec, ecapa_similarity, quality_score, status, created_at "
+                    "duration_sec, ecapa_similarity, quality_score, status, "
+                    "transcript_enc, composite_source_ids, audio_sha256, created_at "
                     "FROM voice_clone_samples WHERE user_id = ? AND status = ? ORDER BY id DESC"
                 )
                 params: Tuple[Any, ...] = (uid, str(status))
             else:
                 sql = (
                     "SELECT id, user_id, guild_id, session_id, source_type, rel_path, "
-                    "duration_sec, ecapa_similarity, quality_score, status, created_at "
+                    "duration_sec, ecapa_similarity, quality_score, status, "
+                    "transcript_enc, composite_source_ids, audio_sha256, created_at "
                     "FROM voice_clone_samples WHERE user_id = ? ORDER BY id DESC"
                 )
                 params = (uid,)

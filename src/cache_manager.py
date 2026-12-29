@@ -808,6 +808,14 @@ class CacheManager:
             raise ValueError("Resolved clone cache path escapes clone_cache_dir")
 
         async with self._lock:
+            prefix = f"u{uid}/"
+            l1_removed = 0
+            for k in [key for key in list(self._l1_cache.keys()) if str(key).startswith(prefix)]:
+                item = self._l1_cache.pop(k, None)
+                if item:
+                    self._l1_current_bytes = max(0, self._l1_current_bytes - len(item[0]))
+                    l1_removed += 1
+
             def _purge_user_dir() -> int:
                 if not user_dir.exists():
                     return 0
@@ -815,7 +823,7 @@ class CacheManager:
                 shutil.rmtree(user_dir, ignore_errors=False)
                 return cnt
 
-            removed = await asyncio.to_thread(_purge_user_dir)
+            removed = l1_removed + await asyncio.to_thread(_purge_user_dir)
             if removed > 0:
                 logger.info(f"Purged {removed} voice clone cache file(s) for user {uid}.")
             return removed

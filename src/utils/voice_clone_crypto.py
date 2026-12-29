@@ -31,6 +31,7 @@ CLONE_STORAGE_DIRNAME = "voice_clone"
 
 _DEK_WRAP_PREFIX = "vcdek:v1:"
 _EMBEDDING_PREFIX = "vcemb:v1:"
+_TRANSCRIPT_PREFIX = "vctxt:v1:"
 _BLOB_MAGIC = b"VCBLOB01"
 _NONCE_LEN = 12
 _KEY_LEN = 32
@@ -415,3 +416,25 @@ class VoiceCloneCrypto:
         if not isinstance(data, list):
             raise VoiceCloneCryptoError("Decrypted embedding must be a list")
         return [float(x) for x in data]
+
+    @classmethod
+    def encrypt_transcript(cls, text: str, dek: bytes, user_id: int) -> str:
+        """Hayamimi 確定字幕を DEK で暗号化して Base64 文字列で返す (空文字は空文字)。"""
+        cleaned = str(text or "").strip()[:300]
+        if not cleaned:
+            return ""
+        raw_bytes = cleaned.encode("utf-8")
+        blob = cls.encrypt_user_blob(raw_bytes, dek, user_id, purpose="sample_transcript")
+        return f"{_TRANSCRIPT_PREFIX}{base64.urlsafe_b64encode(blob).decode('ascii')}"
+
+    @classmethod
+    def decrypt_transcript(cls, enc_str: str, dek: bytes, user_id: int) -> str:
+        """暗号化された Hayamimi 確定字幕を復号する (失敗・不正形式時は空文字)。"""
+        if not isinstance(enc_str, str) or not enc_str.startswith(_TRANSCRIPT_PREFIX):
+            return ""
+        try:
+            blob = base64.urlsafe_b64decode(enc_str[len(_TRANSCRIPT_PREFIX):].encode("ascii"))
+            raw_bytes = cls.decrypt_user_blob(blob, dek, user_id, purpose="sample_transcript")
+            return raw_bytes.decode("utf-8").strip()
+        except Exception:
+            return ""

@@ -1,7 +1,7 @@
 import asyncio
 import logging
 import time
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Callable, Dict, List, Optional, Set
 from aiohttp import web
 import discord
 
@@ -64,6 +64,23 @@ class SpeechDispatcher:
         # 発話 seq と直近発話エントリのマッピング (翻訳テキストのマージ用)
         self._seq_map: Dict[str, Dict[str, Any]] = {}
 
+        # 拡張フック (ボイスクローン語彙重複ガード向け Hayamimi 確定字幕連携等)
+        self._transcript_hooks: List[Callable[[int, str, float], Any]] = []
+
+    def set_transcript_hook(self, cb: Optional[Callable[[int, str, float], Any]]) -> None:
+        """確定字幕フックを重複なく登録する。"""
+        if cb is None:
+            return
+        if cb not in self._transcript_hooks:
+            self._transcript_hooks.append(cb)
+
+    def remove_transcript_hook(self, cb: Callable[[int, str, float], Any]) -> None:
+        """確定字幕フックを解除する。"""
+        try:
+            self._transcript_hooks.remove(cb)
+        except ValueError:
+            pass
+
     def set_text_channel(self, channel_id: Optional[int]) -> None:
         """投稿先テキストチャンネルを変更"""
         self.text_channel_id = channel_id
@@ -95,6 +112,17 @@ class SpeechDispatcher:
         seq = data.get("seq", 0)
         seq_key = f"{user_id}_{seq}"
         logger.info(f"✨ [STTDispatcher] Transcript #{seq} for {user_name} ({user_id}): {text}")
+
+        # 拡張フック通知 (例外安全・非ブロッキング)
+        if self._transcript_hooks:
+            now_ts = time.time()
+            for hook in list(self._transcript_hooks):
+                try:
+                    res = hook(int(user_id), text, now_ts)
+                    if asyncio.iscoroutine(res):
+                        asyncio.create_task(res)
+                except Exception as hook_err:
+                    logger.debug(f"[STTDispatcher] Transcript hook error: {hook_err}")
 
         # 1. 【出口B】 ゲームPCへ即時プッシュ (Discordのバッファリング待機なし、0ms)
         async with self._game_clients_lock:

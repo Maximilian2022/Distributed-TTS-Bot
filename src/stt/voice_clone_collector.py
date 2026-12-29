@@ -17,6 +17,7 @@ import asyncio
 import base64
 import hashlib
 import io
+import json
 import logging
 import math
 import threading
@@ -32,7 +33,15 @@ import aiohttp
 import numpy as np
 
 from src.utils.async_task import safe_create_task
-from src.utils.voice_clone_crypto import VoiceCloneCrypto
+from src.utils.voice_clone_composite import (
+    COMPOSITE_SOURCE_TYPES,
+    MAX_COMPOSITE_CANDIDATES,
+    SINGLE_SOURCE_TYPES,
+    build_composite_wav,
+    parse_composite_source_ids,
+    select_diverse_composite_sources,
+)
+from src.utils.voice_clone_crypto import VoiceCloneCrypto, validate_user_relative_file
 from src.utils.voice_clone_storage import load_encrypted_audio_blob, save_encrypted_audio_blob
 
 logger = logging.getLogger(__name__)
@@ -46,6 +55,9 @@ MIN_SEGMENT_SEC = 1.5
 MAX_SEGMENT_SEC = 15.0
 SILENCE_FLUSH_SEC = 0.40
 MAX_SAMPLES_PER_USER = 12
+MIN_REPLACE_QUALITY_DELTA = 0.03
+TRANSCRIPT_RETENTION_SEC = 60.0
+TRANSCRIPT_BACKFILL_WINDOW_SEC = 6.0
 ECAPA_SIMILARITY_THRESHOLD = 0.65
 REQUIRED_AUTO_SESSIONS = 2
 # U4-B: 採用済みサンプルの合計秒数・件数・最良品質スコアによる承認待ち昇格基準
@@ -300,6 +312,9 @@ class VoiceCloneCollector:
         self._user_live: Dict[int, Dict[str, Any]] = {}
         self._guild_tap_modes: Dict[int, str] = {}
         self._global_reason_counts: Dict[str, int] = {}
+        # Hayamimi 確定字幕リングバッファ (user_id 単位で purge_user_memory で即時消去)
+        self._recent_transcripts: Dict[Tuple[int, int], deque] = {}
+        self._recent_saved_samples: Dict[Tuple[int, int], Tuple[int, float, float]] = {}
 
     def _ensure_user_live(self, uid: int) -> Dict[str, Any]:
         st = self._user_live.get(uid)
@@ -384,6 +399,10 @@ class VoiceCloneCollector:
             self._user_live.pop(uid, None)
             for key in [k for k in list(self._buffers.keys()) if k[1] == uid]:
                 self._buffers.pop(key, None)
+            for key in [k for k in list(self._recent_transcripts.keys()) if k[1] == uid]:
+                self._recent_transcripts.pop(key, None)
+            for key in [k for k in list(self._recent_saved_samples.keys()) if k[1] == uid]:
+                self._recent_saved_samples.pop(key, None)
             for gid, users in list(self._eligible_users_cache.items()):
                 users.discard(uid)
                 if not users:
@@ -661,6 +680,97 @@ class VoiceCloneCollector:
         for fut in expired_no_audio:
             self._resolve_future_safe(fut, {"accepted": False, "reason": "no_audio_captured"}, loop=loop)
 
+    def record_hayamimi_transcript(
+        self,
+        guild_id: int,
+        user_id: int,
+        text: str,
+        ts: Optional[float] = None,
+    ) -> None:
+        """Hayamimi の確定字幕を一時保持し、直前保存サンプルへの遅延補完＆自動結合再評価を行う。"""
+        cleaned = str(text or "").strip()[:300]
+        if not cleaned:
+            return
+        gid, uid = int(guild_id or 0), int(user_id or 0)
+        if gid <= 0 or uid <= 0:
+            return
+        now_ts = time.time() if ts is None else float(ts)
+        key = (gid, uid)
+        backfill_target: Optional[Tuple[int, float, float]] = None
+        with self._lock:
+            dq = self._recent_transcripts.get(key)
+            if dq is None:
+                dq = deque(maxlen=24)
+                self._recent_transcripts[key] = dq
+            while dq and (now_ts - dq[0][0]) > TRANSCRIPT_RETENTION_SEC:
+                dq.popleft()
+            dq.append((now_ts, cleaned))
+            saved = self._recent_saved_samples.get(key)
+            if saved is not None:
+                sid, s_start, s_end = saved
+                if (s_start - 1.5) <= now_ts <= (s_end + TRANSCRIPT_BACKFILL_WINDOW_SEC):
+                    backfill_target = saved
+
+        if backfill_target is not None:
+            sid, s_start, s_end = backfill_target
+            matched_text = self._collect_transcript_window(gid, uid, s_start - 1.5, s_end + TRANSCRIPT_BACKFILL_WINDOW_SEC)
+            if matched_text:
+                try:
+                    asyncio.get_running_loop()
+                    safe_create_task(
+                        self._backfill_sample_transcript_and_composite(uid, gid, sid, matched_text),
+                        name=f"vc_clone_txt_backfill_{uid}_{sid}",
+                    )
+                except RuntimeError:
+                    pass
+
+    def _collect_transcript_window(
+        self,
+        guild_id: int,
+        user_id: int,
+        win_start: float,
+        win_end: float,
+    ) -> str:
+        key = (int(guild_id or 0), int(user_id or 0))
+        with self._lock:
+            dq = self._recent_transcripts.get(key)
+            if not dq:
+                return ""
+            parts = [txt for (ts, txt) in dq if win_start <= ts <= win_end and txt]
+        return " ".join(parts).strip()[:300]
+
+    async def _backfill_sample_transcript_and_composite(
+        self,
+        user_id: int,
+        guild_id: int,
+        sample_id: int,
+        transcript_text: str,
+    ) -> None:
+        try:
+            data_dir = getattr(self.config, "data_dir", None) or str(Path(getattr(self.config, "db_path", "data/bot.db")).parent)
+            crypto = VoiceCloneCrypto(data_dir=data_dir)
+            if not crypto.is_enabled():
+                return
+            profile = await self.db.get_voice_clone_profile(int(user_id))
+            if not profile or not profile.get("wrapped_dek") or profile.get("status") == "revoked":
+                return
+            dek = crypto.unwrap_dek(str(profile["wrapped_dek"]), int(user_id))
+            enc = crypto.encrypt_transcript(transcript_text, dek, int(user_id))
+            if enc and hasattr(self.db, "update_voice_clone_sample_transcript"):
+                await self.db.update_voice_clone_sample_transcript(int(user_id), int(sample_id), enc)
+                await self._maybe_build_auto_composite(
+                    uid=int(user_id),
+                    guild_id=int(guild_id),
+                    session_id=str(profile.get("last_session_id") or ""),
+                    dek=dek,
+                    crypto=crypto,
+                    data_dir=data_dir,
+                    profile=profile,
+                    update_reference=(str(profile.get("status") or "") in ("collecting", "pending_approval")),
+                )
+        except Exception as e:
+            logger.debug(f"[VoiceClone] Transcript backfill skipped for user {user_id}: {e}")
+
     def _schedule_process(
         self,
         buf: _ActiveBuffer,
@@ -683,6 +793,8 @@ class VoiceCloneCollector:
             session_id=buf.session_id,
             pcm_bytes=b"".join(buf.chunks),
             source_type=buf.source_type,
+            started_at=buf.started_at,
+            ended_at=buf.last_ts,
         )
 
         async def _run_and_resolve() -> None:
@@ -709,6 +821,8 @@ class VoiceCloneCollector:
         session_id: str,
         pcm_bytes: bytes,
         source_type: str = "auto_vc",
+        started_at: Optional[float] = None,
+        ended_at: Optional[float] = None,
     ) -> Dict[str, Any]:
         """確定セグメントを処理し、成否・却下理由を必ずメモリ進捗へ記録する (P0-4)。"""
         res = await self._process_captured_segment_inner(
@@ -717,6 +831,8 @@ class VoiceCloneCollector:
             session_id=session_id,
             pcm_bytes=pcm_bytes,
             source_type=source_type,
+            started_at=started_at,
+            ended_at=ended_at,
         )
         self._record_outcome(
             user_id=user_id,
@@ -730,6 +846,177 @@ class VoiceCloneCollector:
         )
         return res
 
+    async def _maybe_build_auto_composite(
+        self,
+        uid: int,
+        guild_id: int,
+        session_id: str,
+        dek: bytes,
+        crypto: VoiceCloneCrypto,
+        data_dir: str,
+        profile: Dict[str, Any],
+        update_reference: bool = False,
+        force_manual_ids: Optional[List[int]] = None,
+    ) -> Dict[str, Any]:
+        """Hayamimi 語彙重複ガード付きで単体サンプル 2〜4 本を自動（または手動）結合する。"""
+        all_rows = await self.db.list_voice_clone_samples(uid)
+        prof_sha = str(profile.get("reference_sha256") or "")
+
+        def _is_protected_row(row: Dict[str, Any]) -> bool:
+            return bool(prof_sha and row.get("audio_sha256") and str(row["audio_sha256"]) == prof_sha)
+
+        if force_manual_ids is not None:
+            id_set = []
+            seen: set[int] = set()
+            for x in force_manual_ids:
+                xi = int(x)
+                if xi > 0 and xi not in seen:
+                    seen.add(xi)
+                    id_set.append(xi)
+            if not (2 <= len(id_set) <= 4):
+                raise ValueError("結合するサンプルは 2〜4 件選択してください。")
+            by_id = {int(r["id"]): r for r in all_rows}
+            picked = []
+            for xi in id_set:
+                row = by_id.get(xi)
+                if not row:
+                    raise LookupError(f"サンプル #{xi} が見つかりません。")
+                if str(row.get("source_type") or "") not in SINGLE_SOURCE_TYPES:
+                    raise ValueError(f"サンプル #{xi} は結合済み候補のため再結合できません。")
+                picked.append({**row, "transcript": crypto.decrypt_transcript(str(row.get("transcript_enc") or ""), dek, uid)})
+            comp_source_type = "manual_composite"
+        else:
+            singles = [
+                {**r, "transcript": crypto.decrypt_transcript(str(r.get("transcript_enc") or ""), dek, uid)}
+                for r in all_rows
+                if str(r.get("source_type") or "") in SINGLE_SOURCE_TYPES
+            ]
+            picked = select_diverse_composite_sources(singles)
+            if not picked:
+                return {"created": False, "reason": "insufficient_diverse_samples"}
+            comp_source_type = "auto_composite"
+
+        src_ids = sorted(int(p["id"]) for p in picked)
+        if comp_source_type == "auto_composite":
+            for existing in all_rows:
+                if str(existing.get("source_type") or "") == "auto_composite":
+                    if sorted(parse_composite_source_ids(existing.get("composite_source_ids"))) == src_ids:
+                        return {
+                            "created": False,
+                            "already_latest": True,
+                            "sample_id": int(existing["id"]),
+                            "composite_source_ids": src_ids,
+                        }
+
+        # 各単体サンプルをメモリ復号して結合
+        wav_chunks: List[bytes] = []
+        transcripts: List[str] = []
+        for p in picked:
+            raw_w = await asyncio.to_thread(
+                load_encrypted_audio_blob,
+                crypto,
+                data_dir,
+                uid,
+                dek,
+                "sample_audio",
+                str(p["rel_path"]),
+            )
+            wav_chunks.append(raw_w)
+            t = str(p.get("transcript") or "").strip()
+            if t:
+                transcripts.append(t)
+
+        comp_wav, comp_dur = await asyncio.to_thread(build_composite_wav, wav_chunks)
+        comp_sha = hashlib.sha256(comp_wav).hexdigest()
+        avg_q = sum(float(p.get("quality_score") or 0.0) for p in picked) / len(picked)
+        # 10〜15 秒で多様な音素が揃った結合リファレンスに軽微なボーナス
+        diversity_bonus = 0.05 if transcripts and len(transcripts) >= 2 else 0.03
+        comp_q = round(min(1.0, avg_q + diversity_bonus), 4)
+        sim_vals = [float(p["ecapa_similarity"]) for p in picked if p.get("ecapa_similarity") is not None]
+        comp_sim = round(sum(sim_vals) / len(sim_vals), 4) if sim_vals else None
+        merged_txt = " / ".join(transcripts)[:300]
+        comp_txt_enc = crypto.encrypt_transcript(merged_txt, dek, uid) if merged_txt else ""
+
+        fname = f"comp_{int(time.time())}_{uuid.uuid4().hex[:6]}.wav.enc"
+        comp_rel = await asyncio.to_thread(
+            save_encrypted_audio_blob,
+            crypto,
+            data_dir,
+            uid,
+            dek,
+            "sample_audio",
+            fname,
+            comp_wav,
+        )
+        comp_id = await self.db.add_voice_clone_sample(
+            user_id=uid,
+            guild_id=int(guild_id or 0),
+            session_id=session_id,
+            rel_path=comp_rel,
+            duration_sec=comp_dur,
+            source_type=comp_source_type,
+            ecapa_similarity=comp_sim,
+            quality_score=comp_q,
+            status="candidate",
+            transcript_enc=comp_txt_enc,
+            composite_source_ids=json.dumps(src_ids),
+            audio_sha256=comp_sha,
+        )
+
+        # 自動結合候補は最大 MAX_COMPOSITE_CANDIDATES 世代保持 (現在適用中は保護)
+        if comp_source_type == "auto_composite":
+            refreshed = await self.db.list_voice_clone_samples(uid)
+            autos = [r for r in refreshed if str(r.get("source_type") or "") == "auto_composite"]
+            if len(autos) > MAX_COMPOSITE_CANDIDATES:
+                prunable = [r for r in autos if int(r["id"]) != comp_id and not _is_protected_row(r)]
+                # 品質低・ID古の順で整理
+                prunable.sort(key=lambda r: (float(r.get("quality_score") or 0.0), int(r.get("id") or 0)))
+                excess = len(autos) - MAX_COMPOSITE_CANDIDATES
+                for old_row in prunable[:excess]:
+                    await self._delete_sample_row_and_file(uid, old_row, data_dir)
+
+        ref_rel = None
+        ref_sha = None
+        if update_reference:
+            ref_rel = await asyncio.to_thread(
+                save_encrypted_audio_blob,
+                crypto,
+                data_dir,
+                uid,
+                dek,
+                "reference_audio",
+                "ref.wav.enc",
+                comp_wav,
+            )
+            ref_sha = comp_sha
+
+        return {
+            "created": True,
+            "sample_id": comp_id,
+            "source_type": comp_source_type,
+            "composite_source_ids": src_ids,
+            "duration_sec": comp_dur,
+            "quality_score": comp_q,
+            "transcript": merged_txt[:80],
+            "reference_rel_path": ref_rel,
+            "reference_sha256": ref_sha,
+            "wav_bytes": comp_wav if update_reference else None,
+        }
+
+    async def _delete_sample_row_and_file(self, uid: int, row: Dict[str, Any], data_dir: str) -> None:
+        try:
+            if hasattr(self.db, "delete_voice_clone_sample"):
+                await self.db.delete_voice_clone_sample(uid, int(row["id"]))
+        except Exception:
+            pass
+        rp = str(row.get("rel_path") or "")
+        if rp:
+            try:
+                p = validate_user_relative_file(data_dir, uid, rp)
+                p.unlink(missing_ok=True)
+            except Exception:
+                pass
+
     async def _process_captured_segment_inner(
         self,
         guild_id: int,
@@ -737,8 +1024,10 @@ class VoiceCloneCollector:
         session_id: str,
         pcm_bytes: bytes,
         source_type: str = "auto_vc",
+        started_at: Optional[float] = None,
+        ended_at: Optional[float] = None,
     ) -> Dict[str, Any]:
-        """確定セグメントに対し DB ロック・選別・話者一致・暗号化保存・状態昇格を実行。"""
+        """確定セグメントに対し DB ロック・選別・話者一致・暗号化保存・自動結合・状態昇格を実行。"""
         data_dir = getattr(self.config, "data_dir", None) or str(Path(getattr(self.config, "db_path", "data/bot.db")).parent)
         crypto = VoiceCloneCrypto(data_dir=data_dir)
         if not crypto.is_enabled():
@@ -750,7 +1039,7 @@ class VoiceCloneCollector:
             return {"accepted": False, "reason": "no_profile"}
         status = str(profile.get("status") or "")
         start_epoch = int(profile.get("epoch") or 0)
-        allowed_statuses = ("collecting", "pending_approval", "active") if source_type == "enroll" else ("collecting", "pending_approval")
+        allowed_statuses = ("collecting", "pending_approval", "active")
         if status not in allowed_statuses:
             return {"accepted": False, "reason": f"status_{status}"}
         if source_type == "auto_vc" and not bool(profile.get("auto_collect_enabled", 0)):
@@ -774,11 +1063,29 @@ class VoiceCloneCollector:
                 return {"accepted": False, "reason": screen.reason, "duration_sec": screen.duration_sec}
 
             dek = crypto.unwrap_dek(wrapped_dek, uid)
+            all_existing = await self.db.list_voice_clone_samples(uid)
+            existing_samples = [s for s in all_existing if str(s.get("source_type") or "") in SINGLE_SOURCE_TYPES]
+            prof_sha = str(profile.get("reference_sha256") or "")
 
-            # 既存サンプル上限チェック (超過時は古い候補をスキップ)
-            existing_samples = await self.db.list_voice_clone_samples(uid)
+            # 単体上限 (12件) 到達時は保護対象以外の最低品質より +0.03 以上高品質なら自動入れ替え
+            replaced_sample_id: Optional[int] = None
             if source_type == "auto_vc" and len(existing_samples) >= MAX_SAMPLES_PER_USER:
-                return {"accepted": False, "reason": "sample_limit_reached"}
+                protected_ids: set[int] = set()
+                for row in all_existing:
+                    if str(row.get("source_type") or "") in COMPOSITE_SOURCE_TYPES:
+                        protected_ids.update(parse_composite_source_ids(row.get("composite_source_ids")))
+                    elif prof_sha and row.get("audio_sha256") and str(row["audio_sha256"]) == prof_sha:
+                        protected_ids.add(int(row["id"]))
+                replaceable = [s for s in existing_samples if int(s["id"]) not in protected_ids]
+                if not replaceable:
+                    return {"accepted": False, "reason": "sample_limit_reached"}
+                worst = min(replaceable, key=lambda s: (float(s.get("quality_score") or 0.0), int(s.get("id") or 0)))
+                worst_q = float(worst.get("quality_score") or 0.0)
+                if float(screen.quality_score) < worst_q + MIN_REPLACE_QUALITY_DELTA:
+                    return {"accepted": False, "reason": "sample_limit_reached"}
+                await self._delete_sample_row_and_file(uid, worst, data_dir)
+                replaced_sample_id = int(worst["id"])
+                existing_samples = [s for s in existing_samples if int(s["id"]) != replaced_sample_id]
 
             # 話者一致判定 (ベースライン埋め込みが既に存在する場合は閾値検証・失敗時はフェイルクローズ)
             emb_enc = str(profile.get("embedding_enc") or "")
@@ -797,6 +1104,13 @@ class VoiceCloneCollector:
                     logger.warning(f"[VoiceClone] Failed to compare embedding for user {uid}: {e}")
                     if source_type == "auto_vc":
                         return {"accepted": False, "reason": "embedding_compare_error"}
+
+            now_ts = time.time()
+            seg_start = float(started_at) if started_at else (now_ts - float(screen.duration_sec or 0.0))
+            seg_end = float(ended_at) if ended_at else now_ts
+            matched_txt = self._collect_transcript_window(int(guild_id), uid, seg_start - 1.5, seg_end + 2.5)
+            transcript_enc = crypto.encrypt_transcript(matched_txt, dek, uid) if matched_txt else ""
+            audio_sha = hashlib.sha256(screen.wav_bytes).hexdigest()
 
             fname = f"sample_{int(time.time())}_{uuid.uuid4().hex[:6]}.wav.enc"
             rel_path = await asyncio.to_thread(
@@ -819,10 +1133,13 @@ class VoiceCloneCollector:
                 ecapa_similarity=round(similarity, 4),
                 quality_score=screen.quality_score,
                 status="candidate",
+                transcript_enc=transcript_enc,
+                audio_sha256=audio_sha,
             )
+            with self._lock:
+                self._recent_saved_samples[(int(guild_id), uid)] = (sample_id, seg_start, seg_end)
 
             async def _rollback_written(ref_written_path: Optional[str] = None) -> None:
-                from src.utils.voice_clone_crypto import validate_user_relative_file
                 try:
                     if hasattr(self.db, "delete_voice_clone_sample"):
                         await self.db.delete_voice_clone_sample(uid, sample_id)
@@ -837,17 +1154,18 @@ class VoiceCloneCollector:
                     except Exception:
                         pass
 
-            # M7 A案: active 状態からの再 enroll では既存の有効な声・参照音声を維持したまま候補だけ追加
-            is_re_enroll = (source_type == "enroll" and status == "active")
+            # M7 A案: active 状態での収集（自動・再 enroll）は本番参照音声を勝手に上書きしない
+            is_active = (status == "active")
+            is_re_enroll = (source_type == "enroll" and is_active)
             new_emb_enc = None
-            if not emb_enc and screen.embedding and not is_re_enroll:
+            if not emb_enc and screen.embedding and not is_active:
                 new_emb_enc = crypto.encrypt_embedding(screen.embedding, dek, uid)
 
             prev_session = str(profile.get("last_session_id") or "")
             prev_count = int(profile.get("session_match_count") or 0)
             new_count = prev_count + 1 if (not prev_session or prev_session != session_id) else max(1, prev_count)
 
-            # U4-B: 採用済みサンプルの合計秒数・件数・最良品質スコアで承認待ち昇格を判定し、最良品質を参照音声に採用
+            # U4-B: 単体サンプルの合計秒数・件数・最良品質スコアで承認待ち昇格を判定
             all_samples = list(existing_samples) + [
                 {
                     "id": sample_id,
@@ -871,16 +1189,32 @@ class VoiceCloneCollector:
             )
             new_is_best = bool(best_sample.get("_is_new"))
 
+            # v2.1: 語彙重複ガード付き自動結合候補の生成（active 中は本番 ref.wav.enc を上書きせず候補のみ保持）
+            comp_res: Dict[str, Any] = {}
+            try:
+                comp_res = await self._maybe_build_auto_composite(
+                    uid=uid,
+                    guild_id=int(guild_id),
+                    session_id=session_id,
+                    dek=dek,
+                    crypto=crypto,
+                    data_dir=data_dir,
+                    profile=profile,
+                    update_reference=(not is_active),
+                )
+            except Exception as ce:
+                logger.warning(f"[VoiceClone] Auto-composite build failed for user {uid}: {ce}")
+
             meets_auto_promotion = (
                 sample_count >= PROMOTION_MIN_SAMPLES
                 and total_duration_sec >= PROMOTION_MIN_TOTAL_SEC
                 and best_quality >= PROMOTION_MIN_BEST_QUALITY
             )
-            should_promote = (not is_re_enroll) and (
+            should_promote = (not is_active) and (
                 (source_type == "enroll") or (status == "collecting" and meets_auto_promotion)
             )
             should_refresh_best_ref = (
-                (not is_re_enroll)
+                (not is_active)
                 and (status == "pending_approval")
                 and new_is_best
                 and float(screen.quality_score) > prev_best_quality
@@ -888,7 +1222,12 @@ class VoiceCloneCollector:
             ref_rel = None
             ref_sha = None
             new_status = None
-            if should_promote or should_refresh_best_ref:
+            if comp_res.get("created") and not is_active and comp_res.get("reference_rel_path"):
+                ref_rel = comp_res["reference_rel_path"]
+                ref_sha = comp_res["reference_sha256"]
+                if should_promote:
+                    new_status = "pending_approval"
+            elif should_promote or should_refresh_best_ref:
                 ref_bytes = screen.wav_bytes
                 if should_promote and not new_is_best and best_sample.get("rel_path"):
                     try:
@@ -938,6 +1277,8 @@ class VoiceCloneCollector:
             return {
                 "accepted": True,
                 "sample_id": sample_id,
+                "replaced_sample_id": replaced_sample_id,
+                "composite_sample_id": comp_res.get("sample_id") if comp_res.get("created") else None,
                 "status": updated.get("status") or new_status or status,
                 "duration_sec": screen.duration_sec,
                 "quality_score": screen.quality_score,
@@ -955,3 +1296,43 @@ class VoiceCloneCollector:
                     await self.db.release_voice_clone_collect_lock(uid, self.bot_index, session_id)
                 except Exception:
                     pass
+
+
+async def rebuild_composite_for_user(
+    db: Any,
+    config: Any,
+    user_id: int,
+    sample_ids: Optional[List[int]] = None,
+    apply_now: bool = False,
+) -> Dict[str, Any]:
+    """Web API 向け共通ヘルパー: 自動または手動で結合リファレンス候補を生成（任意で即時適用）。"""
+    uid = int(user_id)
+    data_dir = getattr(config, "data_dir", None) or str(Path(getattr(config, "db_path", "data/bot.db")).parent)
+    crypto = VoiceCloneCrypto(data_dir=data_dir)
+    if not crypto.is_enabled():
+        raise PermissionError("Voice clone feature is disabled")
+    profile = await db.get_voice_clone_profile(uid)
+    if not profile or not profile.get("wrapped_dek") or profile.get("status") == "revoked":
+        raise LookupError("Voice clone profile not ready")
+    dek = crypto.unwrap_dek(str(profile["wrapped_dek"]), uid)
+    collector = VoiceCloneCollector(db=db, config=config)
+    res = await collector._maybe_build_auto_composite(
+        uid=uid,
+        guild_id=0,
+        session_id=str(profile.get("last_session_id") or "manual-rebuild"),
+        dek=dek,
+        crypto=crypto,
+        data_dir=data_dir,
+        profile=profile,
+        update_reference=bool(apply_now),
+        force_manual_ids=sample_ids,
+    )
+    if apply_now and res.get("created") and res.get("reference_rel_path"):
+        await db.update_voice_clone_profile_state(
+            uid,
+            status="active" if profile.get("status") == "active" else None,
+            reference_rel_path=res["reference_rel_path"],
+            reference_sha256=res["reference_sha256"],
+        )
+    res.pop("wav_bytes", None)
+    return res
