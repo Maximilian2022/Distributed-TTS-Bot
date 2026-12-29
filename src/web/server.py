@@ -43,6 +43,14 @@ import discord
 
 from src.config import AppConfig, reload_config, TTSNodeConfig
 from src.stt.hayamimi_client import normalize_hayamimi_lang
+from src.stt.hayamimi_deployer import (
+    HAYAMIMI_CONTAINER_NAME,
+    HAYAMIMI_DEFAULT_IMAGE,
+    HAYAMIMI_DEFAULT_PORT,
+    HAYAMIMI_MIN_AGENT_VERSION,
+    HayamimiLocalDeployer,
+    validate_hayamimi_image_ref,
+)
 from src.database import (
     Database, clamp_max_silence, normalize_auto_join_pairs, VOLUNTEER_TOKEN_PREFIX,
     CLUSTER_WORKER_TOKEN_PREFIX, STANDBY_HA_TOKEN_PREFIX
@@ -223,6 +231,7 @@ class WebServer:
         self._previous_secret_warned: Dict[str, float] = {}
         self.volunteer_ws_by_token: Dict[str, set] = {}
         self.modal_deployer = ModalDeployer()
+        self.hayamimi_deployer = HayamimiLocalDeployer()
         self._modal_deploy_tasks: Dict[str, asyncio.Task] = {}
         self._modal_jobs: set = set()  # デプロイ・同期・停止・撤去の実行中ワーカー (二重実行防止)
         self._modal_resume_attempts: Dict[str, float] = {}
@@ -679,6 +688,11 @@ class WebServer:
         self.app.router.add_post("/api/admin/voice_clone/stop", self.api_admin_voice_clone_stop)
         self.app.router.add_get("/api/admin/voice_clone/worker_status", self.api_admin_voice_clone_worker_status)
         self.app.router.add_get("/api/worker/voice_clone/bundle", self.api_worker_voice_clone_bundle)
+        self.app.router.add_get("/api/worker/hayamimi/bundle", self.api_worker_hayamimi_bundle)
+        self.app.router.add_get("/api/admin/hayamimi/overview", self.api_admin_hayamimi_overview)
+        self.app.router.add_get("/api/admin/hayamimi/status", self.api_admin_hayamimi_status)
+        self.app.router.add_post("/api/admin/hayamimi/deploy", self.api_admin_hayamimi_deploy)
+        self.app.router.add_post("/api/admin/hayamimi/stop", self.api_admin_hayamimi_stop)
         self.app.router.add_post("/api/preview", self.api_preview_audio)
         self.app.router.add_get("/api/voices", self.api_get_voices)
         self.app.router.add_get("/api/guilds", self.api_get_guilds)
@@ -1069,6 +1083,10 @@ class WebServer:
             or (
                 path.startswith("/api/admin/voice_clone")
                 and not (request.method == "GET" and path in ("/api/admin/voice_clone/overview", "/api/admin/voice_clone/worker_status"))
+            )
+            or (
+                path.startswith("/api/admin/hayamimi")
+                and not (request.method == "GET" and path in ("/api/admin/hayamimi/overview", "/api/admin/hayamimi/status"))
             )
             or path.startswith("/api/modal/workers/verify")
             or (path.startswith("/api/modal/") and request.method in ("POST", "PUT", "PATCH", "DELETE"))
@@ -4938,6 +4956,265 @@ class WebServer:
             return web.json_response({"error": "Target worker not found"}, status=404)
         info = await self._fetch_worker_vc_status(worker)
         return web.json_response(info, headers={"Cache-Control": "no-store"})
+
+    # --- Hayamimi Live (madpiero/hayamimi-cloud) 自動セットアップ API ---
+
+    def _collect_hayamimi_workers(self) -> List[Dict[str, Any]]:
+        cw_map = getattr(self, "cluster_workers", None) or {}
+        seen = set()
+        out: List[Dict[str, Any]] = []
+        for nid, w in cw_map.items():
+            ip = str(w.get("ip") or "").strip()
+            if not ip or not validate_safe_worker_ip(ip):
+                continue
+            key = str(w.get("node_id") or nid)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append({
+                "node_id": key,
+                "ip": ip,
+                "agent_port": int(w.get("agent_port", 50030) or 50030),
+                "agent_version": str(w.get("agent_version") or (w.get("specs") or {}).get("agent_version") or "").strip(),
+                "specs": dict(w.get("specs") or {}),
+            })
+        return out
+
+    async def _fetch_worker_hayamimi_status(self, worker: Dict[str, Any], include_logs: bool = False) -> Dict[str, Any]:
+        ip = str(worker.get("ip") or "").strip()
+        port = int(worker.get("agent_port", 50030) or 50030)
+        nid = str(worker.get("node_id") or ip)
+        ver = str(worker.get("agent_version") or "").strip()
+        specs = worker.get("specs") or {}
+        base = {
+            "node_id": nid,
+            "is_master": False,
+            "ip": ip,
+            "agent_version": ver,
+            "needs_agent_update": bool(ver and _version_is_newer(HAYAMIMI_MIN_AGENT_VERSION, ver)),
+            "min_agent_version": HAYAMIMI_MIN_AGENT_VERSION,
+            "running": False,
+            "port": HAYAMIMI_DEFAULT_PORT,
+            "suggested_ws_url": f"ws://{ip}:{HAYAMIMI_DEFAULT_PORT}/ws/stream",
+            "health": {"ready": False, "status": "unknown"},
+            "deploy": {"state": "idle", "message": "", "error": "", "logs": []},
+            "container_logs": [],
+            "specs": {
+                "has_gpu": bool(specs.get("gpu", False)),
+                "gpu_name": str(specs.get("gpu_name") or ""),
+                "total_ram_gb": specs.get("total_ram_gb"),
+                "cpu_count": specs.get("cpu_count"),
+            },
+        }
+        if not ip or not validate_safe_worker_ip(ip):
+            base["health"] = {"ready": False, "status": "blocked_ip"}
+            return base
+        try:
+            q = "?include_logs=1" if include_logs else ""
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=4.0)) as sess:
+                async with sess.get(f"http://{ip}:{port}/hayamimi/status{q}", headers=agent_auth_headers()) as resp:
+                    if resp.status == 404:
+                        base["needs_agent_update"] = True
+                        base["health"] = {"ready": False, "status": "agent_outdated"}
+                        return base
+                    if resp.status == 200:
+                        data = await resp.json()
+                        rv = str(data.get("agent_version") or ver).strip()
+                        p_num = int(data.get("port") or HAYAMIMI_DEFAULT_PORT)
+                        base.update({
+                            "agent_version": rv,
+                            "needs_agent_update": bool(rv and _version_is_newer(HAYAMIMI_MIN_AGENT_VERSION, rv)),
+                            "running": bool(data.get("running", False)),
+                            "port": p_num,
+                            "suggested_ws_url": f"ws://{ip}:{p_num}/ws/stream",
+                            "health": data.get("health") or base["health"],
+                            "deploy": data.get("deploy") or base["deploy"],
+                            "container_logs": data.get("container_logs") or [],
+                        })
+                    else:
+                        base["health"] = {"ready": False, "status": f"agent_http_{resp.status}"}
+        except Exception as e:
+            base["health"] = {"ready": False, "status": "unreachable", "error": str(e)[:100]}
+        return base
+
+    async def api_worker_hayamimi_bundle(self, request: web.Request) -> web.Response:
+        """Worker Agent へ Hayamimi Live 単体起動用 docker-compose.yml を配布する。"""
+        authed_worker, _ = await self._verify_worker_or_setup_token(request)
+        if not authed_worker:
+            return web.json_response({"error": "Unauthorized worker request"}, status=401)
+        compose_path = Path(__file__).resolve().parent.parent.parent / "worker" / "hayamimi_engine" / "docker-compose.yml"
+        if not compose_path.is_file():
+            return web.json_response({"error": "Hayamimi bundle not found"}, status=404)
+        return web.json_response({
+            "image": HAYAMIMI_DEFAULT_IMAGE,
+            "files": {
+                "docker-compose.yml": compose_path.read_text(encoding="utf-8"),
+            },
+        })
+
+    async def api_admin_hayamimi_overview(self, request: web.Request) -> web.Response:
+        await self._require_admin(request)
+        deployer = getattr(self, "hayamimi_deployer", None)
+        if deployer is None:
+            deployer = HayamimiLocalDeployer()
+            self.hayamimi_deployer = deployer
+        master_status = await deployer.get_status(include_logs=False)
+        master_entry = {
+            **master_status,
+            "is_master": True,
+            "ip": str(os.getenv("LOCAL_HOST_IP") or "127.0.0.1"),
+            "needs_agent_update": False,
+            "min_agent_version": HAYAMIMI_MIN_AGENT_VERSION,
+        }
+        workers = self._collect_hayamimi_workers()
+        worker_entries = []
+        if workers:
+            worker_entries = list(await asyncio.gather(*[self._fetch_worker_hayamimi_status(w, include_logs=False) for w in workers]))
+        return web.json_response({
+            "default_image": HAYAMIMI_DEFAULT_IMAGE,
+            "default_port": HAYAMIMI_DEFAULT_PORT,
+            "min_agent_version": HAYAMIMI_MIN_AGENT_VERSION,
+            "hayamimi_ws_url": str(getattr(self.config, "hayamimi_ws_url", "") or ""),
+            "hayamimi_model": str(getattr(self.config, "hayamimi_model", "reazon") or "reazon"),
+            "targets": [master_entry, *worker_entries],
+        }, headers={"Cache-Control": "no-store"})
+
+    async def api_admin_hayamimi_status(self, request: web.Request) -> web.Response:
+        await self._require_admin(request)
+        node_id = str(request.query.get("node_id") or "").strip()
+        ip = str(request.query.get("ip") or "").strip()
+        include_logs = request.query.get("include_logs", "").lower() in ("1", "true")
+        if node_id == "master_local":
+            info = await self.hayamimi_deployer.get_status(include_logs=include_logs)
+            info["is_master"] = True
+            return web.json_response(info, headers={"Cache-Control": "no-store"})
+        worker = next((w for w in self._collect_hayamimi_workers() if (node_id and w["node_id"] == node_id) or (ip and w["ip"] == ip)), None)
+        if not worker:
+            return web.json_response({"error": "Target worker not found"}, status=404)
+        info = await self._fetch_worker_hayamimi_status(worker, include_logs=include_logs)
+        return web.json_response(info, headers={"Cache-Control": "no-store"})
+
+    async def api_admin_hayamimi_deploy(self, request: web.Request) -> web.Response:
+        await self._require_admin(request)
+        try:
+            data = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
+
+        node_id = str(data.get("node_id") or "").strip()
+        req_ip = str(data.get("ip") or "").strip()
+        try:
+            image_ref = validate_hayamimi_image_ref(data.get("image_ref"))
+        except ValueError as ve:
+            return web.json_response({"success": False, "error": str(ve)}, status=400)
+        try:
+            hm_port = max(1024, min(65535, int(data.get("port") or HAYAMIMI_DEFAULT_PORT)))
+        except (TypeError, ValueError):
+            return web.json_response({"success": False, "error": "Invalid port"}, status=400)
+
+        auto_cfg = bool(data.get("auto_configure_url", True))
+        overwrite_url = bool(data.get("overwrite_url", False))
+        cur_url = str(getattr(self.config, "hayamimi_ws_url", "") or "").strip()
+
+        async def _maybe_save_ws_url(target_url: str) -> Tuple[bool, bool]:
+            if not auto_cfg:
+                return False, False
+            if not cur_url or overwrite_url or cur_url == target_url or HAYAMIMI_CONTAINER_NAME in cur_url:
+                await self.db.set_credential("hayamimi_ws_url", target_url, is_secret=False)
+                self.config.hayamimi_ws_url = target_url
+                return True, False
+            return False, True
+
+        if node_id == "master_local":
+            res = await self.hayamimi_deployer.start_deploy(
+                image_ref=image_ref,
+                port=hm_port,
+                on_ready_callback=_maybe_save_ws_url,
+            )
+            if not res.get("success"):
+                return web.json_response(res, status=int(res.pop("status_code", 500)))
+            ws_url = self.hayamimi_deployer.resolve_master_ws_url(port=hm_port, same_network=True)
+            url_configured, url_switch_pending = await _maybe_save_ws_url(ws_url)
+            return web.json_response({
+                **res,
+                "node_id": "master_local",
+                "target_ws_url": ws_url,
+                "url_configured": url_configured,
+                "url_switch_pending": url_switch_pending,
+            }, status=202)
+
+        worker = next((w for w in self._collect_hayamimi_workers() if (node_id and w["node_id"] == node_id) or (req_ip and w["ip"] == req_ip)), None)
+        if not worker:
+            return web.json_response({"success": False, "error": "Target worker not found"}, status=404)
+        ip = str(worker["ip"])
+        agent_port = int(worker["agent_port"])
+        if not validate_safe_worker_ip(ip):
+            return web.json_response({"success": False, "error": "Disallowed worker IP (SSRF guard)"}, status=400)
+        ver = str(worker.get("agent_version") or "").strip()
+        if ver and _version_is_newer(HAYAMIMI_MIN_AGENT_VERSION, ver):
+            return web.json_response({
+                "success": False,
+                "needs_agent_update": True,
+                "min_agent_version": HAYAMIMI_MIN_AGENT_VERSION,
+                "error": f"このWorkerのAgent (v{ver}) は旧バージョンのため自動デプロイ未対応です。先に v{HAYAMIMI_MIN_AGENT_VERSION} 以上へ更新してください。",
+            }, status=409)
+
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10.0)) as sess:
+                async with sess.post(
+                    f"http://{ip}:{agent_port}/hayamimi/deploy",
+                    json={"image_ref": image_ref, "port": hm_port},
+                    headers=agent_auth_headers(),
+                ) as resp:
+                    if resp.status == 404:
+                        return web.json_response({
+                            "success": False,
+                            "needs_agent_update": True,
+                            "min_agent_version": HAYAMIMI_MIN_AGENT_VERSION,
+                            "error": f"このWorkerのAgentが旧バージョンのため自動デプロイ未対応です。先に v{HAYAMIMI_MIN_AGENT_VERSION} 以上へ更新してください。",
+                        }, status=409)
+                    body = await resp.json()
+                    if resp.status not in (200, 202):
+                        return web.json_response({"success": False, **body}, status=resp.status)
+        except Exception as e:
+            return web.json_response({"success": False, "error": f"Worker通信失敗: {e}"}, status=502)
+
+        target_ws_url = f"ws://{ip}:{hm_port}/ws/stream"
+        url_configured, url_switch_pending = await _maybe_save_ws_url(target_ws_url)
+        return web.json_response({
+            "success": True,
+            "node_id": worker["node_id"],
+            "ip": ip,
+            "image_ref": image_ref,
+            "target_ws_url": target_ws_url,
+            "url_configured": url_configured,
+            "url_switch_pending": url_switch_pending,
+            "worker_response": body,
+        }, status=202)
+
+    async def api_admin_hayamimi_stop(self, request: web.Request) -> web.Response:
+        await self._require_admin(request)
+        try:
+            data = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
+        node_id = str(data.get("node_id") or "").strip()
+        req_ip = str(data.get("ip") or "").strip()
+        if node_id == "master_local":
+            res = await self.hayamimi_deployer.stop()
+            return web.json_response(res, status=200 if res.get("success") else 409)
+        worker = next((w for w in self._collect_hayamimi_workers() if (node_id and w["node_id"] == node_id) or (req_ip and w["ip"] == req_ip)), None)
+        if not worker:
+            return web.json_response({"success": False, "error": "Target worker not found"}, status=404)
+        ip = str(worker["ip"])
+        agent_port = int(worker["agent_port"])
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=65.0)) as sess:
+                async with sess.post(f"http://{ip}:{agent_port}/hayamimi/stop", headers=agent_auth_headers()) as resp:
+                    body = await resp.json()
+                    return web.json_response(body, status=resp.status)
+        except Exception as e:
+            return web.json_response({"success": False, "error": f"Worker通信失敗: {e}"}, status=502)
 
     # --- ギルド切り替え & ロール関連 API ---
 

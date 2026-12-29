@@ -110,6 +110,9 @@ function triggerTabDataLoad(activeSubOrTab) {
   }
   if (activeSubOrTab === "credentials") {
     loadCredentials();
+    if (typeof loadHayamimiDeployOverview === "function") loadHayamimiDeployOverview();
+  } else if (typeof stopHayamimiDeployPolling === "function") {
+    stopHayamimiDeployPolling();
   }
   if (activeSubOrTab === "voice") {
     if (typeof loadMyVoiceCloneProgress === "function") loadMyVoiceCloneProgress();
@@ -12923,4 +12926,250 @@ window.loadModalWorkers = loadModalWorkers;
   window.stopAdminVoiceClonePolling = stopAdminVoiceClonePolling;
   window.loadMyVoiceCloneProgress = loadMyVoiceCloneProgress;
   window.stopMyVoiceCloneProgressPolling = stopMyVoiceCloneProgressPolling;
+
+  // --- Hayamimi Live (madpiero/hayamimi-cloud) 自動セットアップ UI (XSS ゼロ DOM API) ---
+  let hmPollTimer = null;
+  let hmInFlight = false;
+
+  function stopHayamimiDeployPolling() {
+    if (hmPollTimer) {
+      clearInterval(hmPollTimer);
+      hmPollTimer = null;
+    }
+  }
+
+  function startHayamimiDeployPolling() {
+    if (hmPollTimer) return;
+    hmPollTimer = setInterval(() => {
+      const box = document.getElementById("hayamimi-deploy-targets");
+      if (!box || box.offsetParent === null) {
+        stopHayamimiDeployPolling();
+        return;
+      }
+      loadHayamimiDeployOverview(true);
+    }, 3000);
+  }
+
+  async function applyHayamimiWsUrl(url) {
+    const input = document.getElementById("cred-hayamimi-ws-url");
+    if (input) input.value = url;
+    try {
+      const r = await fetch("/api/admin/credentials", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ hayamimi_ws_url: url }),
+      });
+      if (r.ok) {
+        showToast("早耳 Live の接続 URL を反映しました: " + url, "success");
+        if (typeof loadCredentials === "function") loadCredentials();
+      } else {
+        showToast("接続 URL の反映に失敗しました", "error");
+      }
+    } catch (_e) {
+      showToast("接続 URL 反映中に通信エラーが発生しました", "error");
+    }
+  }
+
+  async function deployHayamimiTarget(nodeId, ip) {
+    const imgInput = document.getElementById("hayamimi-deploy-image");
+    const autoChk = document.getElementById("hayamimi-deploy-auto-url");
+    const imageRef = (imgInput && imgInput.value.trim()) || "madpiero/hayamimi-cloud:latest";
+    const autoUrl = autoChk ? Boolean(autoChk.checked) : true;
+    try {
+      const r = await fetch("/api/admin/hayamimi/deploy", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ node_id: nodeId, ip: ip || "", image_ref: imageRef, auto_configure_url: autoUrl }),
+      });
+      const res = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        showToast(res.error || res.message || "デプロイ開始に失敗しました", "error");
+        return;
+      }
+      if (res.url_configured && res.target_ws_url) {
+        const input = document.getElementById("cred-hayamimi-ws-url");
+        if (input) input.value = res.target_ws_url;
+        showToast("デプロイを開始し、接続 URL を自動設定しました", "success");
+      } else if (res.url_switch_pending && res.target_ws_url) {
+        showToast("デプロイを開始しました。既存の外部 URL は保護中のため、完了後に「この URL を適用」で切替できます。", "info");
+      } else {
+        showToast("Hayamimi Live のデプロイを開始しました", "success");
+      }
+      startHayamimiDeployPolling();
+      loadHayamimiDeployOverview(true);
+    } catch (_e) {
+      showToast("デプロイ要求中に通信エラーが発生しました", "error");
+    }
+  }
+
+  async function stopHayamimiTarget(nodeId, ip) {
+    try {
+      const r = await fetch("/api/admin/hayamimi/stop", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ node_id: nodeId, ip: ip || "" }),
+      });
+      const res = await r.json().catch(() => ({}));
+      if (r.ok && res.success !== false) {
+        showToast("Hayamimi Live コンテナを停止しました（モデルキャッシュは保持）", "success");
+      } else {
+        showToast(res.error || res.message || "停止に失敗しました", "error");
+      }
+      loadHayamimiDeployOverview(true);
+    } catch (_e) {
+      showToast("停止要求中に通信エラーが発生しました", "error");
+    }
+  }
+
+  async function loadHayamimiDeployOverview(quiet) {
+    const box = document.getElementById("hayamimi-deploy-targets");
+    const logEl = document.getElementById("hayamimi-deploy-logs");
+    if (!box || hmInFlight) return;
+    hmInFlight = true;
+    try {
+      const r = await fetch("/api/admin/hayamimi/overview", { credentials: "same-origin" });
+      if (!r.ok) return;
+      const data = await r.json();
+      const targets = Array.isArray(data.targets) ? data.targets : [];
+      box.textContent = "";
+      let activeDeploy = false;
+      const combinedLogs = [];
+
+      targets.forEach((t) => {
+        const dep = t.deploy || {};
+        const depState = String(dep.state || "idle");
+        const isBusy = depState === "pulling" || depState === "starting";
+        if (isBusy) activeDeploy = true;
+        if (Array.isArray(dep.logs) && dep.logs.length > 0 && (isBusy || depState === "error" || depState === "starting_slow")) {
+          combinedLogs.push("[" + (t.is_master ? "Master 本機" : String(t.node_id)) + "]");
+          dep.logs.slice(-12).forEach((ln) => combinedLogs.push(String(ln)));
+        }
+
+        const row = document.createElement("div");
+        row.style.display = "flex";
+        row.style.flexWrap = "wrap";
+        row.style.alignItems = "center";
+        row.style.justifyContent = "space-between";
+        row.style.gap = "8px";
+        row.style.padding = "10px 12px";
+        row.style.borderRadius = "8px";
+        row.style.border = t.running ? "1px solid rgba(74,222,128,0.45)" : "1px solid var(--border-color)";
+        row.style.background = "rgba(255,255,255,0.02)";
+
+        const info = document.createElement("div");
+        info.style.display = "flex";
+        info.style.flexDirection = "column";
+        info.style.gap = "3px";
+
+        const title = document.createElement("div");
+        title.style.fontSize = "12px";
+        title.style.fontWeight = "600";
+        title.textContent = t.is_master
+          ? "🖥️ Master 本機（CPU・推奨）"
+          : ("🧩 Worker (" + String(t.node_id || "-") + ")");
+
+        const badge = document.createElement("span");
+        badge.className = "badge";
+        badge.style.marginLeft = "6px";
+        if (isBusy) {
+          badge.textContent = depState === "pulling" ? "取得中..." : "起動・モデル準備中...";
+        } else if (depState === "error") {
+          badge.textContent = "エラー";
+        } else if (t.running && t.health && t.health.ready) {
+          badge.textContent = "稼働中";
+          badge.style.color = "#4ade80";
+        } else if (t.running) {
+          badge.textContent = "起動準備中";
+        } else if (t.needs_agent_update) {
+          badge.textContent = "Agent 要更新 (v" + String(t.min_agent_version || "3.15.20") + "+)";
+        } else {
+          badge.textContent = "未起動";
+        }
+        title.appendChild(badge);
+        info.appendChild(title);
+
+        const sub = document.createElement("div");
+        sub.style.fontSize = "11px";
+        sub.style.color = "var(--text-muted)";
+        let subText = t.is_master
+          ? ("Docker Socket: " + (t.docker_available ? "利用可能" : "未マウント"))
+          : ("IP: " + String(t.ip || "-") + " | Agent: " + String(t.agent_version || "?"));
+        if (t.suggested_ws_url) subText += " | " + String(t.suggested_ws_url);
+        if (depState === "error" && dep.error) subText += " | エラー: " + String(dep.error);
+        sub.textContent = subText;
+        info.appendChild(sub);
+
+        const actions = document.createElement("div");
+        actions.style.display = "flex";
+        actions.style.flexWrap = "wrap";
+        actions.style.gap = "6px";
+
+        const deployBtn = document.createElement("button");
+        deployBtn.type = "button";
+        deployBtn.className = "btn btn-primary btn-sm";
+        deployBtn.textContent = t.running ? "🔄 再デプロイ" : "🚀 デプロイ";
+        deployBtn.disabled = Boolean(isBusy || t.needs_agent_update || (t.is_master && !t.docker_available));
+        deployBtn.addEventListener("click", () => deployHayamimiTarget(String(t.node_id), String(t.ip || "")));
+        actions.appendChild(deployBtn);
+
+        if (t.running) {
+          if (t.suggested_ws_url && String(data.hayamimi_ws_url || "") !== String(t.suggested_ws_url)) {
+            const useBtn = document.createElement("button");
+            useBtn.type = "button";
+            useBtn.className = "btn btn-secondary btn-sm";
+            useBtn.textContent = "🔗 この URL を適用";
+            useBtn.addEventListener("click", () => applyHayamimiWsUrl(String(t.suggested_ws_url)));
+            actions.appendChild(useBtn);
+          }
+          const stopBtn = document.createElement("button");
+          stopBtn.type = "button";
+          stopBtn.className = "btn btn-danger btn-sm";
+          stopBtn.textContent = "⏹️ 停止";
+          stopBtn.disabled = Boolean(isBusy);
+          stopBtn.addEventListener("click", () => stopHayamimiTarget(String(t.node_id), String(t.ip || "")));
+          actions.appendChild(stopBtn);
+        }
+
+        row.appendChild(info);
+        row.appendChild(actions);
+        box.appendChild(row);
+      });
+
+      if (logEl) {
+        if (combinedLogs.length > 0) {
+          logEl.style.display = "block";
+          logEl.textContent = combinedLogs.join("\n");
+        } else if (!quiet) {
+          logEl.style.display = "none";
+          logEl.textContent = "";
+        }
+      }
+
+      if (activeDeploy) startHayamimiDeployPolling();
+      else stopHayamimiDeployPolling();
+    } catch (_e) {
+      // noop
+    } finally {
+      hmInFlight = false;
+    }
+  }
+
+  function initHayamimiDeployUI() {
+    const refreshBtn = document.getElementById("hayamimi-deploy-refresh-btn");
+    if (refreshBtn && !refreshBtn.dataset.hmBound) {
+      refreshBtn.dataset.hmBound = "1";
+      refreshBtn.addEventListener("click", () => loadHayamimiDeployOverview(false));
+    }
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", initHayamimiDeployUI);
+  } else {
+    initHayamimiDeployUI();
+  }
+  window.loadHayamimiDeployOverview = loadHayamimiDeployOverview;
+  window.stopHayamimiDeployPolling = stopHayamimiDeployPolling;
 })();

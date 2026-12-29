@@ -2113,6 +2113,32 @@
                     <small style="color:var(--text-dim);font-size:11px;">同時ストリーミング上限（推奨: 最大8人、All時は遅延許容モード）</small>
                   </div>
                 </div>
+
+                <!-- 早耳 Live 自動セットアップ (Master 本機 / Worker 選択配置) -->
+                <div style="margin-top:16px;padding-top:14px;border-top:1px solid var(--border-color);">
+                  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:8px;">
+                    <div style="font-size:13px;font-weight:700;display:flex;align-items:center;gap:6px;">
+                      <span>🚀</span>
+                      <span>早耳 Live 自動セットアップ（Master 本機 / Worker 選択配置）</span>
+                    </div>
+                    <button type="button" class="btn btn-secondary btn-sm" id="hayamimi-deploy-refresh-btn">🔄 配置先を更新</button>
+                  </div>
+                  <div style="display:grid;grid-template-columns:1fr auto;gap:10px;align-items:center;margin-bottom:10px;">
+                    <div>
+                      <label class="form-label" style="font-size:11px;">Docker イメージ</label>
+                      <input type="text" id="hayamimi-deploy-image" class="form-input" value="madpiero/hayamimi-cloud:latest" style="font-family:monospace;font-size:12px;">
+                    </div>
+                    <label style="display:flex;align-items:center;gap:6px;font-size:12px;margin-top:16px;cursor:pointer;">
+                      <input type="checkbox" id="hayamimi-deploy-auto-url" checked>
+                      <span>デプロイ時に接続URLを自動反映</span>
+                    </label>
+                  </div>
+                  <div style="font-size:11px;color:var(--text-muted);margin-bottom:8px;">
+                    💡 CPU 動作（約 350MB〜1GB・GPU 不要）。Master 本機または接続中の任意の Worker を選んでワンクリック展開できます（tunnel なし単体起動・モデルキャッシュ永続化）。
+                  </div>
+                  <div id="hayamimi-deploy-targets" style="display:flex;flex-direction:column;gap:8px;"></div>
+                  <pre id="hayamimi-deploy-logs" style="display:none;margin-top:10px;padding:10px;border-radius:8px;background:rgba(0,0,0,0.35);border:1px solid var(--border-color);font-size:11px;max-height:180px;overflow:auto;white-space:pre-wrap;"></pre>
+                </div>
               </div>
 
               <!-- システム基本公開設定 -->

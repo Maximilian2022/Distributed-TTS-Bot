@@ -1,0 +1,26 @@
+name: ttsbot-hayamimi
+
+services:
+  hayamimi-cloud:
+    image: ${HAYAMIMI_IMAGE:-madpiero/hayamimi-cloud:latest}
+    container_name: ttsworker-hayamimi
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    ports:
+      - "${HAYAMIMI_BIND:-0.0.0.0}:${HAYAMIMI_PORT:-8833}:8833"
+    environment:
+      - HAYAMIMI_DATA_DIR=/app/data
+      - HAYAMIMI_MODELS_DIR=/app/models
+      - HAYAMIMI_PORT=8833
+      - SESSION_SECRET_KEY=${HAYAMIMI_SESSION_SECRET:-}
+    volumes:
+      - hayamimi_data:/app/data
+      - hayamimi_models:/app/models
+    mem_limit: 3500m
+    mem_reservation: 1000m
+
+volumes:
+  hayamimi_data:
+  hayamimi_models:

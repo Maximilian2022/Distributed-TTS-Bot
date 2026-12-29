@@ -266,12 +266,16 @@ AUTO_UPDATE_CHECK_INTERVAL = int(os.getenv("AUTO_UPDATE_CHECK_INTERVAL", "60"))
 try:
     from src.version import AGENT_VERSION
 except ImportError:
-    AGENT_VERSION = "3.15.19"
+    AGENT_VERSION = "3.15.20"
 
 VOICE_CLONE_CONTAINER_NAME = "ttsworker-voice-clone"
 VOICE_CLONE_PORT = 50041
 VOICE_CLONE_ALLOWED_BUNDLE_FILES = ("Dockerfile", "requirements.txt", "server.py", "docker-compose.yml")
 VOICE_CLONE_EXTRA_BUNDLE_FILES = ("VERSION", "docker-compose.build.yml", "docker-compose.cpu.yml", ".dockerignore")
+
+HAYAMIMI_CONTAINER_NAME = "ttsworker-hayamimi"
+HAYAMIMI_PORT = 8833
+HAYAMIMI_DEFAULT_IMAGE = "madpiero/hayamimi-cloud:latest"
 # Agent コンテナの目標 Python ランタイム。これより古い Python で動いている場合は
 # docker-compose.agent.yml のイメージを書き換えてコンテナを再作成する。
 # 注意: 本ファイルは自己更新時に「旧ランタイム」で実行されるため、目標バージョン専用の構文・API は使わないこと。
@@ -1850,6 +1854,8 @@ class DockerAPI:
             return "ttsbot-worker-agent"
         if "voice_clone" in fname or "voice-clone" in fname:
             return "ttsbot-voice-clone"
+        if "hayamimi" in fname:
+            return "ttsbot-hayamimi"
         if "worker" in fname or "engine" in fname:
             return "ttsbot-worker-engines"
 
@@ -1962,8 +1968,11 @@ class DockerAPI:
         # エンジンコンテナ起動時は、過去に別プロジェクトやゾンビとして作られた同名コンテナをシェルレベルで強制排除
         cleanup_prefix = ""
         is_voice_clone_compose = "voice_clone" in compose_file_name.lower() or "voice-clone" in compose_file_name.lower()
+        is_hayamimi_compose = "hayamimi" in compose_file_name.lower()
         if is_voice_clone_compose and "up" in args:
             cleanup_prefix = f"docker rm -f {VOICE_CLONE_CONTAINER_NAME} 2>/dev/null || true; "
+        elif is_hayamimi_compose and "up" in args:
+            cleanup_prefix = f"docker rm -f {HAYAMIMI_CONTAINER_NAME} 2>/dev/null || true; "
         elif "worker" in compose_file_name.lower() and "up" in args:
             service_cnames = {
                 "worker-voicevox": "ttsworker-voicevox",
@@ -2004,6 +2013,8 @@ class DockerAPI:
 
         if is_voice_clone_compose:
             helper_name = f"tts-compose-vc-helper-{int(time.time())}-{os.urandom(2).hex()}"
+        elif is_hayamimi_compose:
+            helper_name = f"tts-compose-hm-helper-{int(time.time())}-{os.urandom(2).hex()}"
         else:
             helper_name = f"tts-compose-helper-{int(time.time())}-{os.urandom(2).hex()}"
         status, res = self.request("POST", f"/containers/create?name={helper_name}", body=payload)
@@ -2240,6 +2251,17 @@ class WorkerAgent:
             "state": "idle",
             "message": "",
             "error": "",
+            "started_at": 0.0,
+            "finished_at": 0.0,
+            "logs": [],
+        }
+        self._hm_deploy_lock = asyncio.Lock()
+        self._hm_deploy_state: Dict[str, Any] = {
+            "state": "idle",
+            "message": "",
+            "error": "",
+            "image_ref": HAYAMIMI_DEFAULT_IMAGE,
+            "port": HAYAMIMI_PORT,
             "started_at": 0.0,
             "finished_at": 0.0,
             "logs": [],
@@ -3257,6 +3279,11 @@ hosts allow = *
                     "image_tag": self._vc_deploy_state.get("image_ref", ""),
                     "image_digest": self._vc_deploy_state.get("image_digest", ""),
                 },
+                "hayamimi": {
+                    "running": is_container_running(HAYAMIMI_CONTAINER_NAME),
+                    "port": HAYAMIMI_PORT,
+                    "deploy_state": self._hm_deploy_state.get("state", "idle"),
+                },
             }
             try:
                 headers = {"X-Worker-Token": WORKER_TOKEN} if WORKER_TOKEN else {}
@@ -4228,6 +4255,238 @@ hosts allow = *
                 logger.error(f"[VoiceCloneDeploy] Failed: {err_msg}")
                 return {"success": False, "state": "error", "error": err_msg}
 
+    def _hm_log(self, msg: str, state: Optional[str] = None) -> None:
+        if state:
+            self._hm_deploy_state["state"] = state
+        self._hm_deploy_state["message"] = msg
+        logs = self._hm_deploy_state.setdefault("logs", [])
+        logs.append(f"[{time.strftime('%H:%M:%S')}] {msg}")
+        if len(logs) > 80:
+            del logs[:-80]
+
+    async def get_hayamimi_status(self, include_logs: bool = False) -> Dict[str, Any]:
+        """独立コンテナ `ttsworker-hayamimi` の稼働状態・HTTP疎通・直近ログを取得。"""
+        running = await asyncio.to_thread(is_container_running, HAYAMIMI_CONTAINER_NAME)
+        port = int(self._hm_deploy_state.get("port") or HAYAMIMI_PORT)
+        health: Dict[str, Any] = {"ready": False, "status": "stopped" if not running else "starting"}
+        if running:
+            try:
+                sess = await self.get_session()
+                async with sess.get(
+                    f"http://127.0.0.1:{port}/login",
+                    timeout=aiohttp.ClientTimeout(total=2.5),
+                    allow_redirects=False,
+                ) as resp:
+                    if resp.status < 500:
+                        health = {"ready": True, "http_status": resp.status, "status": "ok"}
+                    else:
+                        health = {"ready": False, "http_status": resp.status, "status": f"http_{resp.status}"}
+            except Exception:
+                health = {"ready": False, "status": "starting"}
+
+        tail_logs: List[str] = []
+        dep_state = str(self._hm_deploy_state.get("state") or "")
+        want_logs = include_logs or dep_state in ("pulling", "starting", "starting_slow", "error")
+        if want_logs and (running or dep_state in ("error", "starting_slow")):
+            try:
+                if docker_api.is_available():
+                    raw_logs = await asyncio.to_thread(
+                        docker_api.get_container_logs, HAYAMIMI_CONTAINER_NAME, 30
+                    )
+                    if isinstance(raw_logs, str):
+                        tail_logs = [ln for ln in raw_logs.splitlines() if ln.strip()][-30:]
+                elif shutil.which("docker"):
+                    proc = await asyncio.to_thread(
+                        subprocess.run,
+                        ["docker", "logs", "--tail", "30", HAYAMIMI_CONTAINER_NAME],
+                        capture_output=True,
+                        text=True,
+                        timeout=5.0,
+                    )
+                    combined = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+                    tail_logs = [ln for ln in combined.splitlines() if ln.strip()][-30:]
+            except Exception:
+                pass
+
+        return {
+            "node_id": self.node_id,
+            "agent_version": AGENT_VERSION,
+            "running": running,
+            "port": port,
+            "container_name": HAYAMIMI_CONTAINER_NAME,
+            "health": health,
+            "deploy": dict(self._hm_deploy_state),
+            "container_logs": tail_logs,
+        }
+
+    async def deploy_hayamimi_engine(
+        self,
+        image_ref: Optional[str] = None,
+        port: int = HAYAMIMI_PORT,
+    ) -> Dict[str, Any]:
+        """Master から Hayamimi Compose を取得し、`ttsbot-hayamimi` 独立プロジェクトで起動する。"""
+        safe_image = str(image_ref or HAYAMIMI_DEFAULT_IMAGE).replace("\r", "").replace("\n", "").strip()
+        if not safe_image or ".." in safe_image or not re.match(r"^[A-Za-z0-9][A-Za-z0-9._/\-:@]{0,199}$", safe_image):
+            safe_image = HAYAMIMI_DEFAULT_IMAGE
+        safe_port = max(1024, min(65535, int(port or HAYAMIMI_PORT)))
+
+        async with self._hm_deploy_lock:
+            self._hm_deploy_state = {
+                "state": "pulling",
+                "message": "Master から Hayamimi 構成を取得しています...",
+                "error": "",
+                "image_ref": safe_image,
+                "port": safe_port,
+                "started_at": time.time(),
+                "finished_at": 0.0,
+                "logs": [],
+            }
+            try:
+                bundle_url = f"{get_master_url()}/api/worker/hayamimi/bundle"
+                headers = {"X-Worker-Token": WORKER_TOKEN} if WORKER_TOKEN else {}
+                sess = await self.get_session()
+                async with sess.get(bundle_url, headers=headers, timeout=aiohttp.ClientTimeout(total=20.0)) as resp:
+                    if resp.status != 200:
+                        raise RuntimeError(f"バンドル取得失敗 (HTTP {resp.status})")
+                    bundle = await resp.json()
+                files = bundle.get("files") or {}
+                compose_text = files.get("docker-compose.yml")
+                if not isinstance(compose_text, str) or not compose_text.strip():
+                    raise RuntimeError("バンドルに docker-compose.yml が含まれていません")
+
+                work_dir = resolve_work_dir()
+                target_dir = Path(work_dir) / "hayamimi_engine"
+                target_dir.mkdir(parents=True, exist_ok=True)
+                compose_path = target_dir / "docker-compose.yml"
+                compose_path.write_text(compose_text, encoding="utf-8", newline="\n")
+
+                env_path = target_dir / ".env"
+                existing_secret = ""
+                if env_path.is_file():
+                    try:
+                        for ln in env_path.read_text(encoding="utf-8").splitlines():
+                            if ln.startswith("HAYAMIMI_SESSION_SECRET="):
+                                existing_secret = ln.split("=", 1)[1].strip()
+                                break
+                    except Exception:
+                        pass
+                hm_secret = existing_secret or os.urandom(32).hex()
+                env_content = (
+                    f"HAYAMIMI_IMAGE={safe_image}\n"
+                    f"HAYAMIMI_PORT={safe_port}\n"
+                    f"HAYAMIMI_SESSION_SECRET={hm_secret}\n"
+                )
+                fd = os.open(str(env_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as ef:
+                    ef.write(env_content)
+                try:
+                    os.chmod(env_path, 0o600)
+                except OSError:
+                    pass
+
+                compose_rel = "hayamimi_engine/docker-compose.yml"
+                self._hm_log(f"Docker Hub イメージ取得 (pull) を実行中: {safe_image}", state="pulling")
+                if shutil.which("docker"):
+                    p_proc = await asyncio.to_thread(
+                        subprocess.run,
+                        ["docker", "compose", "-p", "ttsbot-hayamimi", "-f", str(compose_path), "pull"],
+                        capture_output=True,
+                        text=True,
+                        timeout=900.0,
+                    )
+                    if p_proc.returncode != 0:
+                        tail = ((p_proc.stderr or "") + "\n" + (p_proc.stdout or "")).strip()[-300:]
+                        raise RuntimeError(f"docker compose pull 失敗: {tail}")
+                    self._hm_log("イメージ取得完了。コンテナを起動中...", state="starting")
+                    u_proc = await asyncio.to_thread(
+                        subprocess.run,
+                        ["docker", "compose", "-p", "ttsbot-hayamimi", "-f", str(compose_path), "up", "-d", "--no-build", "--force-recreate"],
+                        capture_output=True,
+                        text=True,
+                        timeout=180.0,
+                    )
+                    if u_proc.returncode != 0:
+                        tail = ((u_proc.stderr or "") + "\n" + (u_proc.stdout or "")).strip()[-300:]
+                        raise RuntimeError(f"docker compose up 失敗: {tail}")
+                elif docker_api.is_available():
+                    self._hm_log("docker CLI 未搭載のため docker:cli ヘルパー経由で 2 段階 pull＆起動します...", state="pulling")
+                    p_code, p_out = await asyncio.to_thread(
+                        docker_api.run_compose_via_helper,
+                        work_dir,
+                        compose_rel,
+                        ["pull"],
+                        False,
+                        900,
+                    )
+                    for ln in str(p_out or "").splitlines()[-10:]:
+                        if ln.strip():
+                            self._hm_log(ln.strip()[:200])
+                    if p_code != 0:
+                        raise RuntimeError(f"ヘルパー経由 docker compose pull が終了コード {p_code} で失敗しました")
+                    self._hm_log("イメージ取得完了。ヘルパー経由でコンテナを起動中...", state="starting")
+                    u_code, u_out = await asyncio.to_thread(
+                        docker_api.run_compose_via_helper,
+                        work_dir,
+                        compose_rel,
+                        ["up", "-d", "--no-build", "--force-recreate"],
+                        False,
+                        180,
+                    )
+                    for ln in str(u_out or "").splitlines()[-10:]:
+                        if ln.strip():
+                            self._hm_log(ln.strip()[:200])
+                    if u_code != 0:
+                        raise RuntimeError(f"ヘルパー経由 docker compose up が終了コード {u_code} で失敗しました")
+                else:
+                    raise RuntimeError("docker CLI / Docker Socket のどちらも利用できません")
+
+                self._hm_log(f"コンテナ起動完了。初回モデル準備＆応答待機中 (最大300秒, port={safe_port})...", state="starting")
+                ready = False
+                for _ in range(100):
+                    await asyncio.sleep(3.0)
+                    st = await self.get_hayamimi_status(include_logs=False)
+                    if not st.get("running"):
+                        raise RuntimeError("Hayamimi コンテナが起動直後に停止しました。ログを確認してください。")
+                    if (st.get("health") or {}).get("ready"):
+                        ready = True
+                        break
+
+                self._hm_deploy_state["finished_at"] = time.time()
+                if not ready:
+                    self._hm_log("起動待機がタイムアウトしました（初回モデル取得中の可能性があります）。", state="starting_slow")
+                    return {"success": True, "state": "starting_slow"}
+
+                self._hm_log("Hayamimi Live の起動・疎通確認が完了しました！", state="running")
+                return {"success": True, "state": "running"}
+            except Exception as e:
+                err_msg = str(e)[:300]
+                self._hm_deploy_state["error"] = err_msg
+                self._hm_deploy_state["finished_at"] = time.time()
+                self._hm_log(f"エラー: {err_msg}", state="error")
+                logger.error(f"[HayamimiDeploy] Failed: {err_msg}")
+                return {"success": False, "state": "error", "error": err_msg}
+
+    async def stop_hayamimi_engine(self) -> Dict[str, Any]:
+        """独立コンテナ `ttsworker-hayamimi` のみを安全停止・削除する (モデルボリューム保持)。"""
+        target_dir = Path(resolve_work_dir()) / "hayamimi_engine"
+        compose_file = target_dir / "docker-compose.yml"
+        try:
+            if shutil.which("docker") and compose_file.exists():
+                await asyncio.to_thread(
+                    subprocess.run,
+                    ["docker", "compose", "-p", "ttsbot-hayamimi", "-f", str(compose_file), "down"],
+                    capture_output=True,
+                    text=True,
+                    timeout=60.0,
+                )
+            elif docker_api.is_available():
+                await asyncio.to_thread(docker_api.stop_and_remove_container, HAYAMIMI_CONTAINER_NAME)
+            self._hm_deploy_state["error"] = ""
+            self._hm_log("Hayamimi Live コンテナを停止しました（モデルキャッシュは保持）。", state="stopped")
+            return {"success": True, "state": "stopped"}
+        except Exception as e:
+            return {"success": False, "error": str(e)[:200]}
+
     async def stop_voice_clone_engine(self) -> Dict[str, Any]:
         """独立コンテナ `ttsworker-voice-clone` のみを安全停止・削除する (他エンジン非干渉)。"""
         target_dir = Path(resolve_work_dir()) / "voice_clone_engine"
@@ -4950,6 +5209,11 @@ async def handle_status(request: web.Request) -> web.Response:
             "port": VOICE_CLONE_PORT,
             "deploy_state": agent._vc_deploy_state.get("state", "idle"),
         },
+        "hayamimi": {
+            "running": is_container_running(HAYAMIMI_CONTAINER_NAME),
+            "port": HAYAMIMI_PORT,
+            "deploy_state": agent._hm_deploy_state.get("state", "idle"),
+        },
     }
     return web.json_response(res)
 
@@ -5008,6 +5272,42 @@ async def handle_voice_clone_stop(request: web.Request) -> web.Response:
     if agent._vc_deploy_lock.locked():
         return web.json_response({"success": False, "message": "デプロイ処理中のため停止できません。"}, status=409)
     res = await agent.stop_voice_clone_engine()
+    return web.json_response(res)
+
+
+async def handle_hayamimi_status(request: web.Request) -> web.Response:
+    agent: WorkerAgent = request.app[AGENT_APP_KEY]
+    include_logs = request.query.get("include_logs", "").lower() in ("1", "true")
+    return web.json_response(await agent.get_hayamimi_status(include_logs=include_logs))
+
+
+async def handle_hayamimi_deploy(request: web.Request) -> web.Response:
+    agent: WorkerAgent = request.app[AGENT_APP_KEY]
+    if agent._hm_deploy_lock.locked():
+        return web.json_response({"success": False, "message": "Hayamimi Live のデプロイが既に実行中です。"}, status=409)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    image_ref = str(body.get("image_ref") or "").strip() or None
+    try:
+        port = int(body.get("port", HAYAMIMI_PORT))
+    except (TypeError, ValueError):
+        port = HAYAMIMI_PORT
+    asyncio.create_task(agent.deploy_hayamimi_engine(image_ref=image_ref, port=port))
+    return web.json_response({
+        "success": True,
+        "state": "pulling",
+        "message": "Hayamimi Live のデプロイを開始しました。",
+        "port": port,
+    }, status=202)
+
+
+async def handle_hayamimi_stop(request: web.Request) -> web.Response:
+    agent: WorkerAgent = request.app[AGENT_APP_KEY]
+    if agent._hm_deploy_lock.locked():
+        return web.json_response({"success": False, "message": "デプロイ処理中のため停止できません。"}, status=409)
+    res = await agent.stop_hayamimi_engine()
     return web.json_response(res)
 
 
@@ -5421,6 +5721,9 @@ async def main():
     app.router.add_get("/voice_clone/status", handle_voice_clone_status)
     app.router.add_post("/voice_clone/deploy", handle_voice_clone_deploy)
     app.router.add_post("/voice_clone/stop", handle_voice_clone_stop)
+    app.router.add_get("/hayamimi/status", handle_hayamimi_status)
+    app.router.add_post("/hayamimi/deploy", handle_hayamimi_deploy)
+    app.router.add_post("/hayamimi/stop", handle_hayamimi_stop)
 
     runner = web.AppRunner(app)
     await runner.setup()
