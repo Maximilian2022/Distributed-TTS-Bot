@@ -963,3 +963,7 @@
   - `python3 -m py_compile` OK、`python3.14 -m py_compile src/web/static/agent.py` OK、`node --check src/web/static/app.js` OK、YAML 妥当性＆切り詰めゼロ確認 OK。
   - 隔離サンドボックス: 初回全体 594 件中 588 PASS → 上記 3 バグ＋テスト修正後、VoiceClone 全 8 ファイル **46 / 46 OK**（skipped=1: `.github/` コンテナ外、ホスト側検証済み）、残骸コンテナゼロ。
   - `./scripts/rolling_update.sh` 正常完了（exit 0）。`ttsbot-app-1` `healthy`（`/health` `200 ok`, `/static/agent.py` `AGENT_VERSION = "3.15.19"`, `/static/app.js` `200`, `554,270` bytes, `shares=True`, `pool=True`）。
+
+## 2026-12-29 21:17 JST — CI 失敗修正（`requirements.txt` への `numpy>=2.0.0` 追加）
+- **背景**: `d8bbdd9` の push で `voice-clone-image` (`madpiero/ttsbot-voice-clone:cu124-v1.0.0`) のビルド＆公開は成功したが、本体リリースジョブのユニットテストが `src/stt/voice_clone_collector.py` の `ModuleNotFoundError: No module named 'numpy'` で失敗した。
+- **対応**: `requirements.txt` に `numpy>=2.0.0` を追加し、`origin main` へ再プッシュして本体イメージ & GitHub Release を完遂。
