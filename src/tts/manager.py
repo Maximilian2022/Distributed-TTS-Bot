@@ -30,6 +30,7 @@ from src.utils.voice_clone_crypto import (
     CLONE_PROVIDER,
     is_clone_owner,
     is_clone_speaker_id,
+    VoiceCloneCrypto,
 )
 from src.utils.voice_clone_policy import CloneGrant, authorize_clone_use
 from .base import NothingToSpeakError, RateLimitError, TTSConnectionError, TTSError
@@ -1480,6 +1481,19 @@ class TTSManager:
                     logger.warning(f"[VoiceClone] Synthesis failed for user {user_id} ({vc_err}); falling back.")
                     _mark_prov_failed(CLONE_PROVIDER)
             else:
+                vc_reason = "vc_client_missing"
+                if vc_client is not None:
+                    reasons = []
+                    if not VoiceCloneCrypto(data_dir=getattr(self.config, "data_dir", str(Path(self.config.db_path).parent))).is_enabled():
+                        reasons.append("kek_disabled")
+                    if not str(getattr(self.config, "voice_clone_engine_secret", "") or "").strip():
+                        reasons.append("engine_secret_missing")
+                    if not vc_client.get_pool_status():
+                        reasons.append("pool_empty")
+                    if self.db is None:
+                        reasons.append("db_missing")
+                    vc_reason = ",".join(reasons) if reasons else "unavailable"
+                logger.warning(f"[VoiceClone] Engine unavailable for user {user_id} (reason={vc_reason}); falling back to default speaker.")
                 _mark_prov_failed(CLONE_PROVIDER)
 
             voices_map = getattr(self.config, "voices", None) or {}
@@ -1894,6 +1908,8 @@ class TTSManager:
         local_tts_kanji_reading: bool = True,
     ) -> Tuple[str, int, str, Dict[str, Any]]:
         """戻り値: (provider, 適用チャンク数, 理由コード, ログ用詳細)。"""
+        if is_clone_speaker_id(speaker_id):
+            return CLONE_PROVIDER, 0, "not_local", {}
         voice_cfg = self._get_voice_config(speaker_id)
         provider = (voice_cfg.provider or "").lower()
         info: Dict[str, Any] = {}
@@ -2770,6 +2786,8 @@ class TTSManager:
 
     async def ensure_preview_cached(self, speaker_id: str) -> Optional[Path]:
         """指定された話者の試聴用サンプル音声がキャッシュになければ事前生成 (投機的Edge-TTS誤爆防止のため speculative_timeout=999.0)"""
+        if is_clone_speaker_id(speaker_id):
+            return None
         voice_cfg = self._get_voice_config(speaker_id)
         if not voice_cfg:
             return None

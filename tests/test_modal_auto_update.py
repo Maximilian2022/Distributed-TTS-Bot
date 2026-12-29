@@ -82,6 +82,22 @@ def _make_web_server(rec: dict, node: ModalServerlessNode):
 
 
 class TestModalAutoUpdate(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        fake_time = SimpleNamespace(
+            time=time.time,
+            sleep=time.sleep,
+            monotonic=lambda: 1000.0,
+            perf_counter=time.perf_counter,
+            gmtime=time.gmtime,
+            localtime=time.localtime,
+            strftime=time.strftime,
+        )
+        self._time_patcher = patch("src.web.server.time", fake_time)
+        self._time_patcher.start()
+
+    async def asyncTearDown(self):
+        self._time_patcher.stop()
+
     async def test_never_worked_sleeping_worker_is_skipped(self):
         with tempfile.TemporaryDirectory() as td:
             model_dir = Path(td)
@@ -105,12 +121,12 @@ class TestModalAutoUpdate(unittest.IsolatedAsyncioTestCase):
             ws = _make_web_server(rec, node)
 
             # 1) 仕事終了から scaledown_seconds + 20s 未経過
-            node._last_synth_monotonic = time.monotonic() - 50.0
+            node._last_synth_monotonic = 950.0
             with patch.dict(os.environ, {"COEIROINK_MODEL_DIR": str(model_dir)}):
                 self.assertEqual(await ws.check_and_auto_update_modal_workers(), [])
 
             # 2) 時間は経過しているが active_count > 0
-            node._last_synth_monotonic = time.monotonic() - 200.0
+            node._last_synth_monotonic = 800.0
             node.active_count = 1
             with patch.dict(os.environ, {"COEIROINK_MODEL_DIR": str(model_dir)}):
                 self.assertEqual(await ws.check_and_auto_update_modal_workers(), [])
@@ -123,7 +139,7 @@ class TestModalAutoUpdate(unittest.IsolatedAsyncioTestCase):
             _make_model_dir(model_dir, "amitaro-10.0")
             rec = _make_record(deployed_template_version="2026.12.28.5")
             node = ModalServerlessNode(rec)
-            node._last_synth_monotonic = time.monotonic() - 200.0
+            node._last_synth_monotonic = 800.0
             ws = _make_web_server(rec, node)
             ws._run_modal_deploy_task = AsyncMock()
 
@@ -150,7 +166,7 @@ class TestModalAutoUpdate(unittest.IsolatedAsyncioTestCase):
             _make_model_dir(model_dir, "incomplete-1.0", with_metas=False)
             rec = _make_record()
             node = ModalServerlessNode(rec)
-            node._last_synth_monotonic = time.monotonic() - 200.0
+            node._last_synth_monotonic = 800.0
             ws = _make_web_server(rec, node)
 
             # metas.json なしの不完全ディレクトリのみでは更新しない
@@ -160,7 +176,7 @@ class TestModalAutoUpdate(unittest.IsolatedAsyncioTestCase):
             # metas.json 付き新規モデルが揃ったら同期付きで自動更新する
             _make_model_dir(model_dir, "newmodel-2.0", with_metas=True)
             # 仕事マーカーが進んでいないと同じマーカーでスキップされるため次の仕事を模擬
-            node._last_synth_monotonic = time.monotonic() - 180.0
+            node._last_synth_monotonic = 820.0
             ws._run_modal_deploy_task = AsyncMock()
             with patch.dict(os.environ, {"COEIROINK_MODEL_DIR": str(model_dir)}):
                 started = await ws.check_and_auto_update_modal_workers()
@@ -181,7 +197,7 @@ class TestModalAutoUpdate(unittest.IsolatedAsyncioTestCase):
             _make_model_dir(model_dir, "amitaro-10.0")
             rec = _make_record()
             node = ModalServerlessNode(rec)
-            node._last_synth_monotonic = time.monotonic() - 200.0
+            node._last_synth_monotonic = 800.0
             ws = _make_web_server(rec, node)
 
             with patch.dict(os.environ, {"COEIROINK_MODEL_DIR": str(model_dir)}):
@@ -196,7 +212,7 @@ class TestModalAutoUpdate(unittest.IsolatedAsyncioTestCase):
             _make_model_dir(model_dir, "amitaro-10.0")
             rec = _make_record(deployed_template_version="2026.01.01.1")
             node = ModalServerlessNode(rec)
-            node._last_synth_monotonic = time.monotonic() - 200.0
+            node._last_synth_monotonic = 800.0
             ws = _make_web_server(rec, node)
 
             node.enabled = False
@@ -221,11 +237,11 @@ class TestModalAutoUpdate(unittest.IsolatedAsyncioTestCase):
             _make_model_dir(model_dir, "amitaro-10.0")
             rec = _make_record(deployed_template_version="2026.12.28.5")
             node = ModalServerlessNode(rec)
-            node._last_synth_monotonic = time.monotonic() - 200.0
+            node._last_synth_monotonic = 800.0
             ws = _make_web_server(rec, node)
             ws.modal_deployer.ensure_proxy_token = AsyncMock(side_effect=RuntimeError("CLI temporary error"))
 
-            before = time.monotonic()
+            before = 1000.0
             with patch.dict(os.environ, {"COEIROINK_MODEL_DIR": str(model_dir)}):
                 started = await ws.check_and_auto_update_modal_workers()
                 task = ws._modal_deploy_tasks.get(node.worker_id)

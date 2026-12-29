@@ -7,6 +7,7 @@ from datetime import datetime, timezone, timedelta
 from typing import Optional, List, Dict, Any, Tuple
 from src.cache_manager import CacheManager
 from src.tts.node_pool import background_synthesis, pool_has_ready_node
+from src.utils.voice_clone_crypto import CLONE_PROVIDER, is_clone_speaker_id
 
 logger = logging.getLogger(__name__)
 
@@ -153,6 +154,8 @@ class IntelligentPrewarmService:
                         break
 
                     for spk in target_speakers:
+                        if is_clone_speaker_id(spk):
+                            continue
                         if not self._running or self._speculative_running or self._busy or (time.time() - self._last_user_speech_time) < self.idle_threshold_seconds:
                             all_cached = False
                             break
@@ -410,6 +413,8 @@ class IntelligentPrewarmService:
     def _resolve_speaker_provider(self, speaker_id: str) -> str:
         """話者IDから対応プロバイダーを正確に特定（ローカル/クラウドのキャッシュディレクトリ振り分け用）"""
         spk = str(speaker_id).strip()
+        if is_clone_speaker_id(spk):
+            return CLONE_PROVIDER
         voice_cfg = getattr(self.tts, "_get_voice_config", lambda s: None)(spk)
         if voice_cfg and getattr(voice_cfg, "id", "") == spk:
             return getattr(voice_cfg, "provider", "edge")
@@ -442,6 +447,8 @@ class IntelligentPrewarmService:
             try:
                 db_speakers = await self.db.get_configured_speakers()
                 for spk in db_speakers:
+                    if is_clone_speaker_id(spk):
+                        continue
                     if spk not in speakers:
                         speakers.append(spk)
             except Exception as e:
@@ -479,6 +486,8 @@ class IntelligentPrewarmService:
     def get_speaker_display_name(self, speaker_id: str) -> str:
         """話者IDから人間が直感的に判別できる表示名（例: 雨晴はう (ノーマル)）を解決"""
         spk = str(speaker_id).strip()
+        if is_clone_speaker_id(spk):
+            return "マイボイス (合成音声)"
 
         # 1. config.voices
         if self.config and hasattr(self.config, "voices"):

@@ -1478,7 +1478,7 @@ class VCHandlerCog(commands.Cog):
         if getattr(self.config, "chunk_singleflight", "off") != "on":
             return
         try:
-            voice_cfg = self.tts_manager._get_voice_config(item.speaker_id)
+            voice_cfg = self.tts_manager._get_voice_config(item.speaker_id, user_id=item.user_id)
             item.chunks = await TextCleaner.split_into_chunks_async(
                 item.text,
                 author_prefix=item.author_prefix,
@@ -1507,7 +1507,7 @@ class VCHandlerCog(commands.Cog):
             engine_name = None
             try:
                 if hasattr(self, "tts_manager") and self.tts_manager:
-                    voice_cfg = self.tts_manager._get_voice_config(item.speaker_id)
+                    voice_cfg = self.tts_manager._get_voice_config(item.speaker_id, user_id=item.user_id)
                     if voice_cfg:
                         engine_name = voice_cfg.provider
             except Exception:
@@ -1815,7 +1815,7 @@ class VCHandlerCog(commands.Cog):
         engine_name = None
         try:
             if hasattr(self, "tts_manager") and self.tts_manager:
-                voice_cfg = self.tts_manager._get_voice_config(item.speaker_id)
+                voice_cfg = self.tts_manager._get_voice_config(item.speaker_id, user_id=item.user_id)
                 if voice_cfg:
                     engine_name = voice_cfg.provider
         except Exception:
@@ -1852,7 +1852,7 @@ class VCHandlerCog(commands.Cog):
         head_idx = _head_index(all_chunks)
         if is_local_engine and head_idx is not None and (route_mode != "off" or head_mode != "off"):
             try:
-                voice_cfg_p = self.tts_manager._get_voice_config(item.speaker_id)
+                voice_cfg_p = self.tts_manager._get_voice_config(item.speaker_id, user_id=item.user_id)
                 model_id_p = getattr(voice_cfg_p, "speaker_uuid", "") or getattr(voice_cfg_p, "voice_name", "") or str(item.speaker_id)
                 # 先頭本文パーツ長の動的決定 (14文字以下の短文は短縮不要・ストレートパス。先行合成済みの発話は分割を変えない: キャッシュキー一致のため)
                 if head_mode != "off" and item.chunks is None and len(all_chunks[head_idx].text) > 14:
@@ -2134,7 +2134,7 @@ class VCHandlerCog(commands.Cog):
             # 第0パーツ実測再生長(dur0)および先行並行進捗(l0_elapsed)、後続パーツの推定推論時間・推定音声長から、
             # 最適な「いい塩梅」の Preroll 待機時間 を動的に算出する。
             if remaining_tasks:
-                voice_cfg = self.tts_manager._get_voice_config(item.speaker_id)
+                voice_cfg = self.tts_manager._get_voice_config(item.speaker_id, user_id=item.user_id)
                 target_prov = getattr(voice_cfg, "provider", "voicevox")
                 model_id = getattr(voice_cfg, "speaker_uuid", "") or getattr(voice_cfg, "voice_name", "") or str(item.speaker_id)
 
@@ -4008,7 +4008,8 @@ class VCHandlerCog(commands.Cog):
                 )
 
         guild_epoch = state.queue_epoch
-        timeout_sec = float(getattr(self.config, "voice_clone_timeout_seconds", 60.0) or 60.0)
+        base_timeout = float(getattr(self.config, "voice_clone_timeout_seconds", 60.0) or 60.0)
+        timeout_sec = (max(base_timeout, 120.0) if grant.cloud_inference_allowed else max(base_timeout, 60.0)) + 5.0
 
         async def _synth_and_enqueue() -> None:
             cur_task = asyncio.current_task()

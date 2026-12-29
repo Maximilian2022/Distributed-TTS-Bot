@@ -276,8 +276,19 @@ class VoiceCloneEnginePool:
             manual = self._engines.get("manual_default")
             return [manual] if (manual and manual.url and manual.secret) else []
 
-        lan_gpus = [e for e in self._engines.values() if e.kind == "lan_gpu" and e.is_selectable(now)]
-        lan_gpus.sort(key=lambda e: (e.active + e.waiting, e.ewma_ms, e.node_id))
+        real_lan_urls = {
+            e.url
+            for e in self._engines.values()
+            if e.node_id != "manual_default" and e.kind in ("lan_gpu", "lan_cpu") and e.url
+        }
+        lan_gpus = [
+            e
+            for e in self._engines.values()
+            if e.kind == "lan_gpu"
+            and e.is_selectable(now)
+            and not (e.node_id == "manual_default" and e.url in real_lan_urls)
+        ]
+        lan_gpus.sort(key=lambda e: (1 if e.node_id == "manual_default" else 0, e.active + e.waiting, e.ewma_ms, e.node_id))
 
         candidates: List[VoiceCloneEngine] = list(lan_gpus)
         if allow_cloud:

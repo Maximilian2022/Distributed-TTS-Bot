@@ -3473,9 +3473,9 @@ class Database:
             query = """
                 SELECT speaker_id, COUNT(*) as user_count
                 FROM (
-                    SELECT speaker_id FROM user_settings WHERE speaker_id IS NOT NULL AND trim(speaker_id) != ''
+                    SELECT speaker_id FROM user_settings WHERE speaker_id IS NOT NULL AND trim(speaker_id) != '' AND lower(trim(speaker_id)) NOT LIKE 'clone:%'
                     UNION ALL
-                    SELECT speaker_id FROM guild_user_settings WHERE speaker_id IS NOT NULL AND trim(speaker_id) != ''
+                    SELECT speaker_id FROM guild_user_settings WHERE speaker_id IS NOT NULL AND trim(speaker_id) != '' AND lower(trim(speaker_id)) NOT LIKE 'clone:%'
                 )
                 GROUP BY speaker_id
                 ORDER BY user_count DESC, speaker_id ASC

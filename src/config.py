@@ -237,6 +237,8 @@ class AppConfig:
                 pass
         if credentials.get("voice_clone_engine_url") is not None:
             self.voice_clone_engine_url = credentials["voice_clone_engine_url"].strip()
+        if credentials.get("voice_clone_engine_secret") is not None:
+            self.voice_clone_engine_secret = credentials["voice_clone_engine_secret"].strip()
         if credentials.get("voice_clone_selector_url") is not None:
             self.voice_clone_selector_url = credentials["voice_clone_selector_url"].strip()
         if credentials.get("voice_clone_timeout_seconds"):
@@ -283,6 +285,9 @@ class AppConfig:
             "cloudflare_tunnel_token": self.cloudflare_tunnel_token,
             "discord_client_id": self.discord_client_id,
             "discord_client_secret": self.discord_client_secret,
+            "voice_clone_engine_url": self.voice_clone_engine_url,
+            "voice_clone_engine_secret": self.voice_clone_engine_secret,
+            "voice_clone_selector_url": self.voice_clone_selector_url,
         }
         preserved_tokens_map = dict(self.discord_tokens_map)
         preserved_discord_token = self.discord_token

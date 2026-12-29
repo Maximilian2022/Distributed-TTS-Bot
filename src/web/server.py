@@ -3526,7 +3526,15 @@ class WebServer:
             with open(audio_path, "rb") as f:
                 content = f.read()
 
-            return web.Response(body=content, content_type="audio/wav")
+            meta = getattr(self.tts_manager, "last_synthesis_meta", None) or {}
+            return web.Response(
+                body=content,
+                content_type="audio/wav",
+                headers={
+                    "X-TTS-Provider": str(meta.get("provider") or ""),
+                    "X-TTS-Fallback": "1" if meta.get("is_fallback") else "0",
+                },
+            )
         except Exception as e:
             logger.error(f"Error generating preview audio: {e}", exc_info=True)
             return web.json_response({"error": str(e)}, status=500)
@@ -10733,6 +10741,8 @@ class WebServer:
         try:
             speaker_ids = await self.db.get_pinned_coeiroink_speaker_ids(limit=5, active_days=30)
             for spk_id in speaker_ids:
+                if is_clone_speaker_id(spk_id):
+                    continue
                 v_info = self.config.voices.get(spk_id)
                 if not v_info and self.tts_manager:
                     v_info = getattr(self.tts_manager, "_get_voice_config", lambda _: None)(spk_id)

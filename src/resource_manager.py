@@ -21,6 +21,7 @@ except ImportError:
     psutil = None
 
 from src.utils.async_task import safe_create_task
+from src.utils.voice_clone_crypto import is_clone_speaker_id
 from src.tts.coeiroink_ram_manager import get_dynamic_pin_limit
 from src.tts.coeiroink_tts import build_coeiroink_warmup_payload
 from src.tts.node_pool import engine_start_timeout, is_cold_node, is_node_accessible, pool_has_ready_node
@@ -721,7 +722,7 @@ class LocalEngineResourceManager:
                     default_speed=self.config.default_speed
                 )
                 spk_id = settings.get("speaker_id")
-                if not spk_id:
+                if not spk_id or is_clone_speaker_id(spk_id):
                     continue
 
                 # 静的config.voicesだけでなく、動的話者 (ci_*, vv_* 等) も解決できる tts_manager._get_voice_config を優先
@@ -976,6 +977,8 @@ class LocalEngineResourceManager:
                 speaker_ids = [r[0] for r in rows if r[0]][:dyn_limit]
 
             for spk_id in speaker_ids:
+                if is_clone_speaker_id(spk_id):
+                    continue
                 v_info = self.config.voices.get(spk_id)
                 if not v_info and self.tts_manager:
                     v_info = getattr(self.tts_manager, "_get_voice_config", lambda _: None)(spk_id)

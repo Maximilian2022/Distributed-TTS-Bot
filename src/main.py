@@ -35,6 +35,7 @@ from src.utils.worker_log_collector import worker_log_collector
 from src.cache_prewarm import IntelligentPrewarmService
 from src.tts.coeiroink_ram_manager import get_dynamic_pin_limit
 from src.utils.text_cleaner import warmup_morphological_tokenizers
+from src.utils.voice_clone_crypto import is_clone_speaker_id
 
 def setup_logger(bot_log_path: str, web_log_path: str) -> logging.Logger:
     """コンソールと logs/bot.log、さらに WebUI 用の logs/web.log を設定 (2段階ハイブリッドローテーション対応)"""
@@ -440,6 +441,8 @@ async def main():
             speaker_ids = await db.get_pinned_coeiroink_speaker_ids(limit=dyn_limit, active_days=30)
             pinned_models = set()
             for spk_id in speaker_ids:
+                if is_clone_speaker_id(spk_id):
+                    continue
                 v_info = config.voices.get(spk_id)
                 if not v_info and tts_manager:
                     v_info = getattr(tts_manager, "_get_voice_config", lambda _: None)(spk_id)

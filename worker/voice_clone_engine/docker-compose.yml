@@ -1,10 +1,26 @@
 name: ttsbot-voice-clone
 
 services:
+  voice-clone-cache-init:
+    image: ${VOICE_CLONE_IMAGE:-madpiero/ttsbot-voice-clone:cu124-v1.0.0}
+    user: "0:0"
+    restart: "no"
+    healthcheck:
+      disable: true
+    entrypoint:
+      - sh
+      - -c
+      - mkdir -p /var/cache/huggingface/hub /var/cache/huggingface/torch /var/cache/huggingface/xdg && chown -R 10001:10001 /var/cache/huggingface
+    volumes:
+      - vc_hf_cache_v2:/var/cache/huggingface
+
   voice-clone-engine:
     image: ${VOICE_CLONE_IMAGE:-madpiero/ttsbot-voice-clone:cu124-v1.0.0}
     container_name: ttsworker-voice-clone
     restart: unless-stopped
+    depends_on:
+      voice-clone-cache-init:
+        condition: service_completed_successfully
     env_file:
       - path: .env
         required: false
@@ -17,10 +33,12 @@ services:
       - VOICE_CLONE_REQUIRE_CUDA=${VOICE_CLONE_REQUIRE_CUDA:-1}
       - VOICE_CLONE_IDLE_OFFLOAD_SEC=${VOICE_CLONE_IDLE_OFFLOAD_SEC:-900}
       - TORCH_COMPILE_DISABLE=1
+      - TORCH_HOME=/var/cache/huggingface/torch
+      - XDG_CACHE_HOME=/var/cache/huggingface/xdg
       - HOST=0.0.0.0
       - PORT=50041
     volumes:
-      - vc_hf_cache:/var/cache/huggingface
+      - vc_hf_cache_v2:/var/cache/huggingface
     tmpfs:
       - /dev/shm:size=512m
     deploy:
@@ -32,4 +50,4 @@ services:
               capabilities: [gpu]
 
 volumes:
-  vc_hf_cache:
+  vc_hf_cache_v2:

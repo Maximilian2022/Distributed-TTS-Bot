@@ -36,7 +36,7 @@ class FakeTTS:
     async def _cache_get(self, key, provider="azure"):
         return None
 
-    def _get_voice_config(self, speaker_id):
+    def _get_voice_config(self, speaker_id, user_id=None, clone_grant=None):
         return self.voice
 
     def _get_worker_label_for_provider(self, prov):
