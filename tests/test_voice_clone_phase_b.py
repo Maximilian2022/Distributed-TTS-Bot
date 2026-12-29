@@ -122,6 +122,22 @@ class TestVoiceClonePhaseB(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Discord", out_en)
             self.assertIn("GitHub", out_en)
 
+    def test_strip_trailing_laugh_w_linear_time_and_edges(self):
+        import time
+        from src.tts.voice_clone_client import _strip_trailing_laugh_w
+
+        self.assertEqual(_strip_trailing_laugh_w("show"), "show")
+        self.assertEqual(_strip_trailing_laugh_w("マジ助かるw"), "マジ助かる")
+        self.assertEqual(_strip_trailing_laugh_w("草。w"), "草")
+        self.assertEqual(_strip_trailing_laugh_w("www"), "")
+        self.assertEqual(_strip_trailing_laugh_w("おい   ww"), "おい")
+        self.assertEqual(_strip_trailing_laugh_w("やった！ｗ"), "やった")
+        t0 = time.monotonic()
+        res = _strip_trailing_laugh_w("\t" * 20000 + "w" * 20000)
+        elapsed = time.monotonic() - t0
+        self.assertEqual(res, "")
+        self.assertLess(elapsed, 0.1)
+
     async def test_engine_http_auth_health_watermark_and_429(self):
         mod = _load_engine_module()
         backend = _FakeEngineBackend(delay=0.15)

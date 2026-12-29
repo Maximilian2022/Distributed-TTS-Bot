@@ -127,11 +127,11 @@ class TestHayamimiLocalDeployer(unittest.IsolatedAsyncioTestCase):
 
 
 class TestHayamimiAgentAndServerAPI(unittest.IsolatedAsyncioTestCase):
-    def test_agent_version_synced_to_3_15_20(self):
+    def test_agent_version_synced_to_3_15_21(self):
         agent_mod = _load_agent_module()
-        self.assertEqual(AGENT_VERSION, "3.15.20")
+        self.assertEqual(AGENT_VERSION, "3.15.21")
         self.assertEqual(agent_mod.AGENT_VERSION, AGENT_VERSION)
-        self.assertEqual(HAYAMIMI_MIN_AGENT_VERSION, "3.15.20")
+        self.assertEqual(HAYAMIMI_MIN_AGENT_VERSION, "3.15.21")
         self.assertEqual(agent_mod.DockerAPI.get_compose_project_name(object(), "hayamimi_engine/docker-compose.yml"), "ttsbot-hayamimi")
 
     async def test_agent_deploy_via_helper_without_docker_cli(self):
@@ -154,7 +154,7 @@ class TestHayamimiAgentAndServerAPI(unittest.IsolatedAsyncioTestCase):
             ag.get_session = AsyncMock(return_value=fake_sess)
             ag.get_hayamimi_status = AsyncMock(return_value={"running": True, "health": {"ready": True}})
 
-            helper_mock = MagicMock(return_value=(0, "OK"))
+            helper_mock = MagicMock(return_value=(0, "\x02\x00\x00\x00\x00\x00\x00\x12+ Container started\n"))
             with patch.object(agent_mod, "resolve_work_dir", return_value=td), \
                  patch.object(agent_mod.shutil, "which", return_value=None), \
                  patch.object(agent_mod.docker_api, "is_available", return_value=True), \
@@ -165,9 +165,127 @@ class TestHayamimiAgentAndServerAPI(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(res["success"])
             self.assertEqual(res["state"], "running")
             self.assertEqual(helper_mock.call_count, 2)
+            # HAYAMIMI_SESSION_SECRET は .env に保存せず extra_env でのみ渡すこと
             env_path = Path(td) / "hayamimi_engine" / ".env"
             self.assertTrue(env_path.is_file())
-            self.assertIn("HAYAMIMI_IMAGE=madpiero/hayamimi-cloud:latest", env_path.read_text(encoding="utf-8"))
+            env_text = env_path.read_text(encoding="utf-8")
+            self.assertIn("HAYAMIMI_IMAGE=madpiero/hayamimi-cloud:latest", env_text)
+            self.assertNotIn("HAYAMIMI_SESSION_SECRET", env_text)
+            for call in helper_mock.call_args_list:
+                passed_env = call.args[5] if len(call.args) > 5 else call.kwargs.get("extra_env")
+                self.assertIsInstance(passed_env, dict)
+                self.assertTrue(passed_env.get("HAYAMIMI_SESSION_SECRET"))
+            # Docker 多重化ログの 8 バイトヘッダが除去されていること
+            logs_joined = "\n".join(ag._hm_deploy_state["logs"])
+            self.assertIn("+ Container started", logs_joined)
+            self.assertNotIn("\x02\x00\x00", logs_joined)
+
+    async def test_agent_stop_hayamimi_via_docker_api_and_volumes(self):
+        agent_mod = _load_agent_module()
+        with tempfile.TemporaryDirectory() as td:
+            ag = agent_mod.WorkerAgent.__new__(agent_mod.WorkerAgent)
+            ag._hm_deploy_state = {"state": "running", "message": "", "error": "", "logs": []}
+            stop_mock = MagicMock(return_value=(204, ""))
+            remove_mock = MagicMock(return_value=(204, ""))
+            req_mock = MagicMock(return_value=(204, ""))
+            with patch.object(agent_mod, "resolve_work_dir", return_value=td), \
+                 patch.object(agent_mod.shutil, "which", return_value=None), \
+                 patch.object(agent_mod.docker_api, "is_available", return_value=True), \
+                 patch.object(agent_mod.docker_api, "stop_container", stop_mock), \
+                 patch.object(agent_mod.docker_api, "remove_container", remove_mock), \
+                 patch.object(agent_mod.docker_api, "request", req_mock):
+                res = await ag.stop_hayamimi_engine(remove_volumes=True)
+
+            self.assertTrue(res["success"])
+            self.assertTrue(res["volumes_removed"])
+            self.assertEqual(
+                set(res["removed_volumes"]),
+                {"ttsbot-hayamimi_hayamimi_models", "ttsbot-hayamimi_hayamimi_data"},
+            )
+            stop_mock.assert_called_once_with(HAYAMIMI_CONTAINER_NAME, 10)
+            remove_mock.assert_called_once_with(HAYAMIMI_CONTAINER_NAME, True)
+            req_paths = [c.args[1] for c in req_mock.call_args_list]
+            self.assertIn("/volumes/ttsbot-hayamimi_hayamimi_models?force=true", req_paths)
+            self.assertIn("/volumes/ttsbot-hayamimi_hayamimi_data?force=true", req_paths)
+            self.assertIn("/networks/ttsbot-hayamimi_default", req_paths)
+
+    async def test_agent_get_hayamimi_status_falls_back_to_lan_host(self):
+        agent_mod = _load_agent_module()
+        ag = agent_mod.WorkerAgent.__new__(agent_mod.WorkerAgent)
+        ag.node_id = "worker_gpu1"
+        ag._hm_deploy_state = {"state": "starting", "port": 8833, "logs": []}
+
+        class _FakeResp:
+            status = 200
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *args):
+                return False
+
+        class _FakeSess:
+            def __init__(self):
+                self.urls = []
+            def get(self, url, **kwargs):
+                self.urls.append(url)
+                if "127.0.0.1" in url:
+                    raise ConnectionRefusedError("loopback refused")
+                return _FakeResp()
+
+        fake_sess = _FakeSess()
+        ag.get_session = AsyncMock(return_value=fake_sess)
+        with patch.object(agent_mod, "is_container_running", return_value=True), \
+             patch.object(agent_mod, "ordered_engine_hosts", return_value=["127.0.0.1", "192.168.11.200"]), \
+             patch.object(agent_mod, "remember_engine_host") as rem_mock:
+            st = await ag.get_hayamimi_status(include_logs=False)
+
+        self.assertTrue(st["running"])
+        self.assertTrue(st["health"]["ready"])
+        self.assertEqual(st["health"]["http_status"], 200)
+        rem_mock.assert_called_once_with(8833, "192.168.11.200")
+        self.assertEqual(fake_sess.urls, ["http://127.0.0.1:8833/login", "http://192.168.11.200:8833/login"])
+
+    async def test_voice_clone_deploy_does_not_write_secret_to_env(self):
+        agent_mod = _load_agent_module()
+        with tempfile.TemporaryDirectory() as td:
+            ag = agent_mod.WorkerAgent.__new__(agent_mod.WorkerAgent)
+            ag.node_id = "worker_gpu1"
+            ag._vc_deploy_lock = asyncio.Lock()
+            ag._vc_deploy_state = {"state": "idle", "message": "", "error": "", "logs": []}
+            ag.get_voice_clone_status = AsyncMock(return_value={"running": True, "health": {"available": True}})
+
+            bundle_files = {
+                fn: {"content": "dummy"} for fn in agent_mod.VOICE_CLONE_ALLOWED_BUNDLE_FILES
+            }
+            fake_resp = MagicMock()
+            fake_resp.status = 200
+            fake_resp.json = AsyncMock(return_value={"files": bundle_files, "extra_files": {}})
+            ctx_mgr = MagicMock()
+            ctx_mgr.__aenter__ = AsyncMock(return_value=fake_resp)
+            ctx_mgr.__aexit__ = AsyncMock(return_value=False)
+            fake_sess = MagicMock()
+            fake_sess.get = MagicMock(return_value=ctx_mgr)
+            ag.get_session = AsyncMock(return_value=fake_sess)
+
+            helper_mock = MagicMock(return_value=(0, "OK"))
+            secret = "super-secret-vc-token-123"
+            with patch.object(agent_mod, "resolve_work_dir", return_value=td), \
+                 patch.object(agent_mod.shutil, "which", return_value=None), \
+                 patch.object(agent_mod.docker_api, "is_available", return_value=True), \
+                 patch.object(agent_mod.docker_api, "run_compose_via_helper", helper_mock), \
+                 patch.object(agent_mod, "engine_request", new=AsyncMock(return_value=(200, b'{"status":"ok","device":"cuda"}'))), \
+                 patch.object(agent_mod.asyncio, "sleep", new=AsyncMock()):
+                res = await ag.deploy_voice_clone_engine(engine_secret=secret, deploy_mode="pull", compute_mode="gpu")
+
+            self.assertTrue(res["success"])
+            env_path = Path(td) / "voice_clone_engine" / ".env"
+            self.assertTrue(env_path.is_file())
+            env_text = env_path.read_text(encoding="utf-8")
+            self.assertNotIn("VOICE_CLONE_ENGINE_SECRET", env_text)
+            self.assertNotIn(secret, env_text)
+            self.assertEqual(helper_mock.call_count, 2)
+            for call in helper_mock.call_args_list:
+                passed_env = call.args[5] if len(call.args) > 5 else call.kwargs.get("extra_env")
+                self.assertEqual(passed_env, {"VOICE_CLONE_ENGINE_SECRET": secret})
 
     async def test_web_server_bundle_overview_deploy_and_guards(self):
         ws = WebServer.__new__(WebServer)

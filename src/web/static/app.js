@@ -13084,7 +13084,7 @@ window.loadModalWorkers = loadModalWorkers;
         } else if (t.running) {
           badge.textContent = "起動準備中";
         } else if (t.needs_agent_update) {
-          badge.textContent = "Agent 要更新 (v" + String(t.min_agent_version || "3.15.20") + "+)";
+          badge.textContent = "Agent 要更新 (v" + String(t.min_agent_version || "3.15.21") + "+)";
         } else {
           badge.textContent = "未起動";
         }

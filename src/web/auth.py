@@ -68,9 +68,12 @@ class DiscordAuth:
         """管理者パスワードの指紋を更新し、必要に応じて旧パスワード発行済みセッションを即時失効させる"""
         clean_pw = (password or "").strip()
         if clean_pw:
-            self.admin_pwd_version = hmac.new(
-                self.session_secret, f"admin_pw:{clean_pw}".encode("utf-8"), hashlib.sha256
-            ).hexdigest()[:16]
+            self.admin_pwd_version = hashlib.pbkdf2_hmac(
+                "sha256",
+                clean_pw.encode("utf-8"),
+                self.session_secret,
+                600_000,
+            ).hex()[:16]
         else:
             self.admin_pwd_version = ""
         if require_match:

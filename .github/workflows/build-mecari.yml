@@ -14,6 +14,9 @@ on:
         default: 'b5e9c9445617e23acef3c295ce03df6b96ac4de4'
         type: string
 
+permissions:
+  contents: read
+
 jobs:
   build-mecari-artifact:
     name: Build & Push madpiero/ttsbot-mecari (linux/amd64)

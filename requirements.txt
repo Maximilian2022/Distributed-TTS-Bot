@@ -1,4 +1,7 @@
-discord.py[voice]>=2.7.1
+# discord.py[voice] 2.7.1 pins PyNaCl<1.6 which conflicts with CVE-2025-69277 fix (PyNaCl>=1.6.2);
+# specify [voice] extra dependencies explicitly (davey + PyNaCl>=1.6.2).
+discord.py>=2.7.1
+davey>=0.1.0
 azure-cognitiveservices-speech>=1.53.2
 google-cloud-texttospeech>=2.38.0
 aiosqlite>=0.22.1

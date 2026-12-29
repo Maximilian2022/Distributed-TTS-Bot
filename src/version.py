@@ -7,10 +7,10 @@ from pathlib import Path
 デプロイ・更新時に更新することで、ブラウザキャッシュの無効化と画面上でのバージョン確認を可能にします。
 """
 
-BUILD_VERSION = "v2026.12.29-0058"
-BUILD_DATE = "2026-12-29 00:58:00 JST"
+BUILD_VERSION = "v2026.12.30-0210"
+BUILD_DATE = "2026-12-30 02:10:00 JST"
 APP_NAME = "Distributed TTS Discord Bot"
-AGENT_VERSION = "3.15.20"  # 最新 Worker Agent バージョン (単一管理元: SSOT)
+AGENT_VERSION = "3.15.21"  # 最新 Worker Agent バージョン (単一管理元: SSOT)
 
 
 def sync_agent_py_version() -> bool:

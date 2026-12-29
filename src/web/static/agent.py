@@ -266,7 +266,7 @@ AUTO_UPDATE_CHECK_INTERVAL = int(os.getenv("AUTO_UPDATE_CHECK_INTERVAL", "60"))
 try:
     from src.version import AGENT_VERSION
 except ImportError:
-    AGENT_VERSION = "3.15.20"
+    AGENT_VERSION = "3.15.21"
 
 VOICE_CLONE_CONTAINER_NAME = "ttsworker-voice-clone"
 VOICE_CLONE_PORT = 50041
@@ -1945,7 +1945,8 @@ class DockerAPI:
         compose_file_name: str,
         compose_args: List[str],
         detach: bool = False,
-        timeout: int = 300
+        timeout: int = 300,
+        extra_env: Optional[Dict[str, str]] = None,
     ) -> Tuple[int, str]:
         """docker:cli ヘルパーコンテナを起動して docker compose コマンドを実行"""
         if not self.is_available():
@@ -2017,6 +2018,8 @@ class DockerAPI:
             helper_name = f"tts-compose-hm-helper-{int(time.time())}-{os.urandom(2).hex()}"
         else:
             helper_name = f"tts-compose-helper-{int(time.time())}-{os.urandom(2).hex()}"
+        if extra_env:
+            payload["Env"] = [f"{k}={v}" for k, v in extra_env.items() if k]
         status, res = self.request("POST", f"/containers/create?name={helper_name}", body=payload)
         if status not in (200, 201) or not isinstance(res, dict) or "Id" not in res:
             return 1, f"Failed to create helper container: {res}"
@@ -4055,7 +4058,6 @@ hosts allow = *
                 idle_offload_val = "0" if safe_compute_mode == "cpu" else "900"
                 env_lines = [
                     f"VOICE_CLONE_VRAM_FRACTION={vram_frac}",
-                    f"VOICE_CLONE_ENGINE_SECRET={secret_val}",
                     f"VOICE_CLONE_IMAGE={safe_image_ref}",
                     f"VOICE_CLONE_REQUIRE_CUDA={req_cuda_val}",
                     f"VOICE_CLONE_CPU_LIMIT={safe_cpu_limit}",
@@ -4064,11 +4066,9 @@ hosts allow = *
                 ]
                 env_path = target_dir / ".env"
                 env_tmp = target_dir / ".env.tmp"
-                env_tmp.write_text("\n".join(env_lines) + "\n", encoding="utf-8")
-                try:
-                    os.chmod(env_tmp, 0o600)
-                except Exception:
-                    pass
+                fd = os.open(str(env_tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as ef:
+                    ef.write("\n".join(env_lines) + "\n")
                 env_tmp.replace(env_path)
 
                 compose_rel = "voice_clone_engine/docker-compose.yml"
@@ -4169,6 +4169,7 @@ hosts allow = *
                         helper_args,
                         False,
                         1800 if step_cmd == "build" else 900,
+                        {"VOICE_CLONE_ENGINE_SECRET": secret_val},
                     )
                     _append_sanitized_logs(b_out)
                     if b_code != 0:
@@ -4181,6 +4182,7 @@ hosts allow = *
                         ["up", "-d", "--no-build", "--force-recreate"],
                         False,
                         180,
+                        {"VOICE_CLONE_ENGINE_SECRET": secret_val},
                     )
                     _append_sanitized_logs(u_out)
                     if u_code != 0:
@@ -4270,19 +4272,22 @@ hosts allow = *
         port = int(self._hm_deploy_state.get("port") or HAYAMIMI_PORT)
         health: Dict[str, Any] = {"ready": False, "status": "stopped" if not running else "starting"}
         if running:
-            try:
-                sess = await self.get_session()
-                async with sess.get(
-                    f"http://127.0.0.1:{port}/login",
-                    timeout=aiohttp.ClientTimeout(total=2.5),
-                    allow_redirects=False,
-                ) as resp:
-                    if resp.status < 500:
-                        health = {"ready": True, "http_status": resp.status, "status": "ok"}
-                    else:
-                        health = {"ready": False, "http_status": resp.status, "status": f"http_{resp.status}"}
-            except Exception:
-                health = {"ready": False, "status": "starting"}
+            sess = await self.get_session()
+            for host in ordered_engine_hosts(port):
+                try:
+                    async with sess.get(
+                        f"http://{host}:{port}/login",
+                        timeout=aiohttp.ClientTimeout(total=2.0, connect=0.8),
+                        allow_redirects=False,
+                    ) as resp:
+                        remember_engine_host(port, host)
+                        if resp.status < 500:
+                            health = {"ready": True, "http_status": resp.status, "status": "ok"}
+                        else:
+                            health = {"ready": False, "http_status": resp.status, "status": f"http_{resp.status}"}
+                        break
+                except Exception:
+                    continue
 
         tail_logs: List[str] = []
         dep_state = str(self._hm_deploy_state.get("state") or "")
@@ -4361,37 +4366,42 @@ hosts allow = *
                 compose_path.write_text(compose_text, encoding="utf-8", newline="\n")
 
                 env_path = target_dir / ".env"
-                existing_secret = ""
-                if env_path.is_file():
-                    try:
-                        for ln in env_path.read_text(encoding="utf-8").splitlines():
-                            if ln.startswith("HAYAMIMI_SESSION_SECRET="):
-                                existing_secret = ln.split("=", 1)[1].strip()
-                                break
-                    except Exception:
-                        pass
-                hm_secret = existing_secret or os.urandom(32).hex()
+                hm_secret = os.urandom(32).hex()
                 env_content = (
                     f"HAYAMIMI_IMAGE={safe_image}\n"
                     f"HAYAMIMI_PORT={safe_port}\n"
-                    f"HAYAMIMI_SESSION_SECRET={hm_secret}\n"
                 )
-                fd = os.open(str(env_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                env_tmp = target_dir / ".env.tmp"
+                fd = os.open(str(env_tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
                 with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as ef:
                     ef.write(env_content)
-                try:
-                    os.chmod(env_path, 0o600)
-                except OSError:
-                    pass
+                env_tmp.replace(env_path)
+
+                def _append_hm_sanitized_logs(raw_out: str, limit: int = 10) -> None:
+                    _ctrl_re = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]')
+                    cleaned_lines: List[str] = []
+                    for raw_ln in str(raw_out or "").splitlines():
+                        if len(raw_ln) >= 8 and ord(raw_ln[0]) in (0, 1, 2):
+                            raw_ln = raw_ln[8:]
+                        sanitized = _ctrl_re.sub("", raw_ln).strip()
+                        if sanitized:
+                            if hm_secret:
+                                sanitized = sanitized.replace(hm_secret, "***")
+                            cleaned_lines.append(sanitized[:200])
+                    for ln in cleaned_lines[-limit:]:
+                        self._hm_log(ln)
 
                 compose_rel = "hayamimi_engine/docker-compose.yml"
                 self._hm_log(f"Docker Hub イメージ取得 (pull) を実行中: {safe_image}", state="pulling")
                 if shutil.which("docker"):
+                    hm_env = os.environ.copy()
+                    hm_env["HAYAMIMI_SESSION_SECRET"] = hm_secret
                     p_proc = await asyncio.to_thread(
                         subprocess.run,
                         ["docker", "compose", "-p", "ttsbot-hayamimi", "-f", str(compose_path), "pull"],
                         capture_output=True,
                         text=True,
+                        env=hm_env,
                         timeout=900.0,
                     )
                     if p_proc.returncode != 0:
@@ -4403,6 +4413,7 @@ hosts allow = *
                         ["docker", "compose", "-p", "ttsbot-hayamimi", "-f", str(compose_path), "up", "-d", "--no-build", "--force-recreate"],
                         capture_output=True,
                         text=True,
+                        env=hm_env,
                         timeout=180.0,
                     )
                     if u_proc.returncode != 0:
@@ -4417,10 +4428,9 @@ hosts allow = *
                         ["pull"],
                         False,
                         900,
+                        {"HAYAMIMI_SESSION_SECRET": hm_secret},
                     )
-                    for ln in str(p_out or "").splitlines()[-10:]:
-                        if ln.strip():
-                            self._hm_log(ln.strip()[:200])
+                    _append_hm_sanitized_logs(p_out)
                     if p_code != 0:
                         raise RuntimeError(f"ヘルパー経由 docker compose pull が終了コード {p_code} で失敗しました")
                     self._hm_log("イメージ取得完了。ヘルパー経由でコンテナを起動中...", state="starting")
@@ -4431,10 +4441,9 @@ hosts allow = *
                         ["up", "-d", "--no-build", "--force-recreate"],
                         False,
                         180,
+                        {"HAYAMIMI_SESSION_SECRET": hm_secret},
                     )
-                    for ln in str(u_out or "").splitlines()[-10:]:
-                        if ln.strip():
-                            self._hm_log(ln.strip()[:200])
+                    _append_hm_sanitized_logs(u_out)
                     if u_code != 0:
                         raise RuntimeError(f"ヘルパー経由 docker compose up が終了コード {u_code} で失敗しました")
                 else:
@@ -4466,26 +4475,75 @@ hosts allow = *
                 logger.error(f"[HayamimiDeploy] Failed: {err_msg}")
                 return {"success": False, "state": "error", "error": err_msg}
 
-    async def stop_hayamimi_engine(self) -> Dict[str, Any]:
-        """独立コンテナ `ttsworker-hayamimi` のみを安全停止・削除する (モデルボリューム保持)。"""
+    async def stop_hayamimi_engine(self, remove_volumes: bool = False) -> Dict[str, Any]:
+        """独立コンテナ `ttsworker-hayamimi` を安全停止・削除する (既定でモデルボリューム保持、remove_volumes=True で全削除)。"""
         target_dir = Path(resolve_work_dir()) / "hayamimi_engine"
         compose_file = target_dir / "docker-compose.yml"
+        removed_volumes: List[str] = []
         try:
             if shutil.which("docker") and compose_file.exists():
-                await asyncio.to_thread(
+                down_cmd = ["docker", "compose", "-p", "ttsbot-hayamimi", "-f", str(compose_file), "down"]
+                if remove_volumes:
+                    down_cmd.append("-v")
+                proc = await asyncio.to_thread(
                     subprocess.run,
-                    ["docker", "compose", "-p", "ttsbot-hayamimi", "-f", str(compose_file), "down"],
+                    down_cmd,
                     capture_output=True,
                     text=True,
                     timeout=60.0,
                 )
+                ok = proc.returncode == 0
+                if ok and remove_volumes:
+                    removed_volumes = ["ttsbot-hayamimi_hayamimi_models", "ttsbot-hayamimi_hayamimi_data"]
             elif docker_api.is_available():
-                await asyncio.to_thread(docker_api.stop_and_remove_container, HAYAMIMI_CONTAINER_NAME)
+                await asyncio.to_thread(docker_api.stop_container, HAYAMIMI_CONTAINER_NAME, 10)
+                del_status, _ = await asyncio.to_thread(
+                    docker_api.remove_container, HAYAMIMI_CONTAINER_NAME, True
+                )
+                ok = del_status in (200, 204, 404)
+                if ok and remove_volumes:
+                    for vol in ("ttsbot-hayamimi_hayamimi_models", "ttsbot-hayamimi_hayamimi_data"):
+                        v_st, _ = await asyncio.to_thread(
+                            docker_api.request,
+                            "DELETE",
+                            f"/volumes/{vol}?force=true",
+                            None,
+                            15,
+                        )
+                        if v_st in (200, 204):
+                            removed_volumes.append(vol)
+                    await asyncio.to_thread(
+                        docker_api.request,
+                        "DELETE",
+                        "/networks/ttsbot-hayamimi_default",
+                        None,
+                        15,
+                    )
+            else:
+                return {"success": False, "error": "docker CLI も docker.sock も利用できません"}
+
+            if not ok:
+                err_msg = "Hayamimi Live コンテナの停止・削除に失敗しました"
+                self._hm_deploy_state["error"] = err_msg
+                self._hm_log(f"停止エラー: {err_msg}", state="error")
+                return {"success": False, "error": err_msg, "volumes_removed": False, "removed_volumes": removed_volumes}
+
             self._hm_deploy_state["error"] = ""
-            self._hm_log("Hayamimi Live コンテナを停止しました（モデルキャッシュは保持）。", state="stopped")
-            return {"success": True, "state": "stopped"}
+            if remove_volumes:
+                self._hm_log("Hayamimi Live コンテナおよび関連ボリュームを停止・削除しました。", state="stopped")
+            else:
+                self._hm_log("Hayamimi Live コンテナを停止しました（モデルキャッシュは保持）。", state="stopped")
+            return {
+                "success": True,
+                "state": "stopped",
+                "volumes_removed": remove_volumes,
+                "removed_volumes": removed_volumes,
+            }
         except Exception as e:
-            return {"success": False, "error": str(e)[:200]}
+            err_msg = str(e)[:200]
+            self._hm_deploy_state["error"] = err_msg
+            self._hm_log(f"停止エラー: {err_msg}", state="error")
+            return {"success": False, "error": err_msg, "volumes_removed": False, "removed_volumes": removed_volumes}
 
     async def stop_voice_clone_engine(self) -> Dict[str, Any]:
         """独立コンテナ `ttsworker-voice-clone` のみを安全停止・削除する (他エンジン非干渉)。"""
@@ -5307,7 +5365,14 @@ async def handle_hayamimi_stop(request: web.Request) -> web.Response:
     agent: WorkerAgent = request.app[AGENT_APP_KEY]
     if agent._hm_deploy_lock.locked():
         return web.json_response({"success": False, "message": "デプロイ処理中のため停止できません。"}, status=409)
-    res = await agent.stop_hayamimi_engine()
+    try:
+        body = await request.json()
+        if not isinstance(body, dict):
+            body = {}
+    except Exception:
+        body = {}
+    remove_volumes = bool(body.get("remove_volumes", False))
+    res = await agent.stop_hayamimi_engine(remove_volumes=remove_volumes)
     return web.json_response(res)
 
 

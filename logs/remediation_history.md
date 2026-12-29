@@ -967,3 +967,82 @@
 ## 2026-12-29 21:17 JST — CI 失敗修正（`requirements.txt` への `numpy>=2.0.0` 追加）
 - **背景**: `d8bbdd9` の push で `voice-clone-image` (`madpiero/ttsbot-voice-clone:cu124-v1.0.0`) のビルド＆公開は成功したが、本体リリースジョブのユニットテストが `src/stt/voice_clone_collector.py` の `ModuleNotFoundError: No module named 'numpy'` で失敗した。
 - **対応**: `requirements.txt` に `numpy>=2.0.0` を追加し、`origin main` へ再プッシュして本体イメージ & GitHub Release を完遂。
+
+## 2026-12-29 21:54 JST — マイボイスクローン実機フォールバック修正・非 root ボリューム権限修復・RTX 3090 GPU 推論開通・CI 修正
+- **背景**: ユーザーが `clone:310034034690359308` を設定した際、発話・試聴ともに既定話者（Azure）へフォールバックし、さらに「60 秒（1 分）許容が効いているか」の確認依頼と本体 CI 失敗 4 件（`test_modal_auto_update.py`）の解消を実施。
+- **判明した根本原因**:
+  1. **【主原因】`voice_clone_engine_secret` の DB 復元欠落＆未登録**: `src/config.py` の `apply_db_credentials()` / `reload()` が `voice_clone_engine_secret` を読み・保持しておらず、本番 DB にも未発行（URL は古い `http://192.168.11.207:50041`、RTX 3090 側は旧シークレットのまま）。そのため推論エンジンへ 1 度もリクエストを送らず 0.2〜0.4 秒で即 Azure へフォールバックしていた。
+  2. **`manual_default` 優先衝突**: `VoiceCloneEnginePool.pick_candidates()` で `manual_default` が実 LAN GPU ノード（`worker_MASTERSOMEN2022`）より先に並ぶ構造。
+  3. **バックグラウンド処理の `clone:` 除外漏れ**: `database.py` / `resource_manager.py` / `cache_prewarm.py` / `main.py` / `web/server.py` / `tts/manager.py` が `clone:` 話者をスキップせず `_get_voice_config(spk_id)` を `user_id=None` で呼び、警告連発。`vc_handler.py` も `user_id=item.user_id` 未渡し。
+  4. **非 root イメージの HF キャッシュ権限エラー（HTTP 500）**: `Dockerfile` のビルド時スモークテストが `/var/cache/huggingface/hub` を `root:root` でイメージ層に焼き込んでおり、`vcengine` (UID 10001) が初回重み保存時に `PermissionError` になっていた。
+  5. **CI 失敗 4 件**: `tests/test_modal_auto_update.py` で起動直後のランナーの `time.monotonic() < 200.0` が負の値になり未稼働判定でスキップされていた。
+- **タイムアウト（1 分許容）確認**:
+  - `voice_clone_timeout_seconds = 60.0`（Modal 時 `120.0`）、通常 TTS の 2.5 秒投機フォールバック対象外、`/api/preview` にも短いタイムアウトなし。
+  - 補強として `vc_handler.py` `_dispatch_voice_clone_item` の外側 `wait_for` に `+5.0s` マージンを追加。
+- **主な修正ファイル**:
+  - `src/config.py`: `apply_db_credentials` / `reload` へ `voice_clone_engine_secret` 等を追加。
+  - `src/tts/voice_clone_client.py`: 実 LAN ノードと同一 URL の `manual_default` を除外＆実 LAN GPU 優先化。
+  - `src/tts/manager.py`: `VoiceCloneCrypto` import 追加、利用不可理由ログ明示、`_prepare_distributed_prosody_impl` / `ensure_preview_cached` での `clone:` スキップ。
+  - `src/database.py` / `src/resource_manager.py` / `src/cache_prewarm.py` / `src/main.py` / `src/web/server.py`（Python 原子的書換: 627,644 → 628,043 bytes）: `clone:` 除外と `/api/preview` 応答ヘッダー（`X-TTS-Provider` / `X-TTS-Fallback`）付与。
+  - `src/cogs/vc_handler.py`: `_get_voice_config(..., user_id=item.user_id)` 統一、外側タイムアウト `+5.0s` マージン。
+  - `worker/voice_clone_engine/docker-compose.yml` & `docker-compose.cpu.yml`: `vc_hf_cache_v2`・`TORCH_HOME`・`XDG_CACHE_HOME`・1 秒初期化サービス `voice-clone-cache-init` (`chown -R 10001:10001`) 追加（本体は非 root 維持、3.5GB 再ビルド不要）。
+  - `.github/workflows/docker-publish.yml`: `voice-clone-image` 変更検知をイメージ関連ファイル限定へ修正。
+  - `tests/test_modal_auto_update.py` / `tests/test_stream_play_item_flags.py` / `tests/test_voice_clone_phase1_3a.py`: 時刻固定・モックシグネチャ追従・再発防止テスト追加。
+- **実機反映・検証結果**:
+  - 隔離サンドボックス全テスト **597 件 OK (skipped=1)**、残骸コンテナゼロ。
+  - 本番 DB で `voice_clone_engine_secret`（64 文字, `is_secret=True`）初期化 & `voice_clone_engine_url = 'http://192.168.11.200:50041'` 更新、`rolling_update.sh` 完了（`ttsbot-app-1` `healthy`）。
+  - RTX 3090 (`192.168.11.200`) へ `madpiero/ttsbot-voice-clone:cu124-v1.0.0`（圧縮約 3.5GB）＋ノード別 HMAC 鍵を再デプロイし、初回 HF 重みダウンロード完了後に実機ウォーム GPU 推論テスト成功：
+    - `WARM_SYNTH_OK: bytes=116204 epoch=1 elapsed_ms=5476.9 label='VoiceClone (worker_M) (audioseal-v1)'`
+    - `/health`: `200`, `device: "cuda"`, `cuda_available: true`, `model_loaded: true`, `watermarker_loaded: true`, `image_tag: "cu124-v1.0.0"`, `load_error: null`
+    - Master ログの `Blocked ... user_id=None` / `ERROR`: 0 件。
+
+## 2026-12-29 22:45 JST — VoiceClone v2.1: Hayamimi 語彙重複ガード付き自動結合・`active` 後継続収集・候補入れ替え UI
+- **背景**: ユーザー要望により、① Hayamimi 字幕と連携して語彙が似ている発話を除外しながら高品質サンプル 2〜4 本（8〜15 秒）を自動結合し、② `active` 後も継続収集して自動結合候補を最大 3 世代保持・WebUI からワンクリック切替/手動結合/削除できる仕組みを実装。
+- **主な変更ファイル**:
+  - `src/utils/voice_clone_crypto.py`: `encrypt_transcript` / `decrypt_transcript`（`vctxt:v1:`, AES-256-GCM + AAD `sample_transcript:v1:{user_id}`）。
+  - `src/database.py`: `voice_clone_samples` へ `transcript_enc` / `composite_source_ids` / `audio_sha256` 列マイグレーション、`update_voice_clone_sample_transcript` 追加。
+  - `src/utils/voice_clone_composite.py`（新規）: SudachiPy + 2-gram Jaccard 語彙重複ガード（2 文字短語の部分一致含む）、多様性優先の 2〜4 本（8〜15 秒）選定、24kHz mono / 無音トリム / RMS 正規化 (-23dBFS) / 15ms フェード / 200ms ギャップ結合。
+  - `src/stt/dispatcher.py` & `src/cogs/vc_handler.py`: 確定字幕フック登録、`active` かつ `auto_collect_enabled=1` の継続収集対応。
+  - `src/stt/voice_clone_collector.py`: 字幕リングバッファ（`purge_user_memory` 即時消去対応）、遅延字幕バックフィル、上限 12 件到達時の保護対象除外＋`+0.03` 以上高品質自動入れ替え、最大 3 世代 `auto_composite` 保持（`active` 中は本番 `ref.wav.enc` を自動上書きしない）、共通ヘルパー `rebuild_composite_for_user`。
+  - `src/cache_manager.py`: `purge_clone_user` で L1 キャッシュ `u{uid}/` も完全パージ。
+  - `src/web/server.py`（Python 原子的書換: 628,043 → 635,679 bytes）: `GET /api/me/voice_clone` 拡張、`POST /api/me/voice_clone/composite/rebuild`、`DELETE /api/me/voice_clone/sample/{sample_id}`（適用中は 409 保護）、承認・切替時のキャッシュ自動パージ、進捗 API に `single_sample_count` / `composite_count`。
+  - `src/web/static/app.js`（Python 原子的書換: 554,270 → 561,795 bytes）: 自動結合再生成・チェックボックス手動結合（2〜4 件）・結合候補／単体サンプル分離表示・切替・削除・Hayamimi 文字起こし抜粋（XSS ゼロ DOM API のみ）。
+  - `tests/test_voice_clone_composite.py`（新規）: 暗号化・類似度ガード・WAV 結合・継続収集/入替・フック・Web API 一式。
+- **検証 & 本番反映**:
+  - `py_compile` & `node --check` OK、隔離サンドボックス全テスト **604 件 OK (skipped=1)**、残骸コンテナゼロ。
+  - `./scripts/rolling_update.sh` 正常完了。本番 DB マイグレーション & `/static/app.js` 配信確認済み。
+
+## 2026-12-29 23:18 JST — Hayamimi Live (`madpiero/hayamimi-cloud`) WebUI 自動セットアップ実装 (`AGENT_VERSION = 3.15.20`)
+- **背景**: ユーザー要望により、STT・多言語翻訳・VoiceClone 語彙重複ガードの基盤となる `madpiero/hayamimi-cloud` を、WebUI から Master 本機または接続中の任意の Worker（CPU / GPU 問わず）へ `tunnel` なし単体コンテナとして自動デプロイ・停止・URL 自動反映できる仕組みを実装。
+- **主な変更ファイル**:
+  - `worker/hayamimi_engine/docker-compose.yml`（新規）: `name: ttsbot-hayamimi`, `image: ${HAYAMIMI_IMAGE:-madpiero/hayamimi-cloud:latest}`, `container_name: ttsworker-hayamimi`, `tunnel` 不含, ポート `8833`, ボリューム永続化 (`hayamimi_data`, `hayamimi_models`)。
+  - `src/stt/hayamimi_deployer.py`（新規）: イメージ名検証、`parse_image_repo_tag`、Master 本機の `/var/run/docker.sock` 直接操作 `HayamimiLocalDeployer`（pull / network 検出 / 作成起動 / 300s 待機 / 停止・ボリューム保持）。
+  - `src/version.py` & `src/web/static/agent.py`: `AGENT_VERSION = "3.15.20"` へ同期、`ttsbot-hayamimi` 分離、`GET /hayamimi/status`・`POST /hayamimi/deploy`・`POST /hayamimi/stop`（docker CLI / `docker:cli` ヘルパー両対応）＆ heartbeat 通知追加。
+  - `src/web/server.py`（Python 原子的書換: 635,679 → 650,419 bytes）: `/api/worker/hayamimi/bundle`、`/api/admin/hayamimi/{overview,status,deploy,stop}`、レート制限 `is_heavy` 更新。
+  - `src/web/templates/index.html` & `src/web/static/app.js`（Python 原子的書換: 561,795 → 572,126 bytes）: 早耳 Live カード内に自動セットアップパネルを追加（Master 本機・全 Worker 一覧、デプロイ・再デプロイ・停止・URL 適用ボタン、進捗ログ表示、XSS ゼロ DOM API のみ）。
+  - `tests/test_hayamimi_auto_deploy.py`（新規）: Compose・バリデータ・ローカルデプロイヤー・Agent・Web API の単体テスト 7 件。
+- **検証 & 注意事項**:
+  - `py_compile` & `node --check` OK、隔離サンドボックス全テスト **611 件 OK (skipped=1)**、残骸コンテナ 0 件。
+  - `./scripts/rolling_update.sh` 完了（`ttsbot-app-1` `healthy`、`/static/agent.py` `3.15.20`、`/static/app.js` `572,126 bytes` 配信確認済み）。
+  - **注意**: 実装確認時点では Docker Hub の `madpiero/hayamimi-cloud` リポジトリが未公開（404）のため、実イメージ pull は未実施（公開され次第 WebUI からそのまま 1 クリック展開可能）。
+
+## 2026-12-30 02:18 JST — Hayamimi Agent 実機バグ 3 件修正 (`3.15.21`) ＋ Dependabot PR #25/#32 マージ ＋ Code Scanning 5 件解消
+- **背景**: Docker Hub 公開済み `madpiero/hayamimi-cloud:latest`（約 461.9MB）を `MasterOMEN2022` (`192.168.11.200`) で実機テストしたところ、イメージ取得・全コアモデルロード・HTTP `/login` 200・WebSocket `/ws/stream` (`reazon` / `haas`) 疎通は完全成功したが、Worker Agent (`agent.py`) に実機固有バグ 3 件が発覚。併せて GitHub Open PR 2 件・Code Scanning 5 件を一括解消した。
+- **Dependabot PR マージ & 依存互換修正**:
+  - PR #25 (`requirements.txt`: `PyNaCl>=1.6.2`, `CVE-2025-69277` 対策) マージ。`discord.py[voice] 2.7.1` が `PyNaCl<1.6` を要求し `ResolutionImpossible` になるため、`requirements.txt` を `discord.py>=2.7.1` + `davey>=0.1.0` + `PyNaCl>=1.6.2` の明示指定へ変更。一時イメージで `PyNaCl 1.6.2`, `davey 0.2.2`, `has_nacl: True`, `SecretBox`/`Aead` 互換検証合格（一時イメージ削除済み）。
+  - PR #32 (`Dockerfile.mecari`: `oss-linux-latest` digest 更新 `a2ef1d5...`) マージ。
+- **Code Scanning 5 件対応**:
+  - **#105 (High / `py/polynomial-redos`)**: `src/tts/voice_clone_client.py` の `_RE_TRAILING_W` を線形時間 $O(n)$ 走査 `_strip_trailing_laugh_w()` へ置換。
+  - **#102 (Medium / `actions/missing-workflow-permissions`)**: `.github/workflows/build-mecari.yml` に `permissions: { contents: read }` を追加。
+  - **#101 (High / `py/weak-sensitive-data-hashing`)**: `src/web/auth.py` の `set_admin_password_fingerprint()` を `hashlib.pbkdf2_hmac("sha256", ..., 600_000)` へ変更。
+  - **#104 (High / `py/clear-text-storage-sensitive-data`)**: `src/web/static/agent.py` の `deploy_voice_clone_engine()` および `deploy_hayamimi_engine()` から `.env` へのシークレット平文書出しを排除。`.env` は `os.open(..., 0o600)` で原子的に作成し、シークレットは CLI `env` または `DockerAPI.run_compose_via_helper(..., extra_env=...)` 経由でのみ渡す形へ変更。
+  - **#103 (High / `py/clear-text-logging-sensitive-data`)**: `src/tts/modal_node.py:590`（`billing_source` / 推定額のログ）は誤検知として GitHub API 経由で `false positive` Dismiss 完了。
+- **Hayamimi Agent 実機バグ 3 件修正 (`AGENT_VERSION = "3.15.21"`)**:
+  - **バグ 1 (`stop_hayamimi_engine`)**: 存在しない `docker_api.stop_and_remove_container` 呼び出しを `stop_container` + `remove_container` へ修正。併せて `remove_volumes` オプション（`POST /hayamimi/stop {"remove_volumes": true}` でモデル・データボリューム＆ネットワークも削除）を追加。
+  - **バグ 2 (`get_hayamimi_status`)**: `127.0.0.1:{port}` 固定プローブから `ordered_engine_hosts(port)` 順次フォールバック＋`remember_engine_host` へ修正。
+  - **バグ 3 (`deploy_hayamimi_engine`)**: ヘルパー出力の 8 バイト Docker 多重化ヘッダ・制御文字除去＆シークレットマスク処理 `_append_hm_sanitized_logs()` を追加。
+  - `src/version.py` (`BUILD_VERSION = "v2026.12.30-0210"`, `AGENT_VERSION = "3.15.21"`), `src/stt/hayamimi_deployer.py`, `src/web/static/app.js`（Python 原子的書換・`node --check` OK）を同期更新。
+- **テスト・本番反映・実機検証＆クリーンアップ**:
+  - `tests/test_hayamimi_auto_deploy.py`, `tests/test_voice_clone_admin_deploy.py`, `tests/test_voice_clone_phase_b.py` 更新・追加。隔離サンドボックス `unittest discover` で 613 件 + 修正 3 ファイル 25/25 件 PASS、残骸コンテナゼロ。
+  - `./scripts/rolling_update.sh --build` 反映完了: 本番 `ttsbot-app-1` `healthy` (`HTTP 200`), `PyNaCl 1.6.2`, `davey 0.2.2`, `has_nacl: True`。
+  - `MasterOMEN2022` (`192.168.11.200`) が自動 `v3.15.21` 更新後、稼働中コンテナに対し `health={'ready': True, 'http_status': 200, 'status': 'ok'}` を実機確認。直後に `POST /hayamimi/stop {"remove_volumes": true}` でコンテナ・`ttsbot-hayamimi_hayamimi_models`・`ttsbot-hayamimi_hayamimi_data`・ネットワークを完全削除（`running: False`, `8833` ポート閉鎖、本番 DB `hayamimi_ws_url` = `ws://192.168.11.244:8833/ws/stream` 無変更）。

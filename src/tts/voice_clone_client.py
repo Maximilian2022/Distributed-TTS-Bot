@@ -33,8 +33,29 @@ logger = logging.getLogger(__name__)
 # 正規表現事前コンパイル (ホットパス保護)
 _RE_HAS_KANJI = re.compile(r"[\u4E00-\u9FFF\u3400-\u4DBF々]")
 _RE_KATAKANA_ONLY = re.compile(r"^[ァ-ヶー・]+$")
-_RE_TRAILING_W = re.compile(r"(?:\s+|[、。！？!?,.]|^)[wｗ]+$|(?:(?<=[^\x00-\x7F])[wｗ]+)$")
+_TRAILING_W_PUNCT = frozenset("、。！？!?,.")
 _RE_MULTI_SPACE = re.compile(r"\s{2,}")
+
+
+def _strip_trailing_laugh_w(text: str) -> str:
+    """末尾の笑い表現 (w/ｗ) を線形時間 O(n) で除去する (英単語末尾は保持)。"""
+    s = text.rstrip()
+    if not s:
+        return ""
+    end = len(s)
+    i = end
+    while i > 0 and s[i - 1] in ("w", "ｗ"):
+        i -= 1
+    if i == end:
+        return s
+    if i == 0:
+        return ""
+    prev = s[i - 1]
+    if prev.isspace() or prev in _TRAILING_W_PUNCT:
+        return s[: i - 1].rstrip()
+    if ord(prev) > 0x7F:
+        return s[:i].rstrip()
+    return s
 
 CPU_EXPERIMENT_MAX_CHARS = 40
 _ENGINE_BACKOFF_STEPS = (25.0, 60.0, 180.0, 600.0)
@@ -56,7 +77,7 @@ def normalize_for_chatterbox_ja(text: str) -> str:
     cleaned = str(text or "").strip()
     if not cleaned:
         return ""
-    cleaned = _RE_TRAILING_W.sub("", cleaned).strip()
+    cleaned = _strip_trailing_laugh_w(cleaned).strip()
     if not cleaned:
         return ""
 

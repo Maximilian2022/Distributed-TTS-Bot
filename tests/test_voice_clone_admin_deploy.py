@@ -296,11 +296,16 @@ class TestVoiceCloneAdminDeploy(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(mock_helper.call_args_list[1].args[1], "voice_clone_engine/docker-compose.yml")
             self.assertEqual(mock_helper.call_args_list[1].args[2], ["up", "-d", "--no-build", "--force-recreate"])
 
-            # .env が 0600 で作成され、ログにシークレットが漏れていないこと
+            # .env が 0600 で作成され、シークレットは .env に書かず extra_env で渡し、ログにも漏れていないこと
             env_file = Path(work_dir) / "voice_clone_engine" / ".env"
             self.assertTrue(env_file.is_file())
             self.assertEqual(stat.S_IMODE(env_file.stat().st_mode), 0o600)
-            self.assertIn("VOICE_CLONE_ENGINE_SECRET=my-secret-val", env_file.read_text(encoding="utf-8"))
+            env_text = env_file.read_text(encoding="utf-8")
+            self.assertNotIn("VOICE_CLONE_ENGINE_SECRET", env_text)
+            self.assertNotIn("my-secret-val", env_text)
+            for hcall in mock_helper.call_args_list:
+                passed_env = hcall.args[5] if len(hcall.args) > 5 else hcall.kwargs.get("extra_env")
+                self.assertEqual(passed_env, {"VOICE_CLONE_ENGINE_SECRET": "my-secret-val"})
             joined_logs = "\n".join(wa._vc_deploy_state.get("logs", []))
             self.assertNotIn("my-secret-val", joined_logs)
 
