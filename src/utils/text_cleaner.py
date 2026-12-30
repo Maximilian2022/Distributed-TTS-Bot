@@ -1984,6 +1984,31 @@ class TextCleaner:
         return [(sentence, delim)]
 
     @staticmethod
+    def has_beep(text: str) -> bool:
+        return bool(_RE_BEEP_TAG.search(text or ""))
+
+    @staticmethod
+    def split_at_beeps(text: str) -> List[TextChunk]:
+        """NGワードのピー音プレースホルダーの位置だけで分割する (文を細かく切らないボイスクローン用)。"""
+        chunks: List[TextChunk] = []
+        for seg in _RE_BEEP_SPLIT.split(text):
+            seg = seg.strip()
+            m = _RE_BEEP_TAG.fullmatch(seg)
+            if m:
+                sec = calc_beep_duration(int(m.group(1) or 3))
+                if chunks and chunks[-1].is_beep:
+                    chunks[-1].beep_duration_sec = min(2.0, chunks[-1].beep_duration_sec + sec)
+                    continue
+                if chunks:
+                    chunks[-1].is_followed_by_beep = True
+                    chunks[-1].pause_after_ms = 20
+                chunks.append(TextChunk(text="", pause_after_ms=40, is_beep=True, beep_duration_sec=sec))
+            elif re.search(r"\w", seg):
+                after_beep = bool(chunks) and chunks[-1].is_beep
+                chunks.append(TextChunk(text=seg.lstrip("、。，．！？!? ") if after_beep else seg))
+        return chunks
+
+    @staticmethod
     def split_into_chunks(
         text: str,
         author_prefix: Optional[str] = None,

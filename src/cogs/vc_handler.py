@@ -4001,7 +4001,8 @@ class VCHandlerCog(commands.Cog):
         # U1-A: 他者による共有クローン利用時は read_username=False でも発言者名プレフィックスを強制設定
         if not grant.is_owner:
             if not item.author_prefix:
-                item.author_prefix = f"{item.user_name}さんから、"
+                name, _ = TextCleaner.apply_ng_words(item.user_name, await self.db.get_ng_words(guild.id))
+                item.author_prefix = f"{name.strip()}さんから、"
             announced_set = getattr(self, "_vc_shared_announced_guilds", None)
             if announced_set is None:
                 announced_set = set()

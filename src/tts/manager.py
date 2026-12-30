@@ -323,6 +323,9 @@ class TTSManager:
             plan = CURRENT_LAUGH_PLAN.get()
             # 笑い声つきの音声は、参照に使うサンプルごとに分ける
             suffix = f"|laugh:{plan.signature}" if plan is not None and has_laugh_tag(prepared) else ""
+            if TextCleaner.has_beep(text):
+                # 目印の文字をそのまま読み上げていた頃のキャッシュ音声を使わない
+                suffix += "|beep"
             return f"vc2|{prepared}{suffix}"
         if local_tts_kanji_reading and self._is_local_provider(provider):
             return TextCleaner.convert_kanji_for_local_tts(text)
@@ -995,6 +998,21 @@ class TTSManager:
             w.setframerate(24000)
             w.writeframes(bytes(mono_pcm))
         return out_io.getvalue()
+
+    async def _synthesize_with_beeps(
+        self, text: str, speaker_id: str, pitch: str, speed: float, **kwargs: Any
+    ) -> Tuple[bytes, str]:
+        """NGワードの位置にピー音を挟んで合成し、(WAV, プロバイダー) を返す。一部でも代替音声なら代替側を返す。"""
+        chunks = TextCleaner.split_at_beeps(text) if TextCleaner.has_beep(text) else [TextChunk(text=text)]
+        spoken = [c for c in chunks if not c.is_beep]
+        results = await asyncio.gather(
+            *(self._synthesize_single_chunk(c.text, speaker_id, pitch, speed, **kwargs) for c in spoken)
+        )
+        expected = self._get_voice_config(speaker_id).provider if not is_clone_speaker_id(speaker_id) else CLONE_PROVIDER
+        used = next((r[1] for r in results if r[1] != expected), expected)
+        wavs = iter(r[0] for r in results)
+        parts = [self._build_beep_wav_24k_mono(c.beep_duration_sec) if c.is_beep else next(wavs) for c in chunks]
+        return self.concatenate_wavs(parts, [c.pause_after_ms for c in chunks]), used
 
     async def _try_local_engine(
         self,
@@ -2385,7 +2403,7 @@ class TTSManager:
                 }
                 return cached_shared
 
-            prefix_wav, _p_prov, _p_lbl = await self._synthesize_single_chunk(
+            prefix_wav, _p_prov = await self._synthesize_with_beeps(
                 prefix_text,
                 fallback_spk,
                 pitch,
@@ -2394,7 +2412,7 @@ class TTSManager:
                 guild_id=guild_id,
                 user_id=user_id,
             )
-            body_wav, used_prov, _b_lbl = await self._synthesize_single_chunk(
+            body_wav, used_prov = await self._synthesize_with_beeps(
                 text,
                 speaker_id,
                 pitch,
@@ -2456,7 +2474,12 @@ class TTSManager:
                 from src.tts.voice_clone_client import normalize_for_chatterbox_ja
                 norm_full = normalize_for_chatterbox_ja(full_text)
                 if norm_full and len(norm_full) <= 200:
-                    chunks = [TextChunk(text=full_text)]
+                    # NGワードがあるときだけ、ピー音の前後で分ける
+                    chunks = (
+                        TextCleaner.split_at_beeps(full_text)
+                        if TextCleaner.has_beep(full_text)
+                        else [TextChunk(text=full_text)]
+                    )
                 else:
                     chunks = await TextCleaner.split_into_chunks_async(
                         text,
