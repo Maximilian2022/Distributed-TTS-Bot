@@ -23,11 +23,16 @@ class TestPhase1And3a(unittest.TestCase):
         self.assertIn("NVIDIA_VISIBLE_DEVICES=all", df)
         self.assertIn("NVIDIA_DRIVER_CAPABILITIES=compute,utility", df)
         self.assertIn("VOICE_CLONE_REQUIRE_CUDA=1", df)
+        self.assertIn("VOICE_CLONE_IMAGE_TAG=cu124-v1.0.3", df)
+        self.assertNotIn("TORCH_COMPILE_DISABLE=1", df)
         self.assertNotIn("curl -sf", df)
 
         dc = (root / "docker-compose.yml").read_text(encoding="utf-8")
-        self.assertIn("image: ${VOICE_CLONE_IMAGE:-madpiero/ttsbot-voice-clone:cu124-v1.0.2}", dc)
+        self.assertIn("image: ${VOICE_CLONE_IMAGE:-madpiero/ttsbot-voice-clone:cu124-v1.0.3}", dc)
         self.assertIn("VOICE_CLONE_PRECISION=${VOICE_CLONE_PRECISION:-auto}", dc)
+        self.assertIn("VOICE_CLONE_T3_BACKEND=${VOICE_CLONE_T3_BACKEND:-auto}", dc)
+        self.assertIn("VOICE_CLONE_S3GEN_STEPS=${VOICE_CLONE_S3GEN_STEPS:-6}", dc)
+        self.assertNotIn("TORCH_COMPILE_DISABLE=1", dc)
         self.assertNotIn("dockerfile: Dockerfile", dc)
         self.assertIn("vc_hf_cache_v2:/var/cache/huggingface", dc)
         self.assertIn("TORCH_HOME=/var/cache/huggingface/torch", dc)
@@ -36,7 +41,11 @@ class TestPhase1And3a(unittest.TestCase):
         self.assertIn("chown -R 10001:10001 /var/cache/huggingface", dc)
 
         dc_cpu = (root / "docker-compose.cpu.yml").read_text(encoding="utf-8")
+        self.assertIn("image: ${VOICE_CLONE_IMAGE:-madpiero/ttsbot-voice-clone:cu124-v1.0.3}", dc_cpu)
         self.assertIn("VOICE_CLONE_REQUIRE_CUDA=0", dc_cpu)
+        self.assertIn("VOICE_CLONE_T3_BACKEND=${VOICE_CLONE_T3_BACKEND:-sdpa}", dc_cpu)
+        self.assertIn("VOICE_CLONE_S3GEN_STEPS=${VOICE_CLONE_S3GEN_STEPS:-6}", dc_cpu)
+        self.assertNotIn("TORCH_COMPILE_DISABLE=1", dc_cpu)
         self.assertNotIn("driver: nvidia", dc_cpu)
         self.assertIn("vc_hf_cache_v2:/var/cache/huggingface", dc_cpu)
         self.assertIn("TORCH_HOME=/var/cache/huggingface/torch", dc_cpu)
@@ -217,6 +226,286 @@ class TestVoiceCloneBackgroundExclusion(unittest.IsolatedAsyncioTestCase):
             finally:
                 if hasattr(db, "close"):
                     await db.close()
+
+
+class TestVoiceCloneEngineTuning(unittest.IsolatedAsyncioTestCase):
+    def _load_server_module(self):
+        srv_path = Path(__file__).resolve().parent.parent / "worker" / "voice_clone_engine" / "server.py"
+        spec = importlib.util.spec_from_file_location("vc_engine_server_test", srv_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    async def test_health_precision_endpoint_and_timing_header(self):
+        from aiohttp.test_utils import TestClient, TestServer
+
+        mod = self._load_server_module()
+        hdr = mod._format_timing_header({
+            "cond_ms": 1,
+            "cond_hit": True,
+            "t3_ms": 500,
+            "tokens": 45,
+            "it_s": 90.0,
+            "s3gen_ms": 420,
+            "wm_ms": 20,
+            "wm_dev": "cuda",
+            "post_ms": 1,
+            "prec": "bf16_weights",
+            "t3_be": "cudagraphs",
+            "s3_steps": 6,
+        })
+        self.assertIn("t3_be=cudagraphs", hdr)
+        self.assertIn("s3_steps=6", hdr)
+
+        class _FakeEngine:
+            def __init__(self):
+                self.active_precision = "bf16_weights"
+                self.active_t3_backend = "cudagraphs"
+                self.t3_backend_mode = "auto"
+                self.s3gen_steps = 6
+                self._t3_compiled_step = None
+                self.last_timing = {}
+
+            def status(self):
+                return {
+                    "device": "cuda",
+                    "cuda_required": True,
+                    "cuda_available": True,
+                    "model_loaded": True,
+                    "watermarker_loaded": True,
+                    "watermarker_device": "cuda",
+                    "precision": self.active_precision,
+                    "t3_backend": self.active_t3_backend,
+                    "t3_backend_mode": self.t3_backend_mode,
+                    "s3gen_steps": self.s3gen_steps,
+                    "cudagraphs_compiled": self._t3_compiled_step is not None,
+                    "cond_cache_size": 0,
+                    "vram_allocated_mb": 0.0,
+                    "vram_reserved_mb": 0.0,
+                    "offloaded_to_cpu": False,
+                    "image_tag": "cu124-v1.0.3",
+                    "load_error": None,
+                }
+
+            def set_tuning(self, precision=None, t3_backend=None, s3gen_steps=None):
+                if precision is not None:
+                    self.active_precision = precision
+                if t3_backend is not None:
+                    self.t3_backend_mode = t3_backend
+                    self.active_t3_backend = "cudagraphs" if t3_backend == "auto" else t3_backend
+                if s3gen_steps is not None:
+                    self.s3gen_steps = int(s3gen_steps)
+                return self.status()
+
+            def synthesize(self, text, ref_wav, language_id="ja", exaggeration=0.5, cfg_weight=0.5, speed=1.0):
+                return b"RIFF0000WAVEfmt ", "audioseal-v1"
+
+        eng = _FakeEngine()
+        secret = "test-tuning-secret-123456"
+        app = mod.create_app(backend=eng, secret=secret, max_queue_depth=2)
+        async with TestClient(TestServer(app)) as client:
+            r_h = await client.get("/health")
+            self.assertEqual(r_h.status, 200)
+            jh = await r_h.json()
+            self.assertEqual(jh["t3_backend"], "cudagraphs")
+            self.assertEqual(jh["s3gen_steps"], 6)
+            self.assertIn("cudagraphs_compiled", jh)
+
+            # 認証なしは 401
+            r_unauth = await client.post("/v1/precision", json={"s3gen_steps": 5})
+            self.assertEqual(r_unauth.status, 401)
+
+            headers = {"Authorization": f"Bearer {secret}"}
+            # 個別変更・一括変更
+            r_s = await client.post("/v1/precision", headers=headers, json={"s3gen_steps": 5})
+            self.assertEqual(r_s.status, 200)
+            self.assertEqual((await r_s.json())["s3gen_steps"], 5)
+
+            r_t = await client.post("/v1/precision", headers=headers, json={"t3_backend": "sdpa"})
+            self.assertEqual(r_t.status, 200)
+            self.assertEqual((await r_t.json())["t3_backend"], "sdpa")
+
+            r_all = await client.post(
+                "/v1/precision",
+                headers=headers,
+                json={"precision": "fp32", "t3_backend": "legacy", "s3gen_steps": 10},
+            )
+            self.assertEqual(r_all.status, 200)
+            ja = await r_all.json()
+            self.assertEqual(ja["precision"], "fp32")
+            self.assertEqual(ja["t3_backend"], "legacy")
+            self.assertEqual(ja["s3gen_steps"], 10)
+
+            # 不正値・空指定は 400
+            for bad in ({}, {"t3_backend": "unknown"}, {"s3gen_steps": 1}, {"s3gen_steps": 99}, {"precision": "fp8"}):
+                r_bad = await client.post("/v1/precision", headers=headers, json=bad)
+                self.assertEqual(r_bad.status, 400, f"expected 400 for {bad}")
+
+    def test_s3gen_steps_signature_detection(self):
+        mod = self._load_server_module()
+
+        class _WithSteps:
+            def inference(self, speech_tokens, ref_dict=None, n_cfm_timesteps=None):
+                return None, None
+
+        class _WithoutSteps:
+            def inference(self, speech_tokens, ref_dict=None):
+                return None, None
+
+        self.assertTrue(mod._s3gen_accepts_n_cfm_timesteps(_WithSteps()))
+        self.assertFalse(mod._s3gen_accepts_n_cfm_timesteps(_WithoutSteps()))
+        self.assertEqual(mod._clamp_s3gen_steps(6), 6)
+        with self.assertRaises(ValueError):
+            mod._clamp_s3gen_steps(1)
+        with self.assertRaises(ValueError):
+            mod._clamp_s3gen_steps(21)
+
+    def test_s3gen_steps_passed_to_inference_mock(self):
+        import sys
+        import types
+        from unittest.mock import patch
+        import numpy as np
+
+        mod = self._load_server_module()
+        captured = {}
+
+        class _FakeTensor:
+            def __init__(self, arr):
+                self._arr = np.asarray(arr, dtype=np.float32)
+
+            @property
+            def shape(self):
+                return self._arr.shape
+
+            @property
+            def ndim(self):
+                return self._arr.ndim
+
+            def to(self, *args, **kwargs):
+                return self
+
+            def detach(self):
+                return self
+
+            def unsqueeze(self, dim):
+                return _FakeTensor(np.expand_dims(self._arr, axis=dim))
+
+            def squeeze(self):
+                return _FakeTensor(np.squeeze(self._arr))
+
+            def numpy(self):
+                return self._arr
+
+            def __add__(self, other):
+                return _FakeTensor(self._arr + other._arr)
+
+            def __getitem__(self, idx):
+                return _FakeTensor(self._arr[idx])
+
+        class _FakeNullCtx:
+            def __enter__(self):
+                return None
+
+            def __exit__(self, *args):
+                return False
+
+        class _FakeTorch:
+            float32 = "f32"
+            bfloat16 = "bf16"
+            long = "i64"
+
+            class cuda:
+                OutOfMemoryError = RuntimeError
+
+            @staticmethod
+            def inference_mode():
+                return _FakeNullCtx()
+
+            @staticmethod
+            def cat(tensors, dim=0):
+                return _FakeTensor(np.concatenate([t._arr for t in tensors], axis=dim))
+
+            @staticmethod
+            def is_tensor(obj):
+                return isinstance(obj, _FakeTensor)
+
+        class _FakeF:
+            @staticmethod
+            def pad(t, pad, value=0):
+                return t
+
+        class _FakeS3Gen:
+            def inference(self, speech_tokens, ref_dict=None, n_cfm_timesteps=None):
+                captured["n_cfm_timesteps"] = n_cfm_timesteps
+                return _FakeTensor(np.zeros((2400,), dtype=np.float32) + 0.05), None
+
+        class _FakeT3:
+            hp = types.SimpleNamespace(start_text_token=1, stop_text_token=2)
+
+            def inference(self, **kwargs):
+                return _FakeTensor(np.array([[10, 11, 12]], dtype=np.int64))
+
+        class _FakeTok:
+            def text_to_tokens(self, text, language_id=None):
+                return _FakeTensor(np.array([[10, 11]], dtype=np.int64))
+
+        class _FakeWM:
+            def get_watermark(self, wb, sr):
+                return _FakeTensor(np.zeros_like(wb._arr))
+
+        eng = mod.ChatterboxAudioSealBackend(require_cuda=False)
+        eng.device = "cpu"
+        eng.model_loaded = True
+        eng.watermarker_loaded = True
+        eng.watermarker_device = "cpu"
+        eng.watermarker = _FakeWM()
+        eng.s3gen_steps = 5
+        eng.t3_backend_mode = "legacy"
+        eng.active_t3_backend = "legacy"
+        eng.model = types.SimpleNamespace(
+            sr=24000,
+            t3=_FakeT3(),
+            s3gen=_FakeS3Gen(),
+            tokenizer=_FakeTok(),
+            prepare_conditionals=lambda *a, **kw: None,
+            conds=types.SimpleNamespace(t3=types.SimpleNamespace(), gen={}),
+        )
+        eng._get_or_prepare_conditionals = lambda ref, ex: (eng.model.conds, True)
+
+        fake_torch_mod = types.ModuleType("torch")
+        fake_torch_mod.float32 = _FakeTorch.float32
+        fake_torch_mod.bfloat16 = _FakeTorch.bfloat16
+        fake_torch_mod.long = _FakeTorch.long
+        fake_torch_mod.cuda = _FakeTorch.cuda
+        fake_torch_mod.inference_mode = _FakeTorch.inference_mode
+        fake_torch_mod.cat = _FakeTorch.cat
+        fake_torch_mod.is_tensor = _FakeTorch.is_tensor
+        fake_torch_nn = types.ModuleType("torch.nn")
+        fake_torch_f = types.ModuleType("torch.nn.functional")
+        fake_torch_f.pad = _FakeF.pad
+        fake_torch_nn.functional = fake_torch_f
+        fake_torch_mod.nn = fake_torch_nn
+        fake_mtl = types.ModuleType("chatterbox.mtl_tts")
+        fake_mtl.punc_norm = lambda s: s
+        fake_s3t = types.ModuleType("chatterbox.models.s3tokenizer")
+        fake_s3t.drop_invalid_tokens = lambda x: x
+
+        with patch.dict(sys.modules, {
+            "torch": fake_torch_mod,
+            "torch.nn": fake_torch_nn,
+            "torch.nn.functional": fake_torch_f,
+            "chatterbox": types.ModuleType("chatterbox"),
+            "chatterbox.mtl_tts": fake_mtl,
+            "chatterbox.models": types.ModuleType("chatterbox.models"),
+            "chatterbox.models.s3tokenizer": fake_s3t,
+        }):
+            wav, wm_tag = eng.synthesize("てすと", b"RIFF" + b"0" * 100, language_id="ja")
+
+        self.assertEqual(wm_tag, "audioseal-v1")
+        self.assertGreater(len(wav), 44)
+        self.assertEqual(captured.get("n_cfm_timesteps"), 5)
+        self.assertEqual(eng.last_timing.get("s3_steps"), 5)
+        self.assertEqual(eng.last_timing.get("t3_be"), "legacy")
 
 
 if __name__ == "__main__":

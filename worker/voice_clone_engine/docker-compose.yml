@@ -2,7 +2,7 @@ name: ttsbot-voice-clone
 
 services:
   voice-clone-cache-init:
-    image: ${VOICE_CLONE_IMAGE:-madpiero/ttsbot-voice-clone:cu124-v1.0.2}
+    image: ${VOICE_CLONE_IMAGE:-madpiero/ttsbot-voice-clone:cu124-v1.0.3}
     user: "0:0"
     restart: "no"
     healthcheck:
@@ -15,7 +15,7 @@ services:
       - vc_hf_cache_v2:/var/cache/huggingface
 
   voice-clone-engine:
-    image: ${VOICE_CLONE_IMAGE:-madpiero/ttsbot-voice-clone:cu124-v1.0.2}
+    image: ${VOICE_CLONE_IMAGE:-madpiero/ttsbot-voice-clone:cu124-v1.0.3}
     container_name: ttsworker-voice-clone
     restart: unless-stopped
     depends_on:
@@ -33,7 +33,8 @@ services:
       - VOICE_CLONE_REQUIRE_CUDA=${VOICE_CLONE_REQUIRE_CUDA:-1}
       - VOICE_CLONE_IDLE_OFFLOAD_SEC=${VOICE_CLONE_IDLE_OFFLOAD_SEC:-900}
       - VOICE_CLONE_PRECISION=${VOICE_CLONE_PRECISION:-auto}
-      - TORCH_COMPILE_DISABLE=1
+      - VOICE_CLONE_T3_BACKEND=${VOICE_CLONE_T3_BACKEND:-auto}
+      - VOICE_CLONE_S3GEN_STEPS=${VOICE_CLONE_S3GEN_STEPS:-6}
       - TORCH_HOME=/var/cache/huggingface/torch
       - XDG_CACHE_HOME=/var/cache/huggingface/xdg
       - HOST=0.0.0.0

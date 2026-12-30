@@ -6,8 +6,9 @@
 - 全出力へ AudioSeal 電子透かしを強制付与 (GPU 優先 / CPU フォールバック, `TORCH_COMPILE_DISABLE=1`)。
 - 参照音声はメモリまたは `/dev/shm` 一時ファイルのみで処理し、終了時に必ず削除する。
 - 参照話者特徴 (`conds`) を SHA-256 キーでメモリ LRU キャッシュし、`offload_to_cpu` 時に完全クリアする。
-- `AlignmentStreamAnalyzer` の forward hook 無限蓄積リークを推論ごとに除去する。
-- Ampere 以降 GPU では TF32 + `bfloat16` autocast を自動有効化 (Pascal 等 / CPU は FP32)。
+- 高速 T3 デコードループ (`SDPA` + `StaticCache` + `torch.compile(backend="cudagraphs")`) と S3Gen `n_cfm_timesteps` 調整に対応。
+- Ampere 以降 GPU では TF32 + `bf16_weights` + `cudagraphs` を自動有効化 (Pascal 等 / CPU は SDPA / FP32)。
+- `legacy` バックエンド利用時は `AlignmentStreamAnalyzer` の forward hook 無限蓄積リークを推論ごとに除去する。
 - Bearer 共有シークレット未設定時はフェイルクローズ (503)。
 - `Semaphore(1)` + 待機上限超過時の即時 HTTP 429 で HA 両ノード競合を防御。
 """
@@ -45,6 +46,11 @@ MAX_TEXT_LEN = 300
 MAX_REF_BYTES = 15 * 1024 * 1024  # 15 MB
 MAX_COND_CACHE = 32
 ALLOWED_PRECISION_MODES = ("auto", "fp32", "bf16_autocast", "bf16_weights", "bf16")
+ALLOWED_T3_BACKENDS = ("auto", "cudagraphs", "sdpa", "legacy")
+DEFAULT_S3GEN_STEPS = 6
+MIN_S3GEN_STEPS = 2
+MAX_S3GEN_STEPS = 20
+T3_STATIC_CACHE_MAX_LEN = 1280
 
 
 def _cast_t3_cond_for_dtype(t3_cond: Any, device: str, dtype: Any, torch_mod: Any) -> Any:
@@ -152,8 +158,115 @@ def _format_timing_header(timing: Dict[str, Any]) -> str:
         f"s3gen={timing.get('s3gen_ms', 0)}ms "
         f"wm={timing.get('wm_ms', 0)}ms({timing.get('wm_dev', 'cpu')}) "
         f"post={timing.get('post_ms', 0)}ms "
-        f"prec={timing.get('prec', 'fp32')}"
+        f"prec={timing.get('prec', 'fp32')} "
+        f"t3_be={timing.get('t3_be', 'legacy')} "
+        f"s3_steps={timing.get('s3_steps', DEFAULT_S3GEN_STEPS)}"
     )
+
+
+def _clamp_s3gen_steps(value: Any) -> int:
+    try:
+        steps = int(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"Invalid s3gen_steps: {value!r}")
+    if steps < MIN_S3GEN_STEPS or steps > MAX_S3GEN_STEPS:
+        raise ValueError(f"s3gen_steps must be between {MIN_S3GEN_STEPS} and {MAX_S3GEN_STEPS}")
+    return steps
+
+
+def _resolve_initial_s3gen_steps() -> int:
+    raw = os.getenv("VOICE_CLONE_S3GEN_STEPS", str(DEFAULT_S3GEN_STEPS))
+    try:
+        val = int(raw or DEFAULT_S3GEN_STEPS)
+    except (TypeError, ValueError):
+        val = DEFAULT_S3GEN_STEPS
+    return max(MIN_S3GEN_STEPS, min(MAX_S3GEN_STEPS, val))
+
+
+def _ensure_t3_sdpa(t3: Any) -> None:
+    """`legacy` モードが `eager` + `output_attentions=True` に書き換えた T3 attention 設定を SDPA へ戻す。"""
+    tfmr = getattr(t3, "tfmr", None)
+    if tfmr is None:
+        return
+    cfg = getattr(tfmr, "config", None)
+    if cfg is not None:
+        if hasattr(cfg, "output_attentions"):
+            cfg.output_attentions = False
+        if hasattr(cfg, "_attn_implementation"):
+            cfg._attn_implementation = "sdpa"
+        if hasattr(cfg, "attn_implementation"):
+            try:
+                cfg.attn_implementation = "sdpa"
+            except Exception:
+                pass
+    if hasattr(tfmr, "set_attn_implementation"):
+        try:
+            tfmr.set_attn_implementation("sdpa")
+        except Exception:
+            pass
+
+
+def _build_static_cache(tfmr_cfg: Any, batch_size: int, max_cache_len: int, device: str, dtype: Any) -> Any:
+    """transformers 4.x / 5.x 両対応で `StaticCache` を構築する。"""
+    try:
+        from transformers.cache_utils import StaticCache
+    except Exception:
+        from transformers import StaticCache
+
+    sig = inspect.signature(StaticCache.__init__)
+    params = sig.parameters
+    kwargs: Dict[str, Any] = {"config": tfmr_cfg}
+    if "max_cache_len" in params:
+        kwargs["max_cache_len"] = max_cache_len
+    if "max_batch_size" in params:
+        kwargs["max_batch_size"] = batch_size
+    elif "batch_size" in params:
+        kwargs["batch_size"] = batch_size
+    if "device" in params:
+        kwargs["device"] = device
+    if "dtype" in params:
+        kwargs["dtype"] = dtype
+    return StaticCache(**kwargs)
+
+
+def _clear_static_cache(cache: Any) -> None:
+    """ポインタを維持したまま `StaticCache` 内容をゼロクリアする (CUDA Graph 再キャプチャ防止)。"""
+    if cache is None:
+        return
+    if hasattr(cache, "reset"):
+        try:
+            cache.reset()
+        except Exception:
+            pass
+    for attr in ("key_cache", "value_cache"):
+        items = getattr(cache, attr, None)
+        if isinstance(items, (list, tuple)):
+            for t in items:
+                if t is not None and hasattr(t, "zero_"):
+                    try:
+                        t.zero_()
+                    except Exception:
+                        pass
+    layers = getattr(cache, "layers", None)
+    if isinstance(layers, (list, tuple)):
+        for layer in layers:
+            for attr in ("keys", "values"):
+                t = getattr(layer, attr, None)
+                if t is not None and hasattr(t, "zero_"):
+                    try:
+                        t.zero_()
+                    except Exception:
+                        pass
+
+
+def _s3gen_accepts_n_cfm_timesteps(s3gen: Any) -> bool:
+    try:
+        sig = inspect.signature(s3gen.inference)
+        return "n_cfm_timesteps" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+    except (TypeError, ValueError, AttributeError):
+        return False
 
 
 class ChatterboxAudioSealBackend:
@@ -176,9 +289,50 @@ class ChatterboxAudioSealBackend:
         self.cpu_threads: int = max(1, int(os.getenv("VOICE_CLONE_CPU_THREADS", "4") or 4))
         self.precision_mode: str = str(os.getenv("VOICE_CLONE_PRECISION", "auto") or "auto").strip().lower()
         self.active_precision: str = "fp32"
+        self.t3_backend_mode: str = str(os.getenv("VOICE_CLONE_T3_BACKEND", "auto") or "auto").strip().lower()
+        if self.t3_backend_mode not in ALLOWED_T3_BACKENDS:
+            self.t3_backend_mode = "auto"
+        self.active_t3_backend: str = "sdpa"
+        self.s3gen_steps: int = _resolve_initial_s3gen_steps()
         self._cond_cache: "OrderedDict[Tuple[str, float], Any]" = OrderedDict()
         self.last_timing: Dict[str, Any] = {}
         self._s3gen_bf16_disabled: bool = False
+        self._t3_static_cache: Any = None
+        self._t3_compiled_step: Any = None
+        self._t3_cg_cache_dtype: Any = None
+        self._t3_cg_embed_buf: Any = None
+        self._t3_cg_cache_pos_buf: Any = None
+        self._t3_cg_pos_ids_buf: Any = None
+        self._cudagraphs_failed: bool = False
+        self._wm_disabled_compile_fn: Any = None
+
+    def _reset_t3_cudagraph_state(self) -> None:
+        self._t3_static_cache = None
+        self._t3_compiled_step = None
+        self._t3_cg_cache_dtype = None
+        self._t3_cg_embed_buf = None
+        self._t3_cg_cache_pos_buf = None
+        self._t3_cg_pos_ids_buf = None
+
+    def _resolve_t3_backend(self, cuda_ok: bool, torch_mod: Any, mode_override: Optional[str] = None) -> str:
+        mode = str(mode_override if mode_override is not None else self.t3_backend_mode).strip().lower()
+        if mode == "legacy":
+            return "legacy"
+        if mode == "sdpa" or not cuda_ok:
+            return "sdpa"
+        if self._cudagraphs_failed:
+            return "sdpa"
+        if not hasattr(torch_mod, "compile"):
+            return "sdpa"
+        if mode == "cudagraphs":
+            return "cudagraphs"
+        # mode == "auto": Ampere (sm_80+) 以降で cudagraphs を自動有効化
+        try:
+            major, _minor = torch_mod.cuda.get_device_capability()
+        except Exception as e:
+            logger.debug(f"[VoiceCloneEngine] cudagraphs capability probe fallback to sdpa: {e}")
+            return "sdpa"
+        return "cudagraphs" if major >= 8 else "sdpa"
 
     def _resolve_precision(self, cuda_ok: bool, torch_mod: Any, mode_override: Optional[str] = None) -> str:
         mode = str(mode_override if mode_override is not None else self.precision_mode).strip().lower()
@@ -208,28 +362,71 @@ class ChatterboxAudioSealBackend:
         t3.to(dtype=torch_mod.float32)
         return precision
 
-    def set_precision(self, mode: str) -> Dict[str, Any]:
-        """推論精度モードを実行時に安全切替する (ベンチマーク・検証用)。"""
-        clean = str(mode or "").strip().lower()
-        if clean not in ALLOWED_PRECISION_MODES:
-            raise ValueError(f"Unsupported precision mode: {clean}")
+    def set_tuning(
+        self,
+        precision: Optional[str] = None,
+        t3_backend: Optional[str] = None,
+        s3gen_steps: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        """推論精度・T3 デコードバックエンド・S3Gen ステップ数を実行時に安全切替する。"""
+        if precision is not None:
+            clean_prec = str(precision).strip().lower()
+            if clean_prec not in ALLOWED_PRECISION_MODES:
+                raise ValueError(f"Unsupported precision mode: {clean_prec}")
+        else:
+            clean_prec = None
+
+        if t3_backend is not None:
+            clean_t3 = str(t3_backend).strip().lower()
+            if clean_t3 not in ALLOWED_T3_BACKENDS:
+                raise ValueError(f"Unsupported t3_backend: {clean_t3}")
+        else:
+            clean_t3 = None
+
+        clean_steps = _clamp_s3gen_steps(s3gen_steps) if s3gen_steps is not None else None
+
         self.ensure_loaded()
         self._restore_to_cuda_if_offloaded()
         import torch
 
-        self.precision_mode = clean
         cuda_ok = (self.device == "cuda")
-        target_prec = self._resolve_precision(cuda_ok, torch, mode_override=clean)
-        self.active_precision = self._apply_t3_weight_precision(target_prec, torch)
-        self._s3gen_bf16_disabled = False
-        self._cond_cache.clear()
-        if cuda_ok:
-            try:
-                torch.cuda.empty_cache()
-            except Exception:
-                pass
-        logger.info(f"[VoiceCloneEngine] Switched precision mode={clean} -> active={self.active_precision}")
+        reset_needed = False
+
+        if clean_prec is not None:
+            self.precision_mode = clean_prec
+            target_prec = self._resolve_precision(cuda_ok, torch, mode_override=clean_prec)
+            self.active_precision = self._apply_t3_weight_precision(target_prec, torch)
+            self._s3gen_bf16_disabled = False
+            self._cond_cache.clear()
+            reset_needed = True
+
+        if clean_t3 is not None:
+            self.t3_backend_mode = clean_t3
+            if clean_t3 in ("auto", "cudagraphs"):
+                self._cudagraphs_failed = False
+            self.active_t3_backend = self._resolve_t3_backend(cuda_ok, torch, mode_override=clean_t3)
+            reset_needed = True
+
+        if clean_steps is not None:
+            self.s3gen_steps = clean_steps
+
+        if reset_needed:
+            self._reset_t3_cudagraph_state()
+            if cuda_ok:
+                try:
+                    torch.cuda.empty_cache()
+                except Exception:
+                    pass
+        logger.info(
+            f"[VoiceCloneEngine] Updated tuning: prec={self.active_precision}, "
+            f"t3_backend={self.active_t3_backend} (mode={self.t3_backend_mode}), "
+            f"s3gen_steps={self.s3gen_steps}"
+        )
         return self.status()
+
+    def set_precision(self, mode: str) -> Dict[str, Any]:
+        """後方互換ラッパー: 推論精度モードを実行時に安全切替する。"""
+        return self.set_tuning(precision=mode)
 
     def offload_to_cpu(self) -> bool:
         """無通信時の VRAM 解放: モデル・透かし器を CPU へ退避し cond キャッシュを破棄して empty_cache() する。"""
@@ -251,9 +448,10 @@ class ChatterboxAudioSealBackend:
                 except Exception:
                     pass
             self._cond_cache.clear()
+            self._reset_t3_cudagraph_state()
             self.offloaded_to_cpu = True
             torch.cuda.empty_cache()
-            logger.info("[VoiceCloneEngine] Offloaded model/watermarker to CPU and cleared cond cache.")
+            logger.info("[VoiceCloneEngine] Offloaded model/watermarker to CPU and cleared cond/cudagraph cache.")
             return True
         except Exception as e:
             logger.warning(f"[VoiceCloneEngine] Failed to offload model to CPU: {e}")
@@ -360,7 +558,6 @@ class ChatterboxAudioSealBackend:
     def ensure_loaded(self) -> None:
         if self.model_loaded and self.watermarker_loaded:
             return
-        os.environ.setdefault("TORCH_COMPILE_DISABLE", "1")
         import torch
         from audioseal import AudioSeal
         from chatterbox.mtl_tts import ChatterboxMultilingualTTS
@@ -393,6 +590,7 @@ class ChatterboxAudioSealBackend:
                 pass
 
         self.active_precision = self._resolve_precision(cuda_ok, torch)
+        self.active_t3_backend = self._resolve_t3_backend(cuda_ok, torch)
 
         if not self.model_loaded:
             local_dir = self._resolve_model_local_dir()
@@ -415,11 +613,17 @@ class ChatterboxAudioSealBackend:
             self.active_precision = self._apply_t3_weight_precision(self.active_precision, torch)
             logger.info(
                 f"Loaded Chatterbox Multilingual on {self.device} "
-                f"(rev={MODEL_REVISION}, precision={self.active_precision})"
+                f"(rev={MODEL_REVISION}, precision={self.active_precision}, "
+                f"t3_backend={self.active_t3_backend}, s3gen_steps={self.s3gen_steps})"
             )
 
         if not self.watermarker_loaded:
-            wm = AudioSeal.load_generator("audioseal_wm_16bits").eval()
+            # AudioSeal は torch.compile 干渉を避けるためコンパイラ無効下でロード・実行
+            load_wm = AudioSeal.load_generator
+            compiler_mod = getattr(torch, "compiler", None)
+            if compiler_mod is not None and hasattr(compiler_mod, "disable"):
+                load_wm = compiler_mod.disable(load_wm)
+            wm = load_wm("audioseal_wm_16bits").eval()
             if cuda_ok:
                 try:
                     self.watermarker = wm.to("cuda").eval()
@@ -433,7 +637,7 @@ class ChatterboxAudioSealBackend:
                 self.watermarker_device = "cpu"
             self.watermarker_loaded = True
             logger.info(
-                f"Loaded AudioSeal generator on {self.watermarker_device.upper()} (TORCH_COMPILE_DISABLE=1)"
+                f"Loaded AudioSeal generator on {self.watermarker_device.upper()} (compile disabled for AudioSeal)"
             )
 
     def _get_or_prepare_conditionals(self, ref_wav_bytes: bytes, exaggeration: float) -> Tuple[Any, bool]:
@@ -476,10 +680,21 @@ class ChatterboxAudioSealBackend:
             wav_batch = wav_f32[:1, :1]
 
         target_dev = self.watermarker_device if self.watermarker_device in ("cuda", "cpu") else "cpu"
+
+        compiler_mod = getattr(torch_mod, "compiler", None)
+        if self._wm_disabled_compile_fn is None and compiler_mod is not None and hasattr(compiler_mod, "disable"):
+            @compiler_mod.disable
+            def _safe_wm_call(wm_mod: Any, wb: Any, sample_rate: int) -> Any:
+                return wm_mod.get_watermark(wb, sample_rate)
+
+            self._wm_disabled_compile_fn = _safe_wm_call
+
+        wm_fn = self._wm_disabled_compile_fn
+
         try:
             wb = wav_batch.to(target_dev)
             with torch_mod.inference_mode():
-                wm = self.watermarker.get_watermark(wb, sr)
+                wm = wm_fn(self.watermarker, wb, sr) if wm_fn is not None else self.watermarker.get_watermark(wb, sr)
                 marked = (wb + wm).squeeze().detach().to("cpu", dtype=torch_mod.float32).numpy()
             return marked
         except Exception as e:
@@ -489,9 +704,215 @@ class ChatterboxAudioSealBackend:
                 self.watermarker_device = "cpu"
                 wb_cpu = wav_batch.to("cpu")
                 with torch_mod.inference_mode():
-                    wm = self.watermarker.get_watermark(wb_cpu, sr)
+                    wm = (
+                        wm_fn(self.watermarker, wb_cpu, sr)
+                        if wm_fn is not None
+                        else self.watermarker.get_watermark(wb_cpu, sr)
+                    )
                     return (wb_cpu + wm).squeeze().detach().to("cpu", dtype=torch_mod.float32).numpy()
             raise
+
+    def _ensure_t3_cg_resources(self, t3: Any, dim: int, device: str, dtype: Any, torch_mod: Any) -> Tuple[Any, Any]:
+        """`StaticCache` とコンパイル済み 1-token デコードステップ関数を遅延構築・再利用する。"""
+        if (
+            self._t3_compiled_step is not None
+            and self._t3_static_cache is not None
+            and self._t3_cg_cache_dtype == dtype
+        ):
+            return self._t3_static_cache, self._t3_compiled_step
+
+        self._reset_t3_cudagraph_state()
+        static_cache = _build_static_cache(
+            t3.cfg,
+            batch_size=2,
+            max_cache_len=T3_STATIC_CACHE_MAX_LEN,
+            device=device,
+            dtype=dtype,
+        )
+        embed_buf = torch_mod.zeros((2, 1, dim), dtype=dtype, device=device)
+        cache_pos_buf = torch_mod.zeros((1,), dtype=torch_mod.long, device=device)
+        pos_ids_buf = torch_mod.zeros((1, 1), dtype=torch_mod.long, device=device)
+
+        def _cg_step(e_buf: Any, c_pos: Any, p_ids: Any) -> Any:
+            out = t3.tfmr(
+                inputs_embeds=e_buf,
+                past_key_values=static_cache,
+                cache_position=c_pos,
+                position_ids=p_ids,
+                use_cache=True,
+                output_attentions=False,
+                output_hidden_states=False,
+                return_dict=True,
+            )
+            return t3.speech_head(out.last_hidden_state[:, -1, :])
+
+        compiled_step = torch_mod.compile(_cg_step, backend="cudagraphs", fullgraph=False)
+        self._t3_static_cache = static_cache
+        self._t3_compiled_step = compiled_step
+        self._t3_cg_cache_dtype = dtype
+        self._t3_cg_embed_buf = embed_buf
+        self._t3_cg_cache_pos_buf = cache_pos_buf
+        self._t3_cg_pos_ids_buf = pos_ids_buf
+        logger.info(
+            f"[VoiceCloneEngine] Initialized T3 StaticCache + cudagraphs step (max_len={T3_STATIC_CACHE_MAX_LEN}, dtype={dtype})"
+        )
+        return static_cache, compiled_step
+
+    def _run_t3_fast(
+        self,
+        t3: Any,
+        t3_cond_in: Any,
+        text_tokens: Any,
+        max_new_tokens: int,
+        cfg_weight: float,
+        temperature: float = 0.8,
+        repetition_penalty: float = 2.0,
+        min_p: float = 0.05,
+        top_p: float = 1.0,
+        use_cudagraphs: bool = False,
+        norm_text_len: int = 10,
+    ) -> Any:
+        """`AlignmentStreamAnalyzer` の eager/output_attentions/CPU 同期を排除した高速 T3 デコードループ。"""
+        import torch
+        from transformers.generation.logits_process import (
+            MinPLogitsWarper,
+            RepetitionPenaltyLogitsProcessor,
+            TopPLogitsWarper,
+        )
+
+        _ensure_t3_sdpa(t3)
+
+        text_tokens = torch.atleast_2d(text_tokens).to(dtype=torch.long, device=self.device)
+        initial_speech_tokens = t3.hp.start_speech_token * torch.ones_like(text_tokens[:, :1])
+        embeds, _len_cond = t3.prepare_input_embeds(
+            t3_cond=t3_cond_in,
+            text_tokens=text_tokens,
+            speech_tokens=initial_speech_tokens,
+            cfg_weight=float(cfg_weight),
+        )
+
+        device = embeds.device
+        bos_token = torch.tensor([[t3.hp.start_speech_token]], dtype=torch.long, device=device)
+        bos_embed = t3.speech_emb(bos_token) + t3.speech_pos_emb.get_fixed_embedding(0)
+        bos_embed = torch.cat([bos_embed, bos_embed], dim=0)
+        inputs_embeds = torch.cat([embeds, bos_embed], dim=1)
+
+        prefill_len = int(inputs_embeds.size(1))
+        active_cg = bool(use_cudagraphs and (prefill_len + max_new_tokens <= T3_STATIC_CACHE_MAX_LEN))
+        dim = int(inputs_embeds.size(-1))
+        cache_dtype = inputs_embeds.dtype
+
+        compiler_mod = getattr(torch, "compiler", None)
+        mark_step_fn = getattr(compiler_mod, "cudagraph_mark_step_begin", None) if compiler_mod is not None else None
+
+        rep_proc = RepetitionPenaltyLogitsProcessor(penalty=float(repetition_penalty))
+        min_p_warper = MinPLogitsWarper(min_p=float(min_p))
+        top_p_warper = TopPLogitsWarper(top_p=float(top_p)) if float(top_p) < 1.0 else None
+
+        gen_ids_buf = torch.empty((1, max_new_tokens + 1), dtype=torch.long, device=device)
+        gen_ids_buf[0, 0] = t3.hp.start_speech_token
+        predicted = []
+        eos_id = int(t3.hp.stop_speech_token)
+        min_speech_tokens = min(10, max(2, int(norm_text_len)))
+        prev1: Optional[int] = None
+        prev2: Optional[int] = None
+        cfg_tensor = None
+
+        with torch.inference_mode():
+            if active_cg:
+                static_cache, compiled_step = self._ensure_t3_cg_resources(
+                    t3, dim=dim, device=str(device), dtype=cache_dtype, torch_mod=torch
+                )
+                _clear_static_cache(static_cache)
+                cache_pos = torch.arange(0, prefill_len, device=device, dtype=torch.long)
+                pos_ids = cache_pos.unsqueeze(0)
+                out = t3.tfmr(
+                    inputs_embeds=inputs_embeds,
+                    past_key_values=static_cache,
+                    cache_position=cache_pos,
+                    position_ids=pos_ids,
+                    use_cache=True,
+                    output_attentions=False,
+                    output_hidden_states=False,
+                    return_dict=True,
+                )
+                logits_step = t3.speech_head(out.last_hidden_state[:, -1, :])
+                past = static_cache
+            else:
+                out = t3.tfmr(
+                    inputs_embeds=inputs_embeds,
+                    past_key_values=None,
+                    use_cache=True,
+                    output_attentions=False,
+                    output_hidden_states=False,
+                    return_dict=True,
+                )
+                past = out.past_key_values
+                logits_step = t3.speech_head(out.last_hidden_state[:, -1, :])
+
+            for i in range(max_new_tokens):
+                cond = logits_step[0:1, :]
+                uncond = logits_step[1:2, :]
+                if cfg_tensor is None or cfg_tensor.dtype != cond.dtype or cfg_tensor.device != cond.device:
+                    cfg_tensor = torch.as_tensor(float(cfg_weight), device=cond.device, dtype=cond.dtype)
+                logits = cond + cfg_tensor * (cond - uncond)
+
+                # 早切れ抑制 (Attention 不要の軽量ガード)
+                if i < min_speech_tokens:
+                    logits[..., eos_id] = -32768.0
+
+                ids_for_proc = gen_ids_buf[:, : i + 1]
+                logits = rep_proc(ids_for_proc, logits)
+                if temperature != 1.0:
+                    logits = logits / float(temperature)
+                logits = min_p_warper(ids_for_proc, logits)
+                if top_p_warper is not None:
+                    logits = top_p_warper(ids_for_proc, logits)
+
+                probs = torch.softmax(logits.float(), dim=-1)
+                next_token = torch.multinomial(probs, num_samples=1)  # (1, 1)
+                predicted.append(next_token)
+                gen_ids_buf[0, i + 1] = next_token[0, 0]
+
+                tok_val = int(next_token.item())
+                if tok_val == eos_id:
+                    break
+                if prev1 is not None and prev2 is not None and tok_val == prev1 == prev2:
+                    logger.warning(f"[VoiceCloneEngine] T3 fast loop stopping on 3x repeated token {tok_val} at step {i + 1}")
+                    break
+                prev2, prev1 = prev1, tok_val
+
+                if i + 1 >= max_new_tokens:
+                    break
+
+                next_token_embed = t3.speech_emb(next_token) + t3.speech_pos_emb.get_fixed_embedding(i + 1)
+                next_token_embed = torch.cat([next_token_embed, next_token_embed], dim=0)
+
+                if active_cg:
+                    cur_pos = prefill_len + i
+                    self._t3_cg_embed_buf.copy_(next_token_embed)
+                    self._t3_cg_cache_pos_buf.fill_(cur_pos)
+                    self._t3_cg_pos_ids_buf.fill_(cur_pos)
+                    if mark_step_fn is not None:
+                        mark_step_fn()
+                    logits_step = compiled_step(
+                        self._t3_cg_embed_buf,
+                        self._t3_cg_cache_pos_buf,
+                        self._t3_cg_pos_ids_buf,
+                    ).clone()
+                else:
+                    out = t3.tfmr(
+                        inputs_embeds=next_token_embed,
+                        past_key_values=past,
+                        use_cache=True,
+                        output_attentions=False,
+                        output_hidden_states=False,
+                        return_dict=True,
+                    )
+                    past = out.past_key_values
+                    logits_step = t3.speech_head(out.last_hidden_state[:, -1, :])
+
+        return torch.cat(predicted, dim=1) if predicted else torch.empty((1, 0), dtype=torch.long, device=device)
 
     def synthesize(
         self,
@@ -553,84 +974,116 @@ class ChatterboxAudioSealBackend:
                     else _cast_t3_cond_for_dtype(conds.t3, self.device, torch.float32, torch)
                 )
 
-                hook_snap = _snapshot_t3_hooks(self.model)
+                def _execute_t3(backend_name: str, cond_in: Any) -> Tuple[Any, str]:
+                    if backend_name == "cudagraphs":
+                        try:
+                            toks = self._run_t3_fast(
+                                t3=self.model.t3,
+                                t3_cond_in=cond_in,
+                                text_tokens=text_tokens,
+                                max_new_tokens=max_new_tokens,
+                                cfg_weight=float(cfg_weight),
+                                temperature=0.8,
+                                repetition_penalty=2.0,
+                                min_p=0.05,
+                                top_p=1.0,
+                                use_cudagraphs=True,
+                                norm_text_len=len(norm_text),
+                            )
+                            return toks, "cudagraphs"
+                        except Exception as cg_err:
+                            logger.warning(
+                                f"[VoiceCloneEngine] T3 cudagraphs error ({cg_err}); disabling cudagraphs and falling back to sdpa."
+                            )
+                            self._cudagraphs_failed = True
+                            self._reset_t3_cudagraph_state()
+                            self.active_t3_backend = "sdpa"
+                            backend_name = "sdpa"
+
+                    if backend_name == "sdpa":
+                        try:
+                            toks = self._run_t3_fast(
+                                t3=self.model.t3,
+                                t3_cond_in=cond_in,
+                                text_tokens=text_tokens,
+                                max_new_tokens=max_new_tokens,
+                                cfg_weight=float(cfg_weight),
+                                temperature=0.8,
+                                repetition_penalty=2.0,
+                                min_p=0.05,
+                                top_p=1.0,
+                                use_cudagraphs=False,
+                                norm_text_len=len(norm_text),
+                            )
+                            return toks, "sdpa"
+                        except Exception as sdpa_err:
+                            logger.warning(
+                                f"[VoiceCloneEngine] T3 sdpa fast loop error ({sdpa_err}); falling back to legacy t3.inference."
+                            )
+                            backend_name = "legacy"
+
+                    h_snap = _snapshot_t3_hooks(self.model)
+                    try:
+                        toks = self.model.t3.inference(
+                            t3_cond=cond_in,
+                            text_tokens=text_tokens,
+                            max_new_tokens=max_new_tokens,
+                            temperature=0.8,
+                            cfg_weight=float(cfg_weight),
+                            repetition_penalty=2.0,
+                            min_p=0.05,
+                            top_p=1.0,
+                        )
+                    finally:
+                        _cleanup_t3_hooks(h_snap)
+                    return toks, "legacy"
+
+                target_t3_backend = self._resolve_t3_backend(self.device == "cuda", torch)
+                used_t3_backend = target_t3_backend
                 t_t3_0 = time.monotonic()
-                try:
-                    with torch.inference_mode():
-                        if use_bf16_weights:
-                            try:
-                                speech_tokens = self.model.t3.inference(
-                                    t3_cond=t3_cond_in,
-                                    text_tokens=text_tokens,
-                                    max_new_tokens=max_new_tokens,
-                                    temperature=0.8,
-                                    cfg_weight=float(cfg_weight),
-                                    repetition_penalty=2.0,
-                                    min_p=0.05,
-                                    top_p=1.0,
-                                )
-                            except Exception as t3_err:
-                                logger.warning(
-                                    f"[VoiceCloneEngine] t3 bf16_weights error ({t3_err}); falling back to fp32."
-                                )
-                                _cleanup_t3_hooks(hook_snap)
-                                self.model.t3.to(dtype=torch.float32)
-                                self.active_precision = "fp32"
-                                use_bf16_weights = False
-                                t3_cond_fp32 = _cast_t3_cond_for_dtype(conds.t3, self.device, torch.float32, torch)
-                                hook_snap = _snapshot_t3_hooks(self.model)
-                                speech_tokens = self.model.t3.inference(
-                                    t3_cond=t3_cond_fp32,
-                                    text_tokens=text_tokens,
-                                    max_new_tokens=max_new_tokens,
-                                    temperature=0.8,
-                                    cfg_weight=float(cfg_weight),
-                                    repetition_penalty=2.0,
-                                    min_p=0.05,
-                                    top_p=1.0,
-                                )
-                        else:
-                            with amp_ctx:
-                                speech_tokens = self.model.t3.inference(
-                                    t3_cond=t3_cond_in,
-                                    text_tokens=text_tokens,
-                                    max_new_tokens=max_new_tokens,
-                                    temperature=0.8,
-                                    cfg_weight=float(cfg_weight),
-                                    repetition_penalty=2.0,
-                                    min_p=0.05,
-                                    top_p=1.0,
-                                )
-                finally:
-                    _cleanup_t3_hooks(hook_snap)
+                with torch.inference_mode():
+                    if use_bf16_weights:
+                        try:
+                            speech_tokens, used_t3_backend = _execute_t3(target_t3_backend, t3_cond_in)
+                        except Exception as t3_err:
+                            logger.warning(
+                                f"[VoiceCloneEngine] t3 bf16_weights error ({t3_err}); falling back to fp32."
+                            )
+                            self._reset_t3_cudagraph_state()
+                            self.model.t3.to(dtype=torch.float32)
+                            self.active_precision = "fp32"
+                            use_bf16_weights = False
+                            t3_cond_fp32 = _cast_t3_cond_for_dtype(conds.t3, self.device, torch.float32, torch)
+                            speech_tokens, used_t3_backend = _execute_t3(target_t3_backend, t3_cond_fp32)
+                    else:
+                        with amp_ctx:
+                            speech_tokens, used_t3_backend = _execute_t3(target_t3_backend, t3_cond_in)
                 t_t3_1 = time.monotonic()
 
                 num_tokens = int(speech_tokens.shape[-1]) if hasattr(speech_tokens, "shape") else 0
                 speech_tokens = drop_invalid_tokens(speech_tokens[0]).to(self.device)
+
+                s3_kwargs: Dict[str, Any] = {
+                    "speech_tokens": speech_tokens,
+                    "ref_dict": conds.gen,
+                }
+                if _s3gen_accepts_n_cfm_timesteps(self.model.s3gen):
+                    s3_kwargs["n_cfm_timesteps"] = self.s3gen_steps
 
                 t_s3_0 = time.monotonic()
                 with torch.inference_mode():
                     if use_bf16_autocast and not self._s3gen_bf16_disabled:
                         try:
                             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                                wav_tensor, _ = self.model.s3gen.inference(
-                                    speech_tokens=speech_tokens,
-                                    ref_dict=conds.gen,
-                                )
+                                wav_tensor, _ = self.model.s3gen.inference(**s3_kwargs)
                         except Exception as s3_err:
                             logger.warning(
                                 f"[VoiceCloneEngine] s3gen bf16_autocast error ({s3_err}); disabling bf16 for s3gen and retrying in FP32."
                             )
                             self._s3gen_bf16_disabled = True
-                            wav_tensor, _ = self.model.s3gen.inference(
-                                speech_tokens=speech_tokens,
-                                ref_dict=conds.gen,
-                            )
+                            wav_tensor, _ = self.model.s3gen.inference(**s3_kwargs)
                     else:
-                        wav_tensor, _ = self.model.s3gen.inference(
-                            speech_tokens=speech_tokens,
-                            ref_dict=conds.gen,
-                        )
+                        wav_tensor, _ = self.model.s3gen.inference(**s3_kwargs)
                 t_s3_1 = time.monotonic()
 
                 sr = int(getattr(self.model, "sr", TARGET_SR))
@@ -655,6 +1108,8 @@ class ChatterboxAudioSealBackend:
                     "tokens": num_tokens,
                     "it_s": round(it_s, 2),
                     "prec": self.active_precision,
+                    "t3_be": used_t3_backend,
+                    "s3_steps": self.s3gen_steps,
                     "wm_dev": self.watermarker_device,
                 }
                 logger.info(
@@ -704,8 +1159,9 @@ class ChatterboxAudioSealBackend:
         except Exception as e:
             oom_cls = getattr(torch.cuda, "OutOfMemoryError", None)
             if self.device == "cuda" and oom_cls is not None and isinstance(e, oom_cls):
-                logger.warning("[VoiceCloneEngine] CUDA OOM detected; clearing cond cache and calling empty_cache().")
+                logger.warning("[VoiceCloneEngine] CUDA OOM detected; clearing cond/cudagraph cache and calling empty_cache().")
                 self._cond_cache.clear()
+                self._reset_t3_cudagraph_state()
                 try:
                     torch.cuda.empty_cache()
                 except Exception:
@@ -734,6 +1190,10 @@ class ChatterboxAudioSealBackend:
             "watermarker_loaded": self.watermarker_loaded,
             "watermarker_device": self.watermarker_device,
             "precision": self.active_precision,
+            "t3_backend": self.active_t3_backend,
+            "t3_backend_mode": self.t3_backend_mode,
+            "s3gen_steps": self.s3gen_steps,
+            "cudagraphs_compiled": self._t3_compiled_step is not None,
             "cond_cache_size": len(self._cond_cache),
             "vram_allocated_mb": vram_alloc_mb,
             "vram_reserved_mb": vram_resv_mb,
@@ -904,22 +1364,64 @@ def create_app(
         presented = _extract_bearer_token(request)
         if not presented or not hmac.compare_digest(presented, resolved_secret):
             return web.json_response({"error": "Unauthorized"}, status=401)
-        if not hasattr(engine, "set_precision"):
+        has_tuning = hasattr(engine, "set_tuning")
+        if not has_tuning and not hasattr(engine, "set_precision"):
             return web.json_response({"error": "Precision switching not supported"}, status=501)
         try:
             payload = await request.json()
         except Exception:
             return web.json_response({"error": "Invalid JSON body"}, status=400)
-        mode = str(payload.get("precision") or "").strip().lower()
-        if mode not in ALLOWED_PRECISION_MODES:
-            return web.json_response({"error": f"Invalid precision: {mode}"}, status=400)
+        if not isinstance(payload, dict):
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
+
+        raw_prec = payload.get("precision")
+        raw_t3 = payload.get("t3_backend")
+        raw_steps = payload.get("s3gen_steps")
+
+        prec_val: Optional[str] = None
+        if raw_prec is not None:
+            prec_val = str(raw_prec).strip().lower()
+            if prec_val not in ALLOWED_PRECISION_MODES:
+                return web.json_response({"error": f"Invalid precision: {prec_val}"}, status=400)
+
+        t3_val: Optional[str] = None
+        if raw_t3 is not None:
+            t3_val = str(raw_t3).strip().lower()
+            if t3_val not in ALLOWED_T3_BACKENDS:
+                return web.json_response({"error": f"Invalid t3_backend: {t3_val}"}, status=400)
+
+        steps_val: Optional[int] = None
+        if raw_steps is not None:
+            try:
+                steps_val = _clamp_s3gen_steps(raw_steps)
+            except ValueError as e:
+                return web.json_response({"error": str(e)}, status=400)
+
+        if prec_val is None and t3_val is None and steps_val is None:
+            return web.json_response(
+                {"error": "Specify at least one of precision, t3_backend, s3gen_steps"},
+                status=400,
+            )
+
         async with sem:
             try:
-                st = await asyncio.get_running_loop().run_in_executor(None, engine.set_precision, mode)
+                if has_tuning:
+                    st = await asyncio.get_running_loop().run_in_executor(
+                        None,
+                        lambda: engine.set_tuning(
+                            precision=prec_val,
+                            t3_backend=t3_val,
+                            s3gen_steps=steps_val,
+                        ),
+                    )
+                else:
+                    if prec_val is None:
+                        return web.json_response({"error": "Tuning options not supported"}, status=501)
+                    st = await asyncio.get_running_loop().run_in_executor(None, engine.set_precision, prec_val)
             except ValueError as e:
                 return web.json_response({"error": str(e)}, status=400)
             except Exception as e:
-                logger.exception(f"Precision switch failed: {e}")
+                logger.exception(f"Precision/tuning switch failed: {e}")
                 return web.json_response({"error": "Precision switch failed"}, status=500)
         return web.json_response({"success": True, **st})
 
