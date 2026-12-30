@@ -23,12 +23,12 @@ class TestPhase1And3a(unittest.TestCase):
         self.assertIn("NVIDIA_VISIBLE_DEVICES=all", df)
         self.assertIn("NVIDIA_DRIVER_CAPABILITIES=compute,utility", df)
         self.assertIn("VOICE_CLONE_REQUIRE_CUDA=1", df)
-        self.assertIn("VOICE_CLONE_IMAGE_TAG=cu124-v1.0.4", df)
+        self.assertIn("ARG VOICE_CLONE_IMAGE_TAG=cu124-v1.0.5", df)
         self.assertNotIn("TORCH_COMPILE_DISABLE=1", df)
         self.assertNotIn("curl -sf", df)
 
         dc = (root / "docker-compose.yml").read_text(encoding="utf-8")
-        self.assertIn("image: ${VOICE_CLONE_IMAGE:-madpiero/ttsbot-voice-clone:cu124-v1.0.4}", dc)
+        self.assertIn("image: ${VOICE_CLONE_IMAGE:-madpiero/ttsbot-voice-clone:cu124-v1.0.5}", dc)
         self.assertIn("VOICE_CLONE_PRECISION=${VOICE_CLONE_PRECISION:-auto}", dc)
         self.assertIn("VOICE_CLONE_T3_BACKEND=${VOICE_CLONE_T3_BACKEND:-legacy}", dc)
         self.assertIn("VOICE_CLONE_S3GEN_STEPS=${VOICE_CLONE_S3GEN_STEPS:-6}", dc)
@@ -41,7 +41,7 @@ class TestPhase1And3a(unittest.TestCase):
         self.assertIn("chown -R 10001:10001 /var/cache/huggingface", dc)
 
         dc_cpu = (root / "docker-compose.cpu.yml").read_text(encoding="utf-8")
-        self.assertIn("image: ${VOICE_CLONE_IMAGE:-madpiero/ttsbot-voice-clone:cu124-v1.0.4}", dc_cpu)
+        self.assertIn("image: ${VOICE_CLONE_IMAGE:-madpiero/ttsbot-voice-clone:cu124-v1.0.5}", dc_cpu)
         self.assertIn("VOICE_CLONE_REQUIRE_CUDA=0", dc_cpu)
         self.assertIn("VOICE_CLONE_T3_BACKEND=${VOICE_CLONE_T3_BACKEND:-legacy}", dc_cpu)
         self.assertIn("VOICE_CLONE_S3GEN_STEPS=${VOICE_CLONE_S3GEN_STEPS:-6}", dc_cpu)
@@ -261,15 +261,17 @@ class TestVoiceCloneEngineTuning(unittest.IsolatedAsyncioTestCase):
         self.assertIn("text_tok=14", hdr)
         self.assertIn("dur=1.85s", hdr)
 
-        # P0 安全化: auto / legacy は常に legacy を返す
+        # P0 安全化 + v1.0.5 エイリアス解決: auto / legacy は常に legacy を返す
         fake_torch = type("_T", (), {"compile": staticmethod(lambda fn, **kw: fn)})
         real_eng = mod.ChatterboxAudioSealBackend(require_cuda=False)
         self.assertEqual(real_eng._resolve_t3_backend(True, fake_torch, mode_override="auto"), "legacy")
         self.assertEqual(real_eng._resolve_t3_backend(False, fake_torch, mode_override="auto"), "legacy")
         self.assertEqual(real_eng._resolve_t3_backend(True, fake_torch, mode_override="legacy"), "legacy")
-        self.assertEqual(real_eng._resolve_t3_backend(True, fake_torch, mode_override="sdpa"), "sdpa")
-        self.assertEqual(real_eng._resolve_t3_backend(True, fake_torch, mode_override="cudagraphs"), "cudagraphs")
-        self.assertEqual(real_eng._resolve_t3_backend(False, fake_torch, mode_override="cudagraphs"), "sdpa")
+        self.assertEqual(real_eng._resolve_t3_backend(True, fake_torch, mode_override="sdpa"), "fast_eager")
+        self.assertEqual(real_eng._resolve_t3_backend(True, fake_torch, mode_override="fast_eager"), "fast_eager")
+        self.assertEqual(real_eng._resolve_t3_backend(True, fake_torch, mode_override="cudagraph"), "cudagraph")
+        self.assertEqual(real_eng._resolve_t3_backend(True, fake_torch, mode_override="cudagraphs"), "cudagraph")
+        self.assertEqual(real_eng._resolve_t3_backend(False, fake_torch, mode_override="cudagraph"), "fast_eager")
         self.assertEqual(real_eng.t3_backend_mode, "legacy")
         self.assertEqual(real_eng.active_t3_backend, "legacy")
 
@@ -307,7 +309,7 @@ class TestVoiceCloneEngineTuning(unittest.IsolatedAsyncioTestCase):
                     "vram_allocated_mb": 0.0,
                     "vram_reserved_mb": 0.0,
                     "offloaded_to_cpu": False,
-                    "image_tag": "cu124-v1.0.4",
+                    "image_tag": "cu124-v1.0.5",
                     "load_error": None,
                 }
 
@@ -319,8 +321,8 @@ class TestVoiceCloneEngineTuning(unittest.IsolatedAsyncioTestCase):
                     "transformers_info": {"transformers_version": "5.2.0"},
                 }
 
-            def bench_step(self, steps=30, prefill_len=180, t3_backend="sdpa", use_static_cache=False):
-                return {"t3_backend": t3_backend, "steps": steps, "prefill_len": prefill_len, "use_static_cache": use_static_cache}
+            def bench_step(self, steps=30, prefill_len=180, t3_backend="sdpa", use_static_cache=False, verify_parity=True):
+                return {"t3_backend": t3_backend, "steps": steps, "prefill_len": prefill_len, "use_static_cache": use_static_cache, "verify_parity": verify_parity}
 
             def set_tuning(self, precision=None, t3_backend=None, s3gen_steps=None):
                 if precision is not None:
@@ -532,6 +534,7 @@ class TestVoiceCloneEngineTuning(unittest.IsolatedAsyncioTestCase):
         fake_torch_mod.long = _FakeTorch.long
         fake_torch_mod.cuda = _FakeTorch.cuda
         fake_torch_mod.inference_mode = _FakeTorch.inference_mode
+        fake_torch_mod.no_grad = _FakeTorch.inference_mode
         fake_torch_mod.cat = _FakeTorch.cat
         fake_torch_mod.is_tensor = _FakeTorch.is_tensor
         fake_torch_nn = types.ModuleType("torch.nn")
@@ -560,6 +563,101 @@ class TestVoiceCloneEngineTuning(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(captured.get("n_cfm_timesteps"), 5)
         self.assertEqual(eng.last_timing.get("s3_steps"), 5)
         self.assertEqual(eng.last_timing.get("t3_be"), "legacy")
+
+
+    def test_lightweight_alignment_guard_behavior(self):
+        import numpy as np
+
+        mod = self._load_server_module()
+
+        class _Arr:
+            def __init__(self, a):
+                self._a = np.asarray(a, dtype=np.float32)
+
+            @property
+            def shape(self):
+                return self._a.shape
+
+            @property
+            def ndim(self):
+                return self._a.ndim
+
+            def dim(self):
+                return self._a.ndim
+
+            def unsqueeze(self, d):
+                return _Arr(np.expand_dims(self._a, axis=d))
+
+            def detach(self):
+                return self
+
+            def to(self, *args, **kwargs):
+                return self
+
+            def clone(self):
+                return _Arr(self._a.copy())
+
+            def argmax(self):
+                return _Arr(np.array(int(np.argmax(self._a))))
+
+            def max(self, dim=None):
+                if dim is None:
+                    return _Arr(np.array(float(np.max(self._a))))
+                res = _Arr(np.max(self._a, axis=dim))
+                return type("_MV", (), {"values": res})()
+
+            def sum(self, dim=None):
+                return _Arr(np.sum(self._a, axis=dim))
+
+            def item(self):
+                return float(self._a.reshape(-1)[0])
+
+            def new_full(self, shape, val):
+                return _Arr(np.full(shape, val, dtype=np.float32))
+
+            def __getitem__(self, idx):
+                return _Arr(self._a[idx])
+
+            def __setitem__(self, idx, val):
+                self._a[idx] = val._a if isinstance(val, _Arr) else val
+
+        class _MiniTorch:
+            float32 = np.float32
+
+            @staticmethod
+            def zeros(shape, dtype=None):
+                return _Arr(np.zeros(shape, dtype=np.float32))
+
+            @staticmethod
+            def cat(items, dim=0):
+                return _Arr(np.concatenate([x._a for x in items], axis=dim))
+
+        eos_idx = 2
+        # 1. テキスト途中 (pos=1 / S=8) では早切れ抑制が効く
+        g1 = mod._LightweightAlignmentGuard((10, 18), eos_idx=eos_idx, torch_mod=_MiniTorch)
+        a_mid = _Arr([[0.0, 0.9, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0]])
+        logits = _Arr([[1.0, 2.0, 5.0, 0.0]])
+        out1 = g1.step(logits, a_mid, next_token=10)
+        self.assertLess(float(out1._a[0, eos_idx]), -1000.0)
+
+        # 2. 2x 連続トークン反復時は強制 EOS
+        g2 = mod._LightweightAlignmentGuard((10, 18), eos_idx=eos_idx, torch_mod=_MiniTorch)
+        out_r = None
+        for tok in (10, 11, 11):
+            out_r = g2.step(_Arr([[0.0, 0.0, 0.0, 1.0]]), _Arr([[0.8, 0.2, 0, 0, 0, 0, 0, 0]]), next_token=tok)
+        self.assertGreater(float(out_r._a[0, eos_idx]), 1000.0)
+        self.assertIn("tok_rep=True", g2.last_reason)
+
+        # 3. 末尾滞在 (long_tail) 時は強制 EOS (S=6, pos>=3 で complete → 以降 5 フレーム超滞在)
+        g3 = mod._LightweightAlignmentGuard((10, 16), eos_idx=eos_idx, torch_mod=_MiniTorch)
+        out_lt = None
+        for step_i in range(10):
+            row = [0.0] * 6
+            pos = min(5, step_i)
+            row[pos] = 1.0
+            out_lt = g3.step(_Arr([[0.0, 0.0, 0.0, 1.0]]), _Arr([row]), next_token=20 + step_i)
+        self.assertGreater(float(out_lt._a[0, eos_idx]), 1000.0)
+        self.assertIn("long_tail=True", g3.last_reason)
 
 
 if __name__ == "__main__":

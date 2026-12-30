@@ -9167,7 +9167,7 @@ class WebServer:
                     "cuda_version": "12.4",
                     "cuda_variant": "cu124",
                     "version": "1.0.0",
-                    "image": "madpiero/ttsbot-voice-clone:cu124-v1.0.4",
+                    "image": "madpiero/ttsbot-voice-clone:cu124-v1.0.5",
                     "source_dir": "worker/voice_clone_engine",
                     "watermarker": "audioseal",
                     "excluded_packages": ["pykakasi", "spacy-pkuseg"],

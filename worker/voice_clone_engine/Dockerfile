@@ -6,7 +6,6 @@ ENV DEBIAN_FRONTEND=noninteractive \
     NVIDIA_VISIBLE_DEVICES=all \
     NVIDIA_DRIVER_CAPABILITIES=compute,utility \
     VOICE_CLONE_REQUIRE_CUDA=1 \
-    VOICE_CLONE_IMAGE_TAG=cu124-v1.0.4 \
     HF_HOME=/var/cache/huggingface
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -31,6 +30,9 @@ RUN python3 -m pip install --upgrade pip \
 
 COPY server.py /app/server.py
 RUN chown -R vcengine:vcengine /app
+
+ARG VOICE_CLONE_IMAGE_TAG=cu124-v1.0.5
+ENV VOICE_CLONE_IMAGE_TAG=${VOICE_CLONE_IMAGE_TAG}
 
 USER vcengine
 EXPOSE 50041
