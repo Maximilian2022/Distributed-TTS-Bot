@@ -6,9 +6,9 @@
 - 全出力へ AudioSeal 電子透かしを強制付与 (GPU 優先 / CPU フォールバック, `TORCH_COMPILE_DISABLE=1`)。
 - 参照音声はメモリまたは `/dev/shm` 一時ファイルのみで処理し、終了時に必ず削除する。
 - 参照話者特徴 (`conds`) を SHA-256 キーでメモリ LRU キャッシュし、`offload_to_cpu` 時に完全クリアする。
-- 高速 T3 デコードループ (`SDPA` + `StaticCache` + `torch.compile(backend="cudagraphs")`) と S3Gen `n_cfm_timesteps` 調整に対応。
-- Ampere 以降 GPU では TF32 + `bf16_weights` + `cudagraphs` を自動有効化 (Pascal 等 / CPU は SDPA / FP32)。
-- `legacy` バックエンド利用時は `AlignmentStreamAnalyzer` の forward hook 無限蓄積リークを推論ごとに除去する。
+- 既定は安全な `legacy` (`AlignmentStreamAnalyzer` 有効・forward hook リーク毎推論除去) + S3Gen `n_cfm_timesteps=6`。
+- `sdpa` / `cudagraphs` は明示指定時のみ有効（`auto` も暫定 `legacy` を返し暴走を防止）。
+- 認証付き `GET /v1/diagnostics` と `POST /v1/bench_step` (teacher forcing + CUDA Event) を提供。
 - Bearer 共有シークレット未設定時はフェイルクローズ (503)。
 - `Semaphore(1)` + 待機上限超過時の即時 HTTP 429 で HA 両ノード競合を防御。
 """
@@ -26,6 +26,7 @@ import inspect
 import io
 import logging
 import os
+import re
 import subprocess
 import tempfile
 import time
@@ -148,10 +149,27 @@ def _compute_max_new_tokens(text: str) -> int:
     return min(1000, max(160, n * 22 + 80))
 
 
+_RE_ABS_PATH = re.compile(r"(?:/[A-Za-z0-9._-]+){2,}")
+
+
+def _sanitize_error_msg(err: Any, max_len: int = 200) -> str:
+    """例外文字列から改行・絶対パスを簡易除去し、先頭 max_len 文字に切り詰める。"""
+    s = str(err or "").replace("\r", " ").replace("\n", " ").strip()
+    s = _RE_ABS_PATH.sub("<path>", s)
+    if len(s) > max_len:
+        s = s[:max_len] + "..."
+    return s
+
+
 def _format_timing_header(timing: Dict[str, Any]) -> str:
     if not timing:
         return ""
     cond_flag = "hit" if timing.get("cond_hit") else "miss"
+    extra = ""
+    if timing.get("text_tok") is not None:
+        extra += f" text_tok={timing.get('text_tok')}"
+    if timing.get("audio_dur") is not None:
+        extra += f" dur={timing.get('audio_dur'):.2f}s"
     return (
         f"cond={timing.get('cond_ms', 0)}ms({cond_flag}) "
         f"t3={timing.get('t3_ms', 0)}ms({timing.get('tokens', 0)}tok,{timing.get('it_s', 0.0):.1f}it/s) "
@@ -161,6 +179,7 @@ def _format_timing_header(timing: Dict[str, Any]) -> str:
         f"prec={timing.get('prec', 'fp32')} "
         f"t3_be={timing.get('t3_be', 'legacy')} "
         f"s3_steps={timing.get('s3_steps', DEFAULT_S3GEN_STEPS)}"
+        f"{extra}"
     )
 
 
@@ -289,10 +308,11 @@ class ChatterboxAudioSealBackend:
         self.cpu_threads: int = max(1, int(os.getenv("VOICE_CLONE_CPU_THREADS", "4") or 4))
         self.precision_mode: str = str(os.getenv("VOICE_CLONE_PRECISION", "auto") or "auto").strip().lower()
         self.active_precision: str = "fp32"
-        self.t3_backend_mode: str = str(os.getenv("VOICE_CLONE_T3_BACKEND", "auto") or "auto").strip().lower()
+        self.t3_backend_mode: str = str(os.getenv("VOICE_CLONE_T3_BACKEND", "legacy") or "legacy").strip().lower()
         if self.t3_backend_mode not in ALLOWED_T3_BACKENDS:
-            self.t3_backend_mode = "auto"
-        self.active_t3_backend: str = "sdpa"
+            self.t3_backend_mode = "legacy"
+        self.active_t3_backend: str = "legacy"
+        self.last_t3_fallback: Optional[Dict[str, Any]] = None
         self.s3gen_steps: int = _resolve_initial_s3gen_steps()
         self._cond_cache: "OrderedDict[Tuple[str, float], Any]" = OrderedDict()
         self.last_timing: Dict[str, Any] = {}
@@ -316,23 +336,16 @@ class ChatterboxAudioSealBackend:
 
     def _resolve_t3_backend(self, cuda_ok: bool, torch_mod: Any, mode_override: Optional[str] = None) -> str:
         mode = str(mode_override if mode_override is not None else self.t3_backend_mode).strip().lower()
-        if mode == "legacy":
+        # P0 安全化: auto は暫定的に legacy を返す (AlignmentStreamAnalyzer なしの暴走経路を回避)
+        if mode in ("auto", "legacy"):
             return "legacy"
-        if mode == "sdpa" or not cuda_ok:
-            return "sdpa"
-        if self._cudagraphs_failed:
-            return "sdpa"
-        if not hasattr(torch_mod, "compile"):
+        if mode == "sdpa":
             return "sdpa"
         if mode == "cudagraphs":
+            if not cuda_ok or self._cudagraphs_failed or not hasattr(torch_mod, "compile"):
+                return "sdpa"
             return "cudagraphs"
-        # mode == "auto": Ampere (sm_80+) 以降で cudagraphs を自動有効化
-        try:
-            major, _minor = torch_mod.cuda.get_device_capability()
-        except Exception as e:
-            logger.debug(f"[VoiceCloneEngine] cudagraphs capability probe fallback to sdpa: {e}")
-            return "sdpa"
-        return "cudagraphs" if major >= 8 else "sdpa"
+        return "legacy"
 
     def _resolve_precision(self, cuda_ok: bool, torch_mod: Any, mode_override: Optional[str] = None) -> str:
         mode = str(mode_override if mode_override is not None else self.precision_mode).strip().lower()
@@ -912,7 +925,9 @@ class ChatterboxAudioSealBackend:
                     past = out.past_key_values
                     logits_step = t3.speech_head(out.last_hidden_state[:, -1, :])
 
-        return torch.cat(predicted, dim=1) if predicted else torch.empty((1, 0), dtype=torch.long, device=device)
+        return (
+            torch.cat(predicted, dim=1) if predicted else torch.empty((1, 0), dtype=torch.long, device=device)
+        ), ("cudagraphs" if active_cg else "sdpa")
 
     def synthesize(
         self,
@@ -977,7 +992,7 @@ class ChatterboxAudioSealBackend:
                 def _execute_t3(backend_name: str, cond_in: Any) -> Tuple[Any, str]:
                     if backend_name == "cudagraphs":
                         try:
-                            toks = self._run_t3_fast(
+                            toks, actual_be = self._run_t3_fast(
                                 t3=self.model.t3,
                                 t3_cond_in=cond_in,
                                 text_tokens=text_tokens,
@@ -990,11 +1005,18 @@ class ChatterboxAudioSealBackend:
                                 use_cudagraphs=True,
                                 norm_text_len=len(norm_text),
                             )
-                            return toks, "cudagraphs"
+                            return toks, actual_be
                         except Exception as cg_err:
-                            logger.warning(
-                                f"[VoiceCloneEngine] T3 cudagraphs error ({cg_err}); disabling cudagraphs and falling back to sdpa."
+                            logger.exception(
+                                "[VoiceCloneEngine] T3 cudagraphs error; disabling cudagraphs and falling back to sdpa."
                             )
+                            self.last_t3_fallback = {
+                                "from": "cudagraphs",
+                                "to": "sdpa",
+                                "err_type": type(cg_err).__name__,
+                                "msg": _sanitize_error_msg(cg_err),
+                                "ts": round(time.time(), 1),
+                            }
                             self._cudagraphs_failed = True
                             self._reset_t3_cudagraph_state()
                             self.active_t3_backend = "sdpa"
@@ -1002,7 +1024,7 @@ class ChatterboxAudioSealBackend:
 
                     if backend_name == "sdpa":
                         try:
-                            toks = self._run_t3_fast(
+                            toks, actual_be = self._run_t3_fast(
                                 t3=self.model.t3,
                                 t3_cond_in=cond_in,
                                 text_tokens=text_tokens,
@@ -1015,11 +1037,18 @@ class ChatterboxAudioSealBackend:
                                 use_cudagraphs=False,
                                 norm_text_len=len(norm_text),
                             )
-                            return toks, "sdpa"
+                            return toks, actual_be
                         except Exception as sdpa_err:
-                            logger.warning(
-                                f"[VoiceCloneEngine] T3 sdpa fast loop error ({sdpa_err}); falling back to legacy t3.inference."
+                            logger.exception(
+                                "[VoiceCloneEngine] T3 sdpa fast loop error; falling back to legacy t3.inference."
                             )
+                            self.last_t3_fallback = {
+                                "from": "sdpa",
+                                "to": "legacy",
+                                "err_type": type(sdpa_err).__name__,
+                                "msg": _sanitize_error_msg(sdpa_err),
+                                "ts": round(time.time(), 1),
+                            }
                             backend_name = "legacy"
 
                     h_snap = _snapshot_t3_hooks(self.model)
@@ -1097,6 +1126,8 @@ class ChatterboxAudioSealBackend:
 
                 t3_ms = int((t_t3_1 - t_t3_0) * 1000)
                 it_s = (num_tokens / max(1e-4, (t_t3_1 - t_t3_0))) if num_tokens > 0 else 0.0
+                audio_dur = round(float(np.asarray(marked).size) / float(max(1, sr)), 2)
+                text_tok_len = int(text_tokens.shape[-1]) if hasattr(text_tokens, "shape") else 0
                 self.last_timing = {
                     "cond_ms": int((t_cond - t_start) * 1000),
                     "cond_hit": cond_hit,
@@ -1106,6 +1137,8 @@ class ChatterboxAudioSealBackend:
                     "post_ms": int((t_end - t_wm_1) * 1000),
                     "total_ms": int((t_end - t_start) * 1000),
                     "tokens": num_tokens,
+                    "text_tok": text_tok_len,
+                    "audio_dur": audio_dur,
                     "it_s": round(it_s, 2),
                     "prec": self.active_precision,
                     "t3_be": used_t3_backend,
@@ -1194,12 +1227,257 @@ class ChatterboxAudioSealBackend:
             "t3_backend_mode": self.t3_backend_mode,
             "s3gen_steps": self.s3gen_steps,
             "cudagraphs_compiled": self._t3_compiled_step is not None,
+            "has_t3_fallback": self.last_t3_fallback is not None,
             "cond_cache_size": len(self._cond_cache),
             "vram_allocated_mb": vram_alloc_mb,
             "vram_reserved_mb": vram_resv_mb,
             "offloaded_to_cpu": self.offloaded_to_cpu,
             "image_tag": self.image_tag,
             "load_error": self._load_error,
+        }
+
+    def diagnostics(self) -> dict:
+        """認証付き診断情報 (last_t3_fallback / last_timing / transformers・AttentionInterface 仕様)。"""
+        tf_info: Dict[str, Any] = {}
+        try:
+            import transformers
+
+            tf_info["transformers_version"] = getattr(transformers, "__version__", "")
+        except Exception as e:
+            tf_info["transformers_version"] = f"error:{type(e).__name__}"
+        try:
+            import torch
+
+            tf_info["torch_version"] = getattr(torch, "__version__", "")
+        except Exception as e:
+            tf_info["torch_version"] = f"error:{type(e).__name__}"
+        try:
+            from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+            tf_info["has_attention_interface"] = True
+            tf_info["attention_interface_keys"] = sorted(list(ALL_ATTENTION_FUNCTIONS.keys()))
+        except Exception as e:
+            tf_info["has_attention_interface"] = False
+            tf_info["attention_interface_error"] = type(e).__name__
+        if self.model is not None:
+            t3 = getattr(self.model, "t3", None)
+            tfmr = getattr(t3, "tfmr", None) if t3 is not None else None
+            layers = getattr(tfmr, "layers", None) if tfmr is not None else None
+            if layers:
+                attn = getattr(layers[0], "self_attn", None)
+                if attn is not None:
+                    tf_info["llama_attn_class"] = type(attn).__name__
+                    try:
+                        tf_info["llama_attn_forward_args"] = list(inspect.signature(attn.forward).parameters.keys())
+                    except Exception:
+                        tf_info["llama_attn_forward_args"] = []
+            cfg = getattr(tfmr, "config", None) if tfmr is not None else None
+            if cfg is not None:
+                tf_info["tfmr_attn_impl"] = getattr(cfg, "_attn_implementation", None)
+                tf_info["tfmr_output_attentions"] = getattr(cfg, "output_attentions", None)
+        return {
+            **self.status(),
+            "last_t3_fallback": self.last_t3_fallback,
+            "last_timing": self.last_timing,
+            "transformers_info": tf_info,
+        }
+
+    def bench_step(
+        self,
+        steps: int = 30,
+        prefill_len: int = 180,
+        t3_backend: str = "sdpa",
+        use_static_cache: bool = False,
+    ) -> dict:
+        """teacher forcing + CUDA Event による純粋な 1 ステップ速度計測 (本番推論状態は finally で復元)。"""
+        clean_steps = max(5, min(100, int(steps or 30)))
+        clean_prefill = max(32, min(400, int(prefill_len or 180)))
+        clean_be = str(t3_backend or "sdpa").strip().lower()
+        if clean_be not in ("sdpa", "legacy"):
+            raise ValueError(f"Unsupported bench t3_backend: {clean_be}")
+        use_static = bool(use_static_cache and clean_be == "sdpa")
+
+        self.ensure_loaded()
+        self._restore_to_cuda_if_offloaded()
+        import torch
+
+        t3 = self.model.t3
+        tfmr = t3.tfmr
+        cfg = tfmr.config
+        orig_out_attn = getattr(cfg, "output_attentions", False)
+        orig_attn_impl = getattr(cfg, "_attn_implementation", "sdpa")
+
+        dim = int(getattr(t3, "dim", getattr(cfg, "hidden_size", 1024)))
+        dtype = torch.bfloat16 if (self.device == "cuda" and self.active_precision == "bf16_weights") else torch.float32
+        cuda_ok = self.device == "cuda"
+        warmup_steps = 3
+        temp_cache = None
+
+        try:
+            if clean_be == "sdpa":
+                _ensure_t3_sdpa(t3)
+                out_attns = False
+            else:
+                if hasattr(cfg, "_attn_implementation"):
+                    cfg._attn_implementation = "eager"
+                if hasattr(tfmr, "set_attn_implementation"):
+                    try:
+                        tfmr.set_attn_implementation("eager")
+                    except Exception:
+                        pass
+                if hasattr(cfg, "output_attentions"):
+                    cfg.output_attentions = True
+                out_attns = True
+
+            dummy_prefill = torch.randn((2, clean_prefill, dim), device=self.device, dtype=dtype)
+            dummy_tok = torch.randn((2, 1, dim), device=self.device, dtype=dtype)
+
+            with torch.no_grad():
+                if use_static:
+                    temp_cache = _build_static_cache(
+                        cfg,
+                        batch_size=2,
+                        max_cache_len=clean_prefill + clean_steps + warmup_steps + 16,
+                        device=self.device,
+                        dtype=dtype,
+                    )
+                    cache_pos = torch.arange(0, clean_prefill, device=self.device, dtype=torch.long)
+                    pos_ids = cache_pos.unsqueeze(0)
+                    if cuda_ok:
+                        torch.cuda.synchronize()
+                    t_p0 = time.perf_counter()
+                    _ = tfmr(
+                        inputs_embeds=dummy_prefill,
+                        past_key_values=temp_cache,
+                        cache_position=cache_pos,
+                        position_ids=pos_ids,
+                        use_cache=True,
+                        output_attentions=out_attns,
+                        output_hidden_states=False,
+                        return_dict=True,
+                    )
+                    if cuda_ok:
+                        torch.cuda.synchronize()
+                    prefill_ms = (time.perf_counter() - t_p0) * 1000.0
+                    past = temp_cache
+                else:
+                    if cuda_ok:
+                        torch.cuda.synchronize()
+                    t_p0 = time.perf_counter()
+                    out = tfmr(
+                        inputs_embeds=dummy_prefill,
+                        past_key_values=None,
+                        use_cache=True,
+                        output_attentions=out_attns,
+                        output_hidden_states=False,
+                        return_dict=True,
+                    )
+                    if cuda_ok:
+                        torch.cuda.synchronize()
+                    prefill_ms = (time.perf_counter() - t_p0) * 1000.0
+                    past = out.past_key_values
+
+                # ウォームアップ
+                for wi in range(warmup_steps):
+                    if use_static:
+                        cp = torch.tensor([clean_prefill + wi], device=self.device, dtype=torch.long)
+                        _ = tfmr(
+                            inputs_embeds=dummy_tok,
+                            past_key_values=past,
+                            cache_position=cp,
+                            position_ids=cp.unsqueeze(0),
+                            use_cache=True,
+                            output_attentions=out_attns,
+                            output_hidden_states=False,
+                            return_dict=True,
+                        )
+                    else:
+                        out = tfmr(
+                            inputs_embeds=dummy_tok,
+                            past_key_values=past,
+                            use_cache=True,
+                            output_attentions=out_attns,
+                            output_hidden_states=False,
+                            return_dict=True,
+                        )
+                        past = out.past_key_values
+                if cuda_ok:
+                    torch.cuda.synchronize()
+
+                # 本計測
+                wall_total_ms = 0.0
+                cuda_total_ms = 0.0
+                if cuda_ok:
+                    ev_start = torch.cuda.Event(enable_timing=True)
+                    ev_end = torch.cuda.Event(enable_timing=True)
+                    ev_start.record()
+                t_w0 = time.perf_counter()
+                for si in range(clean_steps):
+                    if use_static:
+                        cp = torch.tensor([clean_prefill + warmup_steps + si], device=self.device, dtype=torch.long)
+                        out = tfmr(
+                            inputs_embeds=dummy_tok,
+                            past_key_values=past,
+                            cache_position=cp,
+                            position_ids=cp.unsqueeze(0),
+                            use_cache=True,
+                            output_attentions=out_attns,
+                            output_hidden_states=False,
+                            return_dict=True,
+                        )
+                    else:
+                        out = tfmr(
+                            inputs_embeds=dummy_tok,
+                            past_key_values=past,
+                            use_cache=True,
+                            output_attentions=out_attns,
+                            output_hidden_states=False,
+                            return_dict=True,
+                        )
+                        past = out.past_key_values
+                    _ = t3.speech_head(out.last_hidden_state[:, -1, :])
+                if cuda_ok:
+                    ev_end.record()
+                    torch.cuda.synchronize()
+                    cuda_total_ms = float(ev_start.elapsed_time(ev_end))
+                wall_total_ms = (time.perf_counter() - t_w0) * 1000.0
+        finally:
+            if hasattr(cfg, "output_attentions"):
+                cfg.output_attentions = orig_out_attn
+            if hasattr(cfg, "_attn_implementation"):
+                cfg._attn_implementation = orig_attn_impl
+            if hasattr(tfmr, "set_attn_implementation"):
+                try:
+                    tfmr.set_attn_implementation(orig_attn_impl)
+                except Exception:
+                    pass
+            temp_cache = None
+
+        wall_per = wall_total_ms / clean_steps
+        cuda_per = (cuda_total_ms / clean_steps) if cuda_ok else wall_per
+        vram_alloc = round(torch.cuda.memory_allocated() / (1024 * 1024), 1) if cuda_ok else 0.0
+        vram_resv = round(torch.cuda.memory_reserved() / (1024 * 1024), 1) if cuda_ok else 0.0
+        gpu_util = None
+        if cuda_ok and hasattr(torch.cuda, "utilization"):
+            try:
+                gpu_util = torch.cuda.utilization()
+            except Exception:
+                gpu_util = None
+
+        return {
+            "t3_backend": clean_be,
+            "use_static_cache": use_static,
+            "precision": self.active_precision,
+            "steps": clean_steps,
+            "prefill_len": clean_prefill,
+            "prefill_ms": round(prefill_ms, 2),
+            "wall_ms_per_step": round(wall_per, 3),
+            "cuda_ms_per_step": round(cuda_per, 3),
+            "overhead_ms_per_step": round(max(0.0, wall_per - cuda_per), 3),
+            "est_it_s": round(1000.0 / max(1e-3, wall_per), 2),
+            "vram_allocated_mb": vram_alloc,
+            "vram_reserved_mb": vram_resv,
+            "gpu_util_pct": gpu_util,
         }
 
 
@@ -1425,8 +1703,67 @@ def create_app(
                 return web.json_response({"error": "Precision switch failed"}, status=500)
         return web.json_response({"success": True, **st})
 
+    async def handle_diagnostics(request: web.Request) -> web.Response:
+        if not resolved_secret:
+            return web.json_response({"error": "Engine shared secret is not configured"}, status=503)
+        presented = _extract_bearer_token(request)
+        if not presented or not hmac.compare_digest(presented, resolved_secret):
+            return web.json_response({"error": "Unauthorized"}, status=401)
+        if hasattr(engine, "diagnostics"):
+            return web.json_response(engine.diagnostics())
+        st = engine.status() if hasattr(engine, "status") else {}
+        return web.json_response({
+            **st,
+            "last_t3_fallback": getattr(engine, "last_t3_fallback", None),
+            "last_timing": getattr(engine, "last_timing", {}),
+        })
+
+    async def handle_bench_step(request: web.Request) -> web.Response:
+        if not resolved_secret:
+            return web.json_response({"error": "Engine shared secret is not configured"}, status=503)
+        presented = _extract_bearer_token(request)
+        if not presented or not hmac.compare_digest(presented, resolved_secret):
+            return web.json_response({"error": "Unauthorized"}, status=401)
+        if not hasattr(engine, "bench_step"):
+            return web.json_response({"error": "bench_step not supported"}, status=501)
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        if not isinstance(payload, dict):
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
+        try:
+            steps = int(payload.get("steps", 30))
+            prefill_len = int(payload.get("prefill_len", 180))
+            t3_be = str(payload.get("t3_backend", "sdpa") or "sdpa").strip().lower()
+            use_static = bool(payload.get("use_static_cache", False))
+        except (TypeError, ValueError):
+            return web.json_response({"error": "Invalid bench_step parameter"}, status=400)
+        if t3_be not in ("sdpa", "legacy"):
+            return web.json_response({"error": f"Invalid t3_backend: {t3_be}"}, status=400)
+
+        async with sem:
+            try:
+                res = await asyncio.get_running_loop().run_in_executor(
+                    None,
+                    lambda: engine.bench_step(
+                        steps=steps,
+                        prefill_len=prefill_len,
+                        t3_backend=t3_be,
+                        use_static_cache=use_static,
+                    ),
+                )
+            except ValueError as e:
+                return web.json_response({"error": str(e)}, status=400)
+            except Exception as e:
+                logger.exception(f"bench_step failed: {e}")
+                return web.json_response({"error": f"bench_step failed: {_sanitize_error_msg(e)}"}, status=500)
+        return web.json_response({"success": True, **res})
+
     app = web.Application(client_max_size=24 * 1024 * 1024)
     app.router.add_get("/health", handle_health)
+    app.router.add_get("/v1/diagnostics", handle_diagnostics)
+    app.router.add_post("/v1/bench_step", handle_bench_step)
     app.router.add_post("/v1/synthesize", handle_synthesize)
     app.router.add_post("/v1/precision", handle_precision)
 

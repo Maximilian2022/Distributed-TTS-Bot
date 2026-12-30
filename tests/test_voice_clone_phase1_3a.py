@@ -23,14 +23,14 @@ class TestPhase1And3a(unittest.TestCase):
         self.assertIn("NVIDIA_VISIBLE_DEVICES=all", df)
         self.assertIn("NVIDIA_DRIVER_CAPABILITIES=compute,utility", df)
         self.assertIn("VOICE_CLONE_REQUIRE_CUDA=1", df)
-        self.assertIn("VOICE_CLONE_IMAGE_TAG=cu124-v1.0.3", df)
+        self.assertIn("VOICE_CLONE_IMAGE_TAG=cu124-v1.0.4", df)
         self.assertNotIn("TORCH_COMPILE_DISABLE=1", df)
         self.assertNotIn("curl -sf", df)
 
         dc = (root / "docker-compose.yml").read_text(encoding="utf-8")
-        self.assertIn("image: ${VOICE_CLONE_IMAGE:-madpiero/ttsbot-voice-clone:cu124-v1.0.3}", dc)
+        self.assertIn("image: ${VOICE_CLONE_IMAGE:-madpiero/ttsbot-voice-clone:cu124-v1.0.4}", dc)
         self.assertIn("VOICE_CLONE_PRECISION=${VOICE_CLONE_PRECISION:-auto}", dc)
-        self.assertIn("VOICE_CLONE_T3_BACKEND=${VOICE_CLONE_T3_BACKEND:-auto}", dc)
+        self.assertIn("VOICE_CLONE_T3_BACKEND=${VOICE_CLONE_T3_BACKEND:-legacy}", dc)
         self.assertIn("VOICE_CLONE_S3GEN_STEPS=${VOICE_CLONE_S3GEN_STEPS:-6}", dc)
         self.assertNotIn("TORCH_COMPILE_DISABLE=1", dc)
         self.assertNotIn("dockerfile: Dockerfile", dc)
@@ -41,9 +41,9 @@ class TestPhase1And3a(unittest.TestCase):
         self.assertIn("chown -R 10001:10001 /var/cache/huggingface", dc)
 
         dc_cpu = (root / "docker-compose.cpu.yml").read_text(encoding="utf-8")
-        self.assertIn("image: ${VOICE_CLONE_IMAGE:-madpiero/ttsbot-voice-clone:cu124-v1.0.3}", dc_cpu)
+        self.assertIn("image: ${VOICE_CLONE_IMAGE:-madpiero/ttsbot-voice-clone:cu124-v1.0.4}", dc_cpu)
         self.assertIn("VOICE_CLONE_REQUIRE_CUDA=0", dc_cpu)
-        self.assertIn("VOICE_CLONE_T3_BACKEND=${VOICE_CLONE_T3_BACKEND:-sdpa}", dc_cpu)
+        self.assertIn("VOICE_CLONE_T3_BACKEND=${VOICE_CLONE_T3_BACKEND:-legacy}", dc_cpu)
         self.assertIn("VOICE_CLONE_S3GEN_STEPS=${VOICE_CLONE_S3GEN_STEPS:-6}", dc_cpu)
         self.assertNotIn("TORCH_COMPILE_DISABLE=1", dc_cpu)
         self.assertNotIn("driver: nvidia", dc_cpu)
@@ -253,18 +253,41 @@ class TestVoiceCloneEngineTuning(unittest.IsolatedAsyncioTestCase):
             "prec": "bf16_weights",
             "t3_be": "cudagraphs",
             "s3_steps": 6,
+            "text_tok": 14,
+            "audio_dur": 1.85,
         })
         self.assertIn("t3_be=cudagraphs", hdr)
         self.assertIn("s3_steps=6", hdr)
+        self.assertIn("text_tok=14", hdr)
+        self.assertIn("dur=1.85s", hdr)
+
+        # P0 安全化: auto / legacy は常に legacy を返す
+        fake_torch = type("_T", (), {"compile": staticmethod(lambda fn, **kw: fn)})
+        real_eng = mod.ChatterboxAudioSealBackend(require_cuda=False)
+        self.assertEqual(real_eng._resolve_t3_backend(True, fake_torch, mode_override="auto"), "legacy")
+        self.assertEqual(real_eng._resolve_t3_backend(False, fake_torch, mode_override="auto"), "legacy")
+        self.assertEqual(real_eng._resolve_t3_backend(True, fake_torch, mode_override="legacy"), "legacy")
+        self.assertEqual(real_eng._resolve_t3_backend(True, fake_torch, mode_override="sdpa"), "sdpa")
+        self.assertEqual(real_eng._resolve_t3_backend(True, fake_torch, mode_override="cudagraphs"), "cudagraphs")
+        self.assertEqual(real_eng._resolve_t3_backend(False, fake_torch, mode_override="cudagraphs"), "sdpa")
+        self.assertEqual(real_eng.t3_backend_mode, "legacy")
+        self.assertEqual(real_eng.active_t3_backend, "legacy")
 
         class _FakeEngine:
             def __init__(self):
                 self.active_precision = "bf16_weights"
-                self.active_t3_backend = "cudagraphs"
-                self.t3_backend_mode = "auto"
+                self.active_t3_backend = "legacy"
+                self.t3_backend_mode = "legacy"
                 self.s3gen_steps = 6
                 self._t3_compiled_step = None
-                self.last_timing = {}
+                self.last_timing = {"text_tok": 12, "audio_dur": 1.5}
+                self.last_t3_fallback = {
+                    "from": "cudagraphs",
+                    "to": "sdpa",
+                    "err_type": "RuntimeError",
+                    "msg": "sensitive-detail-check",
+                    "ts": 1.0,
+                }
 
             def status(self):
                 return {
@@ -279,20 +302,32 @@ class TestVoiceCloneEngineTuning(unittest.IsolatedAsyncioTestCase):
                     "t3_backend_mode": self.t3_backend_mode,
                     "s3gen_steps": self.s3gen_steps,
                     "cudagraphs_compiled": self._t3_compiled_step is not None,
+                    "has_t3_fallback": self.last_t3_fallback is not None,
                     "cond_cache_size": 0,
                     "vram_allocated_mb": 0.0,
                     "vram_reserved_mb": 0.0,
                     "offloaded_to_cpu": False,
-                    "image_tag": "cu124-v1.0.3",
+                    "image_tag": "cu124-v1.0.4",
                     "load_error": None,
                 }
+
+            def diagnostics(self):
+                return {
+                    **self.status(),
+                    "last_t3_fallback": self.last_t3_fallback,
+                    "last_timing": self.last_timing,
+                    "transformers_info": {"transformers_version": "5.2.0"},
+                }
+
+            def bench_step(self, steps=30, prefill_len=180, t3_backend="sdpa", use_static_cache=False):
+                return {"t3_backend": t3_backend, "steps": steps, "prefill_len": prefill_len, "use_static_cache": use_static_cache}
 
             def set_tuning(self, precision=None, t3_backend=None, s3gen_steps=None):
                 if precision is not None:
                     self.active_precision = precision
                 if t3_backend is not None:
                     self.t3_backend_mode = t3_backend
-                    self.active_t3_backend = "cudagraphs" if t3_backend == "auto" else t3_backend
+                    self.active_t3_backend = "legacy" if t3_backend == "auto" else t3_backend
                 if s3gen_steps is not None:
                     self.s3gen_steps = int(s3gen_steps)
                 return self.status()
@@ -307,15 +342,34 @@ class TestVoiceCloneEngineTuning(unittest.IsolatedAsyncioTestCase):
             r_h = await client.get("/health")
             self.assertEqual(r_h.status, 200)
             jh = await r_h.json()
-            self.assertEqual(jh["t3_backend"], "cudagraphs")
+            self.assertEqual(jh["t3_backend"], "legacy")
             self.assertEqual(jh["s3gen_steps"], 6)
             self.assertIn("cudagraphs_compiled", jh)
+            self.assertTrue(jh["has_t3_fallback"])
+            # 公開 /health にはフォールバック生文字列を含めない
+            self.assertNotIn("sensitive-detail-check", repr(jh))
+            self.assertNotIn("last_t3_fallback", jh)
 
             # 認証なしは 401
             r_unauth = await client.post("/v1/precision", json={"s3gen_steps": 5})
             self.assertEqual(r_unauth.status, 401)
+            r_diag_unauth = await client.get("/v1/diagnostics")
+            self.assertEqual(r_diag_unauth.status, 401)
+            r_bench_unauth = await client.post("/v1/bench_step", json={"steps": 10})
+            self.assertEqual(r_bench_unauth.status, 401)
 
             headers = {"Authorization": f"Bearer {secret}"}
+            r_diag = await client.get("/v1/diagnostics", headers=headers)
+            self.assertEqual(r_diag.status, 200)
+            jd = await r_diag.json()
+            self.assertEqual(jd["last_t3_fallback"]["msg"], "sensitive-detail-check")
+            self.assertEqual(jd["last_timing"]["text_tok"], 12)
+
+            r_bench = await client.post("/v1/bench_step", headers=headers, json={"steps": 10, "t3_backend": "legacy"})
+            self.assertEqual(r_bench.status, 200)
+            jb = await r_bench.json()
+            self.assertEqual(jb["t3_backend"], "legacy")
+            self.assertEqual(jb["steps"], 10)
             # 個別変更・一括変更
             r_s = await client.post("/v1/precision", headers=headers, json={"s3gen_steps": 5})
             self.assertEqual(r_s.status, 200)

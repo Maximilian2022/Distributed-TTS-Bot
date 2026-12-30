@@ -3977,9 +3977,9 @@ hosts allow = *
         """Master から推論エンジン定義を取得し、Docker Hub pull (既定) または明示ローカルビルドで起動・ヘルス確認する。"""
         safe_deploy_mode = "build" if str(deploy_mode or "pull").strip().lower() == "build" else "pull"
         safe_compute_mode = "cpu" if str(compute_mode or "gpu").strip().lower() == "cpu" else "gpu"
-        safe_image_ref = str(image_ref or "madpiero/ttsbot-voice-clone:cu124-v1.0.3").replace("\r", "").replace("\n", "").strip()
+        safe_image_ref = str(image_ref or "madpiero/ttsbot-voice-clone:cu124-v1.0.4").replace("\r", "").replace("\n", "").strip()
         if not re.match(r"^[A-Za-z0-9._/\-:@]+$", safe_image_ref):
-            safe_image_ref = "madpiero/ttsbot-voice-clone:cu124-v1.0.3"
+            safe_image_ref = "madpiero/ttsbot-voice-clone:cu124-v1.0.4"
         safe_cpu_limit = str(max(0.5, min(16.0, float(cpu_limit or 4.0))))
         safe_cpu_threads = str(max(1, min(16, int(cpu_threads or 4))))
 

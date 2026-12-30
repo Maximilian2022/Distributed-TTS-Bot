@@ -16,7 +16,7 @@ from typing import Dict
 from src.cloud.modal_app_template import _ALLOWED_GPUS, validate_modal_name
 
 VOICE_CLONE_MODAL_TEMPLATE_VERSION = "1.0.1"
-DEFAULT_VOICE_CLONE_IMAGE = "madpiero/ttsbot-voice-clone:cu124-v1.0.3"
+DEFAULT_VOICE_CLONE_IMAGE = "madpiero/ttsbot-voice-clone:cu124-v1.0.4"
 
 
 def build_voice_clone_modal_bundle(
