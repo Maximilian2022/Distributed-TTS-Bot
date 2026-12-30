@@ -291,3 +291,116 @@ class TestVoiceClonePhaseB(unittest.IsolatedAsyncioTestCase):
             await cog.myvoice_delete.callback(cog, i5)
             self.assertIn("完全削除", s5[0])
             self.assertEqual((await self.db.get_voice_clone_profile(uid))["status"], "revoked")
+
+    def test_engine_cond_cache_hook_cleanup_and_timing_header(self):
+        mod = _load_engine_module()
+        # 1. conds SHA-256 LRU キャッシュヒット & offload_to_cpu でクリア
+        backend = mod.ChatterboxAudioSealBackend(require_cuda=False)
+        prep_calls = []
+
+        class _FakeModel:
+            def __init__(self):
+                self.conds = None
+                self.t3 = SimpleNamespace(
+                    tfmr=SimpleNamespace(
+                        layers=[SimpleNamespace(self_attn=SimpleNamespace(_forward_hooks={0: "existing"}))]
+                    )
+                )
+
+            def prepare_conditionals(self, path, exaggeration=0.5):
+                prep_calls.append((path, exaggeration))
+                self.conds = {"exag": exaggeration, "tag": len(prep_calls)}
+
+        backend.model = _FakeModel()
+        backend.model_loaded = True
+        backend.device = "cuda"
+
+        ref1 = _make_wav()
+        c1, hit1 = backend._get_or_prepare_conditionals(ref1, 0.5)
+        c2, hit2 = backend._get_or_prepare_conditionals(ref1, 0.5)
+        self.assertFalse(hit1)
+        self.assertTrue(hit2)
+        self.assertIs(c1, c2)
+        self.assertEqual(len(prep_calls), 1)
+        self.assertEqual(len(backend._cond_cache), 1)
+
+        # 2. AlignmentStreamAnalyzer フックリーク除去
+        snap = mod._snapshot_t3_hooks(backend.model)
+        backend.model.t3.tfmr.layers[0].self_attn._forward_hooks[99] = "leaked_hook"
+        removed = mod._cleanup_t3_hooks(snap)
+        self.assertEqual(removed, 1)
+        self.assertEqual(
+            set(backend.model.t3.tfmr.layers[0].self_attn._forward_hooks.keys()),
+            {0},
+        )
+
+        # 3. offload_to_cpu で conds キャッシュクリア
+        fake_torch = SimpleNamespace(cuda=SimpleNamespace(empty_cache=MagicMock()))
+        with patch.dict(sys.modules, {"torch": fake_torch}):
+            ok = backend.offload_to_cpu()
+        self.assertTrue(ok)
+        self.assertEqual(len(backend._cond_cache), 0)
+
+        # 4. timing ヘッダ整形 & status 拡張確認
+        backend.last_timing = {
+            "cond_ms": 1,
+            "cond_hit": True,
+            "t3_ms": 2100,
+            "tokens": 100,
+            "it_s": 47.6,
+            "s3gen_ms": 380,
+            "wm_ms": 15,
+            "wm_dev": "cuda",
+            "post_ms": 12,
+            "prec": "bf16",
+        }
+        hdr = mod._format_timing_header(backend.last_timing)
+        self.assertIn("cond=1ms(hit)", hdr)
+        self.assertIn("prec=bf16", hdr)
+        self.assertIn("wm=15ms(cuda)", hdr)
+        st = backend.status()
+        self.assertIn("precision", st)
+        self.assertIn("watermarker_device", st)
+        self.assertIn("cond_cache_size", st)
+        self.assertEqual(mod._compute_max_new_tokens("これです"), 168)
+        self.assertEqual(mod._compute_max_new_tokens("あ" * 100), 1000)
+
+    async def test_engine_synthesize_emits_timing_and_health_fields(self):
+        mod = _load_engine_module()
+        backend = _FakeEngineBackend(delay=0.0)
+        backend.last_timing = {
+            "cond_ms": 2,
+            "cond_hit": True,
+            "t3_ms": 1500,
+            "tokens": 75,
+            "it_s": 50.0,
+            "s3gen_ms": 300,
+            "wm_ms": 12,
+            "wm_dev": "cuda",
+            "post_ms": 10,
+            "prec": "bf16",
+        }
+        orig_status = backend.status
+        backend.status = lambda: {
+            **orig_status(),
+            "precision": "bf16",
+            "watermarker_device": "cuda",
+            "cond_cache_size": 1,
+        }
+        app = mod.create_app(backend=backend, secret="sec-timing", max_queue_depth=1)
+        async with TestClient(TestServer(app)) as client:
+            h = await client.get("/health")
+            h_data = await h.json()
+            self.assertEqual(h_data["precision"], "bf16")
+            self.assertEqual(h_data["watermarker_device"], "cuda")
+            self.assertEqual(h_data["cond_cache_size"], 1)
+
+            ref_b64 = base64.b64encode(_make_wav()).decode("ascii")
+            r = await client.post(
+                "/v1/synthesize",
+                json={"text": "テスト", "reference_wav_b64": ref_b64},
+                headers={"Authorization": "Bearer sec-timing"},
+            )
+            self.assertEqual(r.status, 200)
+            self.assertIn("X-VoiceClone-Timing", r.headers)
+            self.assertIn("prec=bf16", r.headers["X-VoiceClone-Timing"])

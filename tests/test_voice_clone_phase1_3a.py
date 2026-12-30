@@ -26,7 +26,8 @@ class TestPhase1And3a(unittest.TestCase):
         self.assertNotIn("curl -sf", df)
 
         dc = (root / "docker-compose.yml").read_text(encoding="utf-8")
-        self.assertIn("image: ${VOICE_CLONE_IMAGE:-madpiero/ttsbot-voice-clone:cu124-v1.0.0}", dc)
+        self.assertIn("image: ${VOICE_CLONE_IMAGE:-madpiero/ttsbot-voice-clone:cu124-v1.0.1}", dc)
+        self.assertIn("VOICE_CLONE_PRECISION=${VOICE_CLONE_PRECISION:-auto}", dc)
         self.assertNotIn("dockerfile: Dockerfile", dc)
         self.assertIn("vc_hf_cache_v2:/var/cache/huggingface", dc)
         self.assertIn("TORCH_HOME=/var/cache/huggingface/torch", dc)

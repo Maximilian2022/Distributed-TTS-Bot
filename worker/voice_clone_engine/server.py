@@ -3,8 +3,11 @@
 設計原則:
 - 推論専用 (`/health`, `/v1/synthesize`)。生音声の収集・選別は Master CPU 側で完結。
 - `pykakasi` (GPL-3.0) / `spacy-pkuseg` を一切使用しない。
-- 全出力へ AudioSeal 電子透かしを強制付与 (CPU, `TORCH_COMPILE_DISABLE=1`)。
+- 全出力へ AudioSeal 電子透かしを強制付与 (GPU 優先 / CPU フォールバック, `TORCH_COMPILE_DISABLE=1`)。
 - 参照音声はメモリまたは `/dev/shm` 一時ファイルのみで処理し、終了時に必ず削除する。
+- 参照話者特徴 (`conds`) を SHA-256 キーでメモリ LRU キャッシュし、`offload_to_cpu` 時に完全クリアする。
+- `AlignmentStreamAnalyzer` の forward hook 無限蓄積リークを推論ごとに除去する。
+- Ampere 以降 GPU では TF32 + `bfloat16` autocast を自動有効化 (Pascal 等 / CPU は FP32)。
 - Bearer 共有シークレット未設定時はフェイルクローズ (503)。
 - `Semaphore(1)` + 待機上限超過時の即時 HTTP 429 で HA 両ノード競合を防御。
 """
@@ -14,6 +17,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+from collections import OrderedDict
+import contextlib
+import hashlib
 import hmac
 import inspect
 import io
@@ -24,7 +30,7 @@ import tempfile
 import time
 import wave
 from pathlib import Path
-from typing import Any, Callable, Optional, Tuple
+from typing import Any, Dict, Optional, Set, Tuple
 
 import numpy as np
 from aiohttp import web
@@ -37,6 +43,7 @@ TARGET_SR = 24000
 TARGET_RMS = 10 ** (-23.0 / 20.0)  # -23 LUFS 相当
 MAX_TEXT_LEN = 300
 MAX_REF_BYTES = 15 * 1024 * 1024  # 15 MB
+MAX_COND_CACHE = 32
 
 
 def _normalize_wav_24k_mono(audio: np.ndarray, sr: int) -> bytes:
@@ -80,8 +87,55 @@ def _normalize_wav_24k_mono(audio: np.ndarray, sr: int) -> bytes:
     return buf.getvalue()
 
 
+def _snapshot_t3_hooks(model: Any) -> Dict[int, Tuple[Any, Set[Any]]]:
+    """`t3.tfmr.layers[i].self_attn._forward_hooks` の既存キーを記録する。"""
+    snap: Dict[int, Tuple[Any, Set[Any]]] = {}
+    t3 = getattr(model, "t3", None)
+    tfmr = getattr(t3, "tfmr", None) if t3 is not None else None
+    layers = getattr(tfmr, "layers", None) if tfmr is not None else None
+    if not layers:
+        return snap
+    for idx, layer in enumerate(layers):
+        attn = getattr(layer, "self_attn", None)
+        hooks = getattr(attn, "_forward_hooks", None) if attn is not None else None
+        if isinstance(hooks, dict):
+            snap[idx] = (hooks, set(hooks.keys()))
+    return snap
+
+
+def _cleanup_t3_hooks(snap: Dict[int, Tuple[Any, Set[Any]]]) -> int:
+    """推論中に追加された `AlignmentStreamAnalyzer` forward hook を除去する。"""
+    removed = 0
+    for hooks, baseline_keys in snap.values():
+        for k in list(hooks.keys()):
+            if k not in baseline_keys:
+                hooks.pop(k, None)
+                removed += 1
+    return removed
+
+
+def _compute_max_new_tokens(text: str) -> int:
+    """文字数に応じた適応的な最大トークン数 (短文の long_tail 暴走を抑制)。"""
+    n = max(1, len(str(text or "")))
+    return min(1000, max(160, n * 22 + 80))
+
+
+def _format_timing_header(timing: Dict[str, Any]) -> str:
+    if not timing:
+        return ""
+    cond_flag = "hit" if timing.get("cond_hit") else "miss"
+    return (
+        f"cond={timing.get('cond_ms', 0)}ms({cond_flag}) "
+        f"t3={timing.get('t3_ms', 0)}ms({timing.get('tokens', 0)}tok,{timing.get('it_s', 0.0):.1f}it/s) "
+        f"s3gen={timing.get('s3gen_ms', 0)}ms "
+        f"wm={timing.get('wm_ms', 0)}ms({timing.get('wm_dev', 'cpu')}) "
+        f"post={timing.get('post_ms', 0)}ms "
+        f"prec={timing.get('prec', 'fp32')}"
+    )
+
+
 class ChatterboxAudioSealBackend:
-    """Chatterbox Multilingual (GPU) + AudioSeal (CPU) の実推論バックエンド。"""
+    """Chatterbox Multilingual (GPU/CPU) + AudioSeal (GPU 優先 / CPU フォールバック) バックエンド。"""
 
     def __init__(self, vram_fraction: float = 0.33, require_cuda: bool = True):
         self.vram_fraction = max(0.1, min(0.9, float(vram_fraction)))
@@ -91,19 +145,39 @@ class ChatterboxAudioSealBackend:
         self.device: str = "cpu"
         self.model_loaded: bool = False
         self.watermarker_loaded: bool = False
+        self.watermarker_device: str = "cpu"
         self._load_error: Optional[str] = None
         self._cuda_available_cache: Optional[bool] = None
         self.offloaded_to_cpu: bool = False
         self.last_used_monotonic: float = time.monotonic()
         self.image_tag: str = str(os.getenv("VOICE_CLONE_IMAGE_TAG", "") or "")
         self.cpu_threads: int = max(1, int(os.getenv("VOICE_CLONE_CPU_THREADS", "4") or 4))
+        self.precision_mode: str = str(os.getenv("VOICE_CLONE_PRECISION", "auto") or "auto").strip().lower()
+        self.active_precision: str = "fp32"
+        self._cond_cache: "OrderedDict[Tuple[str, float], Any]" = OrderedDict()
+        self.last_timing: Dict[str, Any] = {}
+        self._s3gen_bf16_disabled: bool = False
+
+    def _resolve_precision(self, cuda_ok: bool, torch_mod: Any) -> str:
+        if not cuda_ok or self.precision_mode == "fp32":
+            return "fp32"
+        if self.precision_mode in ("auto", "bf16"):
+            try:
+                major, _minor = torch_mod.cuda.get_device_capability()
+                bf16_ok = bool(getattr(torch_mod.cuda, "is_bf16_supported", lambda: False)())
+                if major >= 8 and bf16_ok:
+                    return "bf16"
+            except Exception as e:
+                logger.debug(f"[VoiceCloneEngine] bf16 capability probe fallback to fp32: {e}")
+        return "fp32"
 
     def offload_to_cpu(self) -> bool:
-        """無通信時の VRAM 解放: モデルを CPU へ退避して empty_cache() する。"""
+        """無通信時の VRAM 解放: モデル・透かし器を CPU へ退避し cond キャッシュを破棄して empty_cache() する。"""
         if not self.model_loaded or self.device != "cuda" or self.offloaded_to_cpu or self.model is None:
             return False
         try:
             import torch
+
             if hasattr(self.model, "to"):
                 self.model.to("cpu")
             else:
@@ -111,9 +185,15 @@ class ChatterboxAudioSealBackend:
                     sub = getattr(self.model, attr, None)
                     if sub is not None and hasattr(sub, "to"):
                         sub.to("cpu")
+            if self.watermarker is not None and self.watermarker_device == "cuda":
+                try:
+                    self.watermarker.to("cpu")
+                except Exception:
+                    pass
+            self._cond_cache.clear()
             self.offloaded_to_cpu = True
             torch.cuda.empty_cache()
-            logger.info("[VoiceCloneEngine] Offloaded model to CPU to free VRAM.")
+            logger.info("[VoiceCloneEngine] Offloaded model/watermarker to CPU and cleared cond cache.")
             return True
         except Exception as e:
             logger.warning(f"[VoiceCloneEngine] Failed to offload model to CPU: {e}")
@@ -134,6 +214,12 @@ class ChatterboxAudioSealBackend:
                 self.model.device = "cuda"
             except Exception:
                 pass
+        if self.watermarker is not None and self.watermarker_device == "cuda":
+            try:
+                self.watermarker.to("cuda")
+            except Exception as e:
+                logger.warning(f"[VoiceCloneEngine] Failed to restore watermarker to CUDA; staying on CPU: {e}")
+                self.watermarker_device = "cpu"
         self.offloaded_to_cpu = False
         logger.info("[VoiceCloneEngine] Restored model from CPU to CUDA.")
 
@@ -142,6 +228,7 @@ class ChatterboxAudioSealBackend:
             return self._cuda_available_cache
         try:
             import torch
+
             avail = bool(torch.cuda.is_available())
         except Exception:
             avail = False
@@ -225,12 +312,21 @@ class ChatterboxAudioSealBackend:
                 torch.cuda.set_per_process_memory_fraction(self.vram_fraction)
             except Exception as e:
                 logger.warning(f"Failed to set CUDA memory fraction: {e}")
+            try:
+                torch.backends.cuda.matmul.allow_tf32 = True
+                torch.backends.cudnn.allow_tf32 = True
+                if hasattr(torch, "set_float32_matmul_precision"):
+                    torch.set_float32_matmul_precision("high")
+            except Exception as e:
+                logger.debug(f"Failed to enable TF32: {e}")
         else:
             self.device = "cpu"
             try:
                 torch.set_num_threads(self.cpu_threads)
             except Exception:
                 pass
+
+        self.active_precision = self._resolve_precision(cuda_ok, torch)
 
         if not self.model_loaded:
             local_dir = self._resolve_model_local_dir()
@@ -250,12 +346,85 @@ class ChatterboxAudioSealBackend:
                     self.model = ChatterboxMultilingualTTS.from_pretrained(self.device)
             self.model_loaded = True
             self._load_error = None
-            logger.info(f"Loaded Chatterbox Multilingual on {self.device} (rev={MODEL_REVISION})")
+            logger.info(
+                f"Loaded Chatterbox Multilingual on {self.device} "
+                f"(rev={MODEL_REVISION}, precision={self.active_precision})"
+            )
 
         if not self.watermarker_loaded:
-            self.watermarker = AudioSeal.load_generator("audioseal_wm_16bits").to("cpu").eval()
+            wm = AudioSeal.load_generator("audioseal_wm_16bits").eval()
+            if cuda_ok:
+                try:
+                    self.watermarker = wm.to("cuda").eval()
+                    self.watermarker_device = "cuda"
+                except Exception as e:
+                    logger.warning(f"Failed to move AudioSeal to CUDA ({e}); falling back to CPU")
+                    self.watermarker = wm.to("cpu").eval()
+                    self.watermarker_device = "cpu"
+            else:
+                self.watermarker = wm.to("cpu").eval()
+                self.watermarker_device = "cpu"
             self.watermarker_loaded = True
-            logger.info("Loaded AudioSeal generator on CPU (TORCH_COMPILE_DISABLE=1)")
+            logger.info(
+                f"Loaded AudioSeal generator on {self.watermarker_device.upper()} (TORCH_COMPILE_DISABLE=1)"
+            )
+
+    def _get_or_prepare_conditionals(self, ref_wav_bytes: bytes, exaggeration: float) -> Tuple[Any, bool]:
+        """参照音声 SHA-256 + exaggeration キーで Conditionals を LRU キャッシュする。"""
+        ref_hash = hashlib.sha256(ref_wav_bytes).hexdigest()
+        cache_key = (ref_hash, round(float(exaggeration), 3))
+        cached = self._cond_cache.get(cache_key)
+        if cached is not None:
+            self._cond_cache.move_to_end(cache_key)
+            self.model.conds = cached
+            return cached, True
+
+        shm_dir = "/dev/shm" if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK) else None
+        with tempfile.TemporaryDirectory(prefix="vc_ref_", dir=shm_dir) as tmpdir:
+            ref_path = Path(tmpdir) / "ref.wav"
+            ref_path.write_bytes(ref_wav_bytes)
+            try:
+                self.model.prepare_conditionals(str(ref_path), exaggeration=float(exaggeration))
+            finally:
+                try:
+                    ref_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        conds = getattr(self.model, "conds", None)
+        if conds is not None:
+            self._cond_cache[cache_key] = conds
+            self._cond_cache.move_to_end(cache_key)
+            while len(self._cond_cache) > MAX_COND_CACHE:
+                self._cond_cache.popitem(last=False)
+        return conds, False
+
+    def _apply_audioseal(self, wav_tensor: Any, sr: int, torch_mod: Any) -> np.ndarray:
+        """GPU 優先で AudioSeal 電子透かしを付与し、失敗時のみ CPU へ自動フォールバックする。"""
+        wav_f32 = wav_tensor.detach().to(dtype=torch_mod.float32)
+        if wav_f32.ndim == 1:
+            wav_batch = wav_f32.unsqueeze(0).unsqueeze(0)
+        elif wav_f32.ndim == 2:
+            wav_batch = wav_f32[:1].unsqueeze(0)
+        else:
+            wav_batch = wav_f32[:1, :1]
+
+        target_dev = self.watermarker_device if self.watermarker_device in ("cuda", "cpu") else "cpu"
+        try:
+            wb = wav_batch.to(target_dev)
+            with torch_mod.inference_mode():
+                wm = self.watermarker.get_watermark(wb, sr)
+                marked = (wb + wm).squeeze().detach().to("cpu", dtype=torch_mod.float32).numpy()
+            return marked
+        except Exception as e:
+            if target_dev == "cuda":
+                logger.warning(f"[VoiceCloneEngine] AudioSeal CUDA error ({e}); falling back to CPU.")
+                self.watermarker = self.watermarker.to("cpu").eval()
+                self.watermarker_device = "cpu"
+                wb_cpu = wav_batch.to("cpu")
+                with torch_mod.inference_mode():
+                    wm = self.watermarker.get_watermark(wb_cpu, sr)
+                    return (wb_cpu + wm).squeeze().detach().to("cpu", dtype=torch_mod.float32).numpy()
+            raise
 
     def synthesize(
         self,
@@ -266,51 +435,175 @@ class ChatterboxAudioSealBackend:
         cfg_weight: float = 0.5,
         speed: float = 1.0,
     ) -> Tuple[bytes, str]:
-        """参照音声は `/dev/shm` 一時ファイルでのみ扱い、`finally` で確実に削除する。"""
+        """参照音声を `/dev/shm` 一時ファイル or LRU キャッシュで扱い、高速推論 + AudioSeal 付与で WAV を返す。"""
         self.ensure_loaded()
         self._restore_to_cuda_if_offloaded()
         self.last_used_monotonic = time.monotonic()
         import torch
+        import torch.nn.functional as F
 
-        shm_dir = "/dev/shm" if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK) else None
-        with tempfile.TemporaryDirectory(prefix="vc_ref_", dir=shm_dir) as tmpdir:
-            ref_path = Path(tmpdir) / "ref.wav"
-            ref_path.write_bytes(ref_wav_bytes)
-            try:
+        use_fast_path = (
+            hasattr(self.model, "prepare_conditionals")
+            and hasattr(self.model, "t3")
+            and hasattr(self.model, "s3gen")
+            and hasattr(self.model, "tokenizer")
+        )
+
+        try:
+            if use_fast_path:
+                from chatterbox.mtl_tts import punc_norm
+                try:
+                    from chatterbox.models.s3tokenizer import drop_invalid_tokens
+                except Exception:
+                    def drop_invalid_tokens(x: Any) -> Any:
+                        return x[x < 6561]
+
+                t_start = time.monotonic()
+                conds, cond_hit = self._get_or_prepare_conditionals(ref_wav_bytes, exaggeration)
+                t_cond = time.monotonic()
+
+                norm_text = punc_norm(text)
+                lang = language_id.lower() if language_id else None
+                text_tokens = self.model.tokenizer.text_to_tokens(norm_text, language_id=lang).to(self.device)
+                text_tokens = torch.cat([text_tokens, text_tokens], dim=0)
+                sot = self.model.t3.hp.start_text_token
+                eot = self.model.t3.hp.stop_text_token
+                text_tokens = F.pad(text_tokens, (1, 0), value=sot)
+                text_tokens = F.pad(text_tokens, (0, 1), value=eot)
+
+                use_bf16 = (self.device == "cuda" and self.active_precision == "bf16")
+                amp_ctx = (
+                    torch.amp.autocast("cuda", dtype=torch.bfloat16)
+                    if use_bf16
+                    else contextlib.nullcontext()
+                )
+                max_new_tokens = _compute_max_new_tokens(text)
+
+                hook_snap = _snapshot_t3_hooks(self.model)
+                t_t3_0 = time.monotonic()
+                try:
+                    with torch.inference_mode():
+                        with amp_ctx:
+                            speech_tokens = self.model.t3.inference(
+                                t3_cond=conds.t3,
+                                text_tokens=text_tokens,
+                                max_new_tokens=max_new_tokens,
+                                temperature=0.8,
+                                cfg_weight=float(cfg_weight),
+                                repetition_penalty=2.0,
+                                min_p=0.05,
+                                top_p=1.0,
+                            )
+                finally:
+                    _cleanup_t3_hooks(hook_snap)
+                t_t3_1 = time.monotonic()
+
+                num_tokens = int(speech_tokens.shape[-1]) if hasattr(speech_tokens, "shape") else 0
+                speech_tokens = drop_invalid_tokens(speech_tokens[0]).to(self.device)
+
+                t_s3_0 = time.monotonic()
                 with torch.inference_mode():
-                    wav_tensor = self.model.generate(
-                        text,
-                        audio_prompt_path=str(ref_path),
-                        language_id=language_id,
-                        exaggeration=float(exaggeration),
-                        cfg_weight=float(cfg_weight),
-                    )
+                    if use_bf16 and not self._s3gen_bf16_disabled:
+                        try:
+                            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                                wav_tensor, _ = self.model.s3gen.inference(
+                                    speech_tokens=speech_tokens,
+                                    ref_dict=conds.gen,
+                                )
+                        except Exception as s3_err:
+                            logger.warning(
+                                f"[VoiceCloneEngine] s3gen bf16 error ({s3_err}); disabling bf16 for s3gen and retrying in FP32."
+                            )
+                            self._s3gen_bf16_disabled = True
+                            wav_tensor, _ = self.model.s3gen.inference(
+                                speech_tokens=speech_tokens,
+                                ref_dict=conds.gen,
+                            )
+                    else:
+                        wav_tensor, _ = self.model.s3gen.inference(
+                            speech_tokens=speech_tokens,
+                            ref_dict=conds.gen,
+                        )
+                t_s3_1 = time.monotonic()
+
                 sr = int(getattr(self.model, "sr", TARGET_SR))
-                wav_cpu = wav_tensor.detach().to("cpu", dtype=torch.float32)
-                if wav_cpu.ndim == 1:
-                    wav_batch = wav_cpu.unsqueeze(0).unsqueeze(0)
-                elif wav_cpu.ndim == 2:
-                    wav_batch = wav_cpu[:1].unsqueeze(0)
-                else:
-                    wav_batch = wav_cpu[:1, :1]
-
-                with torch.inference_mode():
-                    watermark = self.watermarker.get_watermark(wav_batch, sr)
-                    marked = (wav_batch + watermark).squeeze().numpy()
+                t_wm_0 = time.monotonic()
+                marked = self._apply_audioseal(wav_tensor, sr, torch)
+                t_wm_1 = time.monotonic()
 
                 wav_bytes = _normalize_wav_24k_mono(marked, sr)
                 wav_bytes = self._apply_speed_atempo(wav_bytes, speed)
+                t_end = time.monotonic()
+
+                t3_ms = int((t_t3_1 - t_t3_0) * 1000)
+                it_s = (num_tokens / max(1e-4, (t_t3_1 - t_t3_0))) if num_tokens > 0 else 0.0
+                self.last_timing = {
+                    "cond_ms": int((t_cond - t_start) * 1000),
+                    "cond_hit": cond_hit,
+                    "t3_ms": t3_ms,
+                    "s3gen_ms": int((t_s3_1 - t_s3_0) * 1000),
+                    "wm_ms": int((t_wm_1 - t_wm_0) * 1000),
+                    "post_ms": int((t_end - t_wm_1) * 1000),
+                    "total_ms": int((t_end - t_start) * 1000),
+                    "tokens": num_tokens,
+                    "it_s": round(it_s, 2),
+                    "prec": self.active_precision,
+                    "wm_dev": self.watermarker_device,
+                }
+                logger.info(
+                    f"[VoiceCloneEngine] synth ok total={self.last_timing['total_ms']}ms "
+                    f"{_format_timing_header(self.last_timing)}"
+                )
                 return wav_bytes, "audioseal-v1"
-            finally:
+
+            # モック・非標準モデル用フォールバック
+            shm_dir = "/dev/shm" if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK) else None
+            with tempfile.TemporaryDirectory(prefix="vc_ref_", dir=shm_dir) as tmpdir:
+                ref_path = Path(tmpdir) / "ref.wav"
+                ref_path.write_bytes(ref_wav_bytes)
                 try:
-                    ref_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                if self.device == "cuda":
+                    t_start = time.monotonic()
+                    with torch.inference_mode():
+                        wav_tensor = self.model.generate(
+                            text,
+                            audio_prompt_path=str(ref_path),
+                            language_id=language_id,
+                            exaggeration=float(exaggeration),
+                            cfg_weight=float(cfg_weight),
+                        )
+                    sr = int(getattr(self.model, "sr", TARGET_SR))
+                    marked = self._apply_audioseal(wav_tensor, sr, torch)
+                    wav_bytes = _normalize_wav_24k_mono(marked, sr)
+                    wav_bytes = self._apply_speed_atempo(wav_bytes, speed)
+                    self.last_timing = {
+                        "cond_ms": 0,
+                        "cond_hit": False,
+                        "t3_ms": 0,
+                        "s3gen_ms": 0,
+                        "wm_ms": 0,
+                        "post_ms": 0,
+                        "total_ms": int((time.monotonic() - t_start) * 1000),
+                        "tokens": 0,
+                        "it_s": 0.0,
+                        "prec": self.active_precision,
+                        "wm_dev": self.watermarker_device,
+                    }
+                    return wav_bytes, "audioseal-v1"
+                finally:
                     try:
-                        torch.cuda.empty_cache()
-                    except Exception:
+                        ref_path.unlink(missing_ok=True)
+                    except OSError:
                         pass
+        except Exception as e:
+            oom_cls = getattr(torch.cuda, "OutOfMemoryError", None)
+            if self.device == "cuda" and oom_cls is not None and isinstance(e, oom_cls):
+                logger.warning("[VoiceCloneEngine] CUDA OOM detected; clearing cond cache and calling empty_cache().")
+                self._cond_cache.clear()
+                try:
+                    torch.cuda.empty_cache()
+                except Exception:
+                    pass
+            raise
 
     def status(self) -> dict:
         cuda_avail = self._probe_cuda_available()
@@ -322,6 +615,9 @@ class ChatterboxAudioSealBackend:
             "model_revision": MODEL_REVISION,
             "model_loaded": self.model_loaded,
             "watermarker_loaded": self.watermarker_loaded,
+            "watermarker_device": self.watermarker_device,
+            "precision": self.active_precision,
+            "cond_cache_size": len(self._cond_cache),
             "offloaded_to_cpu": self.offloaded_to_cpu,
             "image_tag": self.image_tag,
             "load_error": self._load_error,
@@ -467,16 +763,20 @@ def create_app(
                     queue_state["waiting"] = max(0, queue_state["waiting"] - 1)
 
         elapsed_ms = int((time.monotonic() - t0) * 1000)
+        headers = {
+            "X-VoiceClone-Watermarked": watermark_tag,
+            "X-Synthetic-Voice": "true",
+            "X-Synth-Elapsed-Ms": str(elapsed_ms),
+            "Cache-Control": "no-store",
+        }
+        timing_hdr = _format_timing_header(getattr(engine, "last_timing", {}) or {})
+        if timing_hdr:
+            headers["X-VoiceClone-Timing"] = timing_hdr
         return web.Response(
             body=wav_bytes,
             status=200,
             content_type="audio/wav",
-            headers={
-                "X-VoiceClone-Watermarked": watermark_tag,
-                "X-Synthetic-Voice": "true",
-                "X-Synth-Elapsed-Ms": str(elapsed_ms),
-                "Cache-Control": "no-store",
-            },
+            headers=headers,
         )
 
     app = web.Application(client_max_size=24 * 1024 * 1024)
