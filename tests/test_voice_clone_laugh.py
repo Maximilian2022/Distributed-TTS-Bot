@@ -98,7 +98,11 @@ class LaughTextTests(unittest.TestCase):
         self.assertEqual(_render("わらび餅食べたいw"), "わらび餅食べたい[soft breathy chuckle]")
 
     def test_user_brackets_cannot_inject_tags_and_repeats_are_capped(self):
-        self.assertEqual(_render("[screaming]それな笑"), "スクリーミング それな[soft breathy chuckle]")
+        # 英単語の読みは任意の辞書の有無で変わるため、括弧が残らないことだけを確認する
+        rendered = _render("[screaming]<whisper>それな笑")
+        self.assertTrue(rendered.endswith("それな[soft breathy chuckle]"), rendered)
+        self.assertEqual(rendered.count("["), 1)
+        self.assertNotIn("<", rendered)
         self.assertEqual(_render("あwww いwww うwww").count("[laughing]"), 2)
 
     def test_without_plan_text_is_unchanged_and_long_text_drops_the_tag(self):
