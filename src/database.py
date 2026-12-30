@@ -15,6 +15,7 @@ from typing import Optional, Dict, Any, List, Tuple
 from pathlib import Path
 from contextlib import asynccontextmanager
 from src.utils.default_ng_words import DEFAULT_NG_WORDS
+from src.utils.skip_words import DEFAULT_SKIP_WORDS, normalize_skip_words
 from src.utils.security import encrypt_credential, decrypt_credential
 from src.utils.voice_clone_crypto import (
     CLONE_SPEAKER_PREFIX,
@@ -488,6 +489,9 @@ class Database:
                 if "ignore_prefixes" not in cols:
                     await db.execute('ALTER TABLE guild_settings ADD COLUMN ignore_prefixes TEXT DEFAULT \'[";", "；"]\'')
                     logger.info("Migrated guild_settings table: added ignore_prefixes column")
+                if "skip_words" not in cols:
+                    await db.execute('ALTER TABLE guild_settings ADD COLUMN skip_words TEXT')
+                    logger.info("Migrated guild_settings table: added skip_words column")
                 if "speculative_timeout_seconds" not in cols:
                     await db.execute("ALTER TABLE guild_settings ADD COLUMN speculative_timeout_seconds REAL DEFAULT 1.5")
                     logger.info("Migrated guild_settings table: added speculative_timeout_seconds column")
@@ -2316,6 +2320,7 @@ class Database:
                         def_pref = getattr(default_cfg, "ignore_prefixes", [";", "；"]) if default_cfg else [";", "；"]
                         prefixes = list(def_pref)
                     res["ignore_prefixes"] = prefixes
+                    res["skip_words"] = self._decode_skip_words(res.get("skip_words"))
                     res["announce_vc_events"] = int(res.get("announce_vc_events", 0) or 0)
                     res["speculative_timeout_seconds"] = float(res.get("speculative_timeout_seconds", 2.5) or 2.5)
                     res["max_silence_seconds"] = clamp_max_silence(res.get("max_silence_seconds"))
@@ -2363,6 +2368,7 @@ class Database:
             "speculative_timeout_seconds": def_spec_timeout,
             "max_silence_seconds": clamp_max_silence(getattr(default_cfg, "max_silence_default_seconds", None) if default_cfg else None),
             "ignore_prefixes": list(def_prefixes),
+            "skip_words": list(DEFAULT_SKIP_WORDS),
             "disaster_alert_enabled": 1,
             "disaster_min_scale": 30,
             "disaster_pref_filter": "",
@@ -2388,6 +2394,15 @@ class Database:
 
         self._guild_settings_cache[guild_id] = (now, dict(new_settings))
         return new_settings
+
+    @staticmethod
+    def _decode_skip_words(raw: Any) -> List[str]:
+        """未設定 (NULL) や壊れた値は既定値、空リストは「使わない」として扱う"""
+        try:
+            parsed = json.loads(raw) if raw is not None else None
+        except (TypeError, ValueError):
+            parsed = None
+        return normalize_skip_words(parsed) if isinstance(parsed, list) else list(DEFAULT_SKIP_WORDS)
 
     async def update_guild_settings(self, guild_id: int, **kwargs) -> Dict[str, Any]:
         """ギルド設定を更新"""
@@ -2420,6 +2435,9 @@ class Database:
                         valid_prefixes.append(p[:20])
             current["ignore_prefixes"] = valid_prefixes[:30]
             del kwargs["ignore_prefixes"]
+
+        if "skip_words" in kwargs:
+            current["skip_words"] = normalize_skip_words(kwargs.pop("skip_words"))
 
         if "max_silence_seconds" in kwargs:
             current["max_silence_seconds"] = clamp_max_silence(kwargs.pop("max_silence_seconds"))
@@ -2455,9 +2473,9 @@ class Database:
                     announce_vc_events, speculative_timeout_seconds, ignore_prefixes,
                     disaster_alert_enabled, disaster_min_scale, disaster_pref_filter,
                     disaster_alert_weather, disaster_volume, error_contact_user_id, max_silence_seconds,
-                    tts_translate_enabled, tts_translate_lang, local_tts_kanji_reading, require_vc_membership, updated_at
+                    tts_translate_enabled, tts_translate_lang, local_tts_kanji_reading, require_vc_membership, skip_words, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
                 ON CONFLICT(guild_id) DO UPDATE SET
                     command_prefix=excluded.command_prefix,
                     max_text_length=excluded.max_text_length,
@@ -2483,6 +2501,7 @@ class Database:
                     tts_translate_lang=excluded.tts_translate_lang,
                     local_tts_kanji_reading=excluded.local_tts_kanji_reading,
                     require_vc_membership=excluded.require_vc_membership,
+                    skip_words=excluded.skip_words,
                     updated_at=CURRENT_TIMESTAMP
                 """,
                 (
@@ -2511,6 +2530,7 @@ class Database:
                     normalize_hayamimi_lang(current.get("tts_translate_lang"), default="en"),
                     1 if current.get("local_tts_kanji_reading", 1) else 0,
                     1 if current.get("require_vc_membership", 0) else 0,
+                    json.dumps(current.get("skip_words", DEFAULT_SKIP_WORDS), ensure_ascii=False),
                 )
             )
             await db.commit()

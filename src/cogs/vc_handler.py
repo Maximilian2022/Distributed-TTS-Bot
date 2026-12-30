@@ -7,7 +7,7 @@ import json
 import time
 import logging
 from dataclasses import dataclass, asdict
-from typing import Optional, Dict, List, Set, Any, Tuple, Sequence
+from typing import Optional, Callable, Dict, List, Set, Any, Tuple, Sequence
 import discord
 from discord.ext import commands
 
@@ -16,6 +16,7 @@ from src.database import Database
 from src.cache_manager import CacheManager
 from src.tts.manager import TTSManager
 from src.tts.base import NothingToSpeakError
+from src.utils.skip_words import is_skip_word
 from src.utils.text_cleaner import TextCleaner
 from src.utils.deduplicator import Deduplicator
 from src.utils.async_task import safe_create_task
@@ -401,6 +402,14 @@ class SafeAsyncQueue:
         self._unfinished_tasks = 0
         return items
 
+    def remove_where(self, predicate: Callable[[Any], bool]) -> List[Any]:
+        """条件に合う待機中アイテムだけを取り除いて返す (残りの順番は変えない)"""
+        removed = [i for i in self._deque if predicate(i)]
+        if removed:
+            self._deque = collections.deque(i for i in self._deque if not predicate(i))
+            self._unfinished_tasks = max(0, self._unfinished_tasks - len(removed))
+        return removed
+
     def put_nowait(self, item: Any) -> None:
         """キュー末尾にアイテムを即座に追加"""
         if self.maxsize > 0 and len(self._deque) >= self.maxsize:
@@ -494,6 +503,26 @@ class GuildVCState:
         # キュー外で走るボイスクローン合成タスクの世代番号・管理セット
         self.queue_epoch: int = 0
         self.pending_clone_tasks: Set[asyncio.Task] = set()
+        # 本人がキャンセルした時刻。これ以前に受信した投稿は、翻訳や合成の途中でも読み上げない
+        self.cancelled_at: Dict[int, float] = {}
+
+    def is_cancelled(self, item: QueueItem) -> bool:
+        return 0 < item.received_at <= self.cancelled_at.get(item.user_id, 0.0)
+
+    def cancel_user_items(self, user_id: int, before: float) -> Tuple[int, bool]:
+        """本人の未再生の投稿を取り消す。戻り値: (取り消した待機件数, 再生中の投稿も対象か)"""
+        self.cancelled_at[user_id] = before
+        removed = self.queue.remove_where(self.is_cancelled)
+        for item in removed:
+            if item.synth_task and not item.synth_task.done():
+                item.synth_task.cancel()
+        count = len(removed)
+        clone_task_name = f"voice_clone_synth_{self.guild_id}_{user_id}"
+        for task in list(self.pending_clone_tasks):
+            if task.get_name() == clone_task_name and not task.done():
+                task.cancel()
+                count += 1
+        return count, self.current_item is not None and self.is_cancelled(self.current_item)
 
     def cancel_pending_clone_tasks(self) -> int:
         """未完了のキュー外ボイスクローン合成タスクを全キャンセルし queue_epoch を進める"""
@@ -524,6 +553,10 @@ class GuildVCState:
 
     async def enqueue_bounded(self, item: QueueItem) -> None:
         """キュー上限(50件)超過時は最古の未再生アイテムを破棄してメモリ・GPU滞留を防止"""
+        if self.is_cancelled(item):
+            if item.synth_task and not item.synth_task.done():
+                item.synth_task.cancel()
+            return
         if self.queue.maxsize > 0 and self.queue.qsize() >= self.queue.maxsize:
             try:
                 dropped = self.queue.get_nowait()
@@ -1646,6 +1679,9 @@ class VCHandlerCog(commands.Cog):
                         break
 
                 try:
+                    # 取り出し直後や再接続待ちの間に本人がキャンセルした投稿は再生しない
+                    if state.is_cancelled(item):
+                        continue
                     # 1. 超低遅延ストリーミングパイプライン再生の実行 (事前合成済みボイスクローンは直接FFmpeg再生へ進む)
                     stream_ok = False
                     if not (item.pre_synthesized_audio_path and is_clone_speaker_id(item.speaker_id)):
@@ -1661,6 +1697,8 @@ class VCHandlerCog(commands.Cog):
 
                     # 2. ストリーミングで未再生の場合のフォールバック (従来の一括ファイル再生)
                     if not stream_ok:
+                        if state.is_cancelled(item):
+                            continue
                         if item.synth_task and not item.synth_task.done():
                             try:
                                 await asyncio.shield(item.synth_task)
@@ -1702,6 +1740,8 @@ class VCHandlerCog(commands.Cog):
                             t_synth_end = time.time()
                             meta = getattr(self.tts_manager, "last_synthesis_meta", {}) or {}
 
+                        if state.is_cancelled(item):
+                            continue
                         finished_ev = state.play_finished_event = asyncio.Event()
                         def after_playing(error, finished_ev=finished_ev):
                             if error:
@@ -2649,6 +2689,10 @@ class VCHandlerCog(commands.Cog):
         # ユーザー発言を検知したため、アイドル時の知能的プリキャッシュを即座に中断＆タイマーリセット
         self._notify_user_speech()
 
+        # 0. 読み上げキャンセル用ワード (「；：」は除外プレフィックス「；」で始まるため、無視判定より先に確認する)
+        if not message.author.bot and await self._handle_skip_word(message, state, vc, t_received):
+            return
+
         # 1. 無視判定 (Bot自身の発言、他Bot、コマンド行)
         if self.text_cleaner.should_ignore(message):
             return
@@ -2776,6 +2820,22 @@ class VCHandlerCog(commands.Cog):
                 self._translate_and_reply_message(message, translate_lang),
                 name=f"tts_translate_{message.id}"
             )
+
+    async def _handle_skip_word(
+        self, message: discord.Message, state: GuildVCState, vc: discord.VoiceClient, t_received: float
+    ) -> bool:
+        """投稿がキャンセル用ワードなら、本人の読み上げを取り消す。本人の分がなければ `/skip` と同じく再生中の音声を止める。"""
+        settings = await self.db.get_guild_settings(message.guild.id, self.config)
+        if not is_skip_word(message.content, settings.get("skip_words")):
+            return False
+        cancelled, own_playing = state.cancel_user_items(message.author.id, t_received)
+        if own_playing or not cancelled:
+            state.abort_current_event.set()
+            if vc.is_playing():
+                vc.stop()
+        logger.info(f"⏹️ [SkipWord] guild={message.guild.id} cancelled={cancelled} own_playing={own_playing}")
+        safe_create_task(self._add_reaction_safe(message, "⏹️"), name=f"skip_word_react_{message.id}")
+        return True
 
     @staticmethod
     def _is_author_in_vc(message: discord.Message, vc: discord.VoiceClient) -> bool:

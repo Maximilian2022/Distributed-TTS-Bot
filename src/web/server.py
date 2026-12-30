@@ -6187,6 +6187,7 @@ class WebServer:
             "speculative_timeout_seconds": float(settings.get("speculative_timeout_seconds", 2.5) or 2.5),
             "max_silence_seconds": clamp_max_silence(settings.get("max_silence_seconds")),
             "ignore_prefixes": settings.get("ignore_prefixes", [";", "；"]),
+            "skip_words": settings.get("skip_words", []),
             "disaster_alert_enabled": bool(settings.get("disaster_alert_enabled", 1)),
             "disaster_min_scale": int(settings.get("disaster_min_scale", 30)),
             "disaster_pref_filter": str(settings.get("disaster_pref_filter", "")),
@@ -6249,6 +6250,8 @@ class WebServer:
             update_fields["max_silence_seconds"] = clamp_max_silence(data["max_silence_seconds"])
         if "ignore_prefixes" in data:
             update_fields["ignore_prefixes"] = data["ignore_prefixes"]
+        if isinstance(data.get("skip_words"), list):
+            update_fields["skip_words"] = data["skip_words"]
         if "disaster_alert_enabled" in data:
             update_fields["disaster_alert_enabled"] = 1 if data["disaster_alert_enabled"] else 0
         if "disaster_min_scale" in data:

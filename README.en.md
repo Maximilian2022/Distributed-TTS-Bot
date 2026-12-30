@@ -172,7 +172,7 @@ Once started, open `http://localhost:8088` (or your host IP/domain) in a browser
 | :--- | :--- |
 | `/join` | Connects to your current VC and binds the text channel for TTS |
 | `/leave` | Disconnects from the voice channel and stops playback |
-| `/skip` | Skips the currently playing utterance |
+| `/skip` | Skips the currently playing utterance (posting just `；：` in chat cancels your own playing and queued messages; the word is configurable in the WebUI) |
 | `/voice` | Configures your speaker, speed, pitch, and volume |
 | `/volume` | Sets or checks your playback volume (0%–200%, default 80%) |
 | `/myvoice consent\|status\|enroll\|candidates\|activate\|autocollect\|laugh\|delete\|report` | Manages voice-clone consent, status, enrollment, candidates, auto-collection, laughter, deletion, and reporting |

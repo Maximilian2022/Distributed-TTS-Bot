@@ -3304,6 +3304,7 @@ async function loadBotConfig(guildId) {
 
     // 読み上げ除外プレフィックス
     renderIgnorePrefixesUI(cfg.ignore_prefixes || [";", "；"]);
+    renderSkipWordsUI(cfg.skip_words || []);
 
     // 発言者名（サーバーネーム）読み上げ
     const readUserCheckbox = document.getElementById("cfg-read-username");
@@ -3438,6 +3439,55 @@ function resetIgnorePrefixesUI() {
   showToast("除外プレフィックスをデフォルト（; と ；）にリセットしました（保存ボタンで確定）", "info");
 }
 
+// --- 読み上げキャンセル用ワード UI制御 ---
+const DEFAULT_SKIP_WORDS = ["；："];
+let currentSkipWords = [...DEFAULT_SKIP_WORDS];
+
+function skipWordKey(word) {
+  return word.trim().normalize("NFKC").toLowerCase();
+}
+
+function renderSkipWordsUI(words) {
+  currentSkipWords = Array.isArray(words) ? [...words] : [];
+  const container = document.getElementById("cfg-skip-words-tags");
+  if (!container) return;
+  if (currentSkipWords.length === 0) {
+    container.innerHTML = '<span style="color:var(--text-muted);font-size:13px;font-style:italic;">(なし - /skip コマンドだけで止められます)</span>';
+    return;
+  }
+  container.innerHTML = currentSkipWords.map((w, idx) => `
+    <span class="badge" style="background:rgba(88,101,242,0.25); border:1px solid rgba(88,101,242,0.5); color:#fff; font-size:13px; padding:4px 8px; border-radius:4px; display:inline-flex; align-items:center; gap:6px;">
+      <code>${escapeHtml(w)}</code>
+      <button type="button" onclick="removeSkipWordUI(${idx})" style="background:none; border:none; color:rgba(255,255,255,0.7); cursor:pointer; padding:0; line-height:1; font-size:14px;" title="削除">×</button>
+    </span>
+  `).join("");
+}
+
+function addSkipWordFromInput() {
+  const input = document.getElementById("cfg-skip-word-input");
+  const word = input ? input.value.trim().substring(0, 20) : "";
+  if (!word) return;
+  if (currentSkipWords.some(w => skipWordKey(w) === skipWordKey(word))) {
+    showToast("同じワードが登録されています（全角・半角は区別しません）", "info");
+    return;
+  }
+  if (currentSkipWords.length >= 10) {
+    showToast("キャンセル用ワードは10個までです", "error");
+    return;
+  }
+  input.value = "";
+  renderSkipWordsUI([...currentSkipWords, word]);
+}
+
+function removeSkipWordUI(idx) {
+  renderSkipWordsUI(currentSkipWords.filter((_, i) => i !== idx));
+}
+
+function resetSkipWordsUI() {
+  renderSkipWordsUI(DEFAULT_SKIP_WORDS);
+  showToast("キャンセル用ワードをデフォルト（；：）に戻しました（保存ボタンで確定）", "info");
+}
+
 function selectSpecPreset(sec) {
   const input = document.getElementById("cfg-speculative-timeout");
   if (input) {
@@ -3519,6 +3569,7 @@ async function saveBotConfig(e) {
     dedup_window_seconds: parseFloat(dedupSec),
     dedup_max_length: parseInt(dedupLen),
     ignore_prefixes: currentIgnorePrefixes,
+    skip_words: currentSkipWords,
     auto_join_pairs: pairs,
     auto_join_vc_id: pairs.length > 0 ? pairs[0].vc_id : "0",
     auto_join_text_channel_id: pairs.length > 0 ? pairs[0].text_id : "0",
