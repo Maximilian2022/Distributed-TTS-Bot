@@ -570,7 +570,7 @@ class ModalDeployer:
                 gpu_type=gpu_type,
                 scaledown_seconds=scaledown,
                 max_containers=max_c,
-                image_ref=str(worker_record.get("voice_clone_image") or "madpiero/ttsbot-voice-clone:cu124-v1.0.5"),
+                image_ref=str(worker_record.get("voice_clone_image") or "madpiero/ttsbot-voice-clone:cu124-v1.0.6"),
             )
             tpl_ver = VOICE_CLONE_MODAL_TEMPLATE_VERSION
             if log_cb is not None:

@@ -23,12 +23,12 @@ class TestPhase1And3a(unittest.TestCase):
         self.assertIn("NVIDIA_VISIBLE_DEVICES=all", df)
         self.assertIn("NVIDIA_DRIVER_CAPABILITIES=compute,utility", df)
         self.assertIn("VOICE_CLONE_REQUIRE_CUDA=1", df)
-        self.assertIn("ARG VOICE_CLONE_IMAGE_TAG=cu124-v1.0.5", df)
+        self.assertIn("ARG VOICE_CLONE_IMAGE_TAG=cu124-v1.0.6", df)
         self.assertNotIn("TORCH_COMPILE_DISABLE=1", df)
         self.assertNotIn("curl -sf", df)
 
         dc = (root / "docker-compose.yml").read_text(encoding="utf-8")
-        self.assertIn("image: ${VOICE_CLONE_IMAGE:-madpiero/ttsbot-voice-clone:cu124-v1.0.5}", dc)
+        self.assertIn("image: ${VOICE_CLONE_IMAGE:-madpiero/ttsbot-voice-clone:cu124-v1.0.6}", dc)
         self.assertIn("VOICE_CLONE_PRECISION=${VOICE_CLONE_PRECISION:-auto}", dc)
         self.assertIn("VOICE_CLONE_T3_BACKEND=${VOICE_CLONE_T3_BACKEND:-legacy}", dc)
         self.assertIn("VOICE_CLONE_S3GEN_STEPS=${VOICE_CLONE_S3GEN_STEPS:-6}", dc)
@@ -41,7 +41,7 @@ class TestPhase1And3a(unittest.TestCase):
         self.assertIn("chown -R 10001:10001 /var/cache/huggingface", dc)
 
         dc_cpu = (root / "docker-compose.cpu.yml").read_text(encoding="utf-8")
-        self.assertIn("image: ${VOICE_CLONE_IMAGE:-madpiero/ttsbot-voice-clone:cu124-v1.0.5}", dc_cpu)
+        self.assertIn("image: ${VOICE_CLONE_IMAGE:-madpiero/ttsbot-voice-clone:cu124-v1.0.6}", dc_cpu)
         self.assertIn("VOICE_CLONE_REQUIRE_CUDA=0", dc_cpu)
         self.assertIn("VOICE_CLONE_T3_BACKEND=${VOICE_CLONE_T3_BACKEND:-legacy}", dc_cpu)
         self.assertIn("VOICE_CLONE_S3GEN_STEPS=${VOICE_CLONE_S3GEN_STEPS:-6}", dc_cpu)
@@ -309,7 +309,7 @@ class TestVoiceCloneEngineTuning(unittest.IsolatedAsyncioTestCase):
                     "vram_allocated_mb": 0.0,
                     "vram_reserved_mb": 0.0,
                     "offloaded_to_cpu": False,
-                    "image_tag": "cu124-v1.0.5",
+                    "image_tag": "cu124-v1.0.6",
                     "load_error": None,
                 }
 

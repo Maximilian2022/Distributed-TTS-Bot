@@ -180,7 +180,7 @@
                     <span id="vc-clone-status-badge" class="badge" style="background:rgba(149,165,166,0.25);color:var(--text-muted);font-size:11px;">確認中</span>
                   </div>
                   <div id="vc-clone-summary-text" style="font-size:12px;color:var(--text-muted);margin-top:4px;">
-                    あなたの声の候補を暗号化管理し、本人だけが合成音声として利用できます（AudioSeal電子透かし付与）。
+                    あなたの声の候補を暗号化管理し、本人だけが合成音声として利用できます（電子透かし付与）。
                   </div>
                 </div>
                 <div id="vc-clone-actions" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;"></div>
@@ -1881,7 +1881,7 @@
                 <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px;">
                   <div>
                     <h3 style="margin:0;font-size:15px;">🚀 ② 推論エンジン自動デプロイ（GPU Worker 管理）</h3>
-                    <div style="font-size:12px;color:var(--text-muted);margin-top:4px;">選択した Worker へ <code>ttsworker-voice-clone</code>（Chatterbox Multilingual + AudioSeal / <code>pykakasi</code>排除済み）を自動ビルド・起動し、接続URLも自動反映します。</div>
+                    <div style="font-size:12px;color:var(--text-muted);margin-top:4px;">選択した Worker へ <code>ttsworker-voice-clone</code>（RTX 30世代以降は Irodori-TTS、それ以外は Chatterbox を自動選択）を自動ビルド・起動し、接続URLも自動反映します。</div>
                   </div>
                   <button type="button" class="btn btn-secondary btn-sm" id="vc-admin-overview-refresh-btn">🔄 状態更新</button>
                 </div>

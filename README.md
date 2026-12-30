@@ -21,7 +21,7 @@
 
 **Distributed-TTS-Bot** は、テキストチャットを自然な日本語音声で読み上げる、セルフホスト型の Discord 音声合成（TTS）Bot です（Apache License 2.0）。
 
-GPU や API キーを必要としない **Edge-TTS** / **Open JTalk** による単体構成から、**VOICEVOX**・**COEIROINK（MYCOEIROINK）**・**SHAREVOX** を束ねる分散ワーカー構成、**Modal** サーバーレス GPU 連携、**Chatterbox Multilingual + AudioSeal** によるボイスクローン、**Hayamimi Live** 連携のリアルタイム音声認識・翻訳、防災速報配信、主系／副系の高可用性（HA）構成まで、用途に応じて段階的に拡張できます。
+GPU や API キーを必要としない **Edge-TTS** / **Open JTalk** による単体構成から、**VOICEVOX**・**COEIROINK（MYCOEIROINK）**・**SHAREVOX** を束ねる分散ワーカー構成、**Modal** サーバーレス GPU 連携、**Irodori-TTS**（電子透かし付き）によるボイスクローン、**Hayamimi Live** 連携のリアルタイム音声認識・翻訳、防災速報配信、主系／副系の高可用性（HA）構成まで、用途に応じて段階的に拡張できます。
 
 ### 🧩 対応エンジン一覧
 
@@ -30,7 +30,7 @@ GPU や API キーを必要としない **Edge-TTS** / **Open JTalk** による�
 | **API キー・GPU 不要** | **Edge-TTS** / **Open JTalk** | 導入直後から利用可能。ローカル・ワーカー遅延時のフォールバック先としても動作 |
 | **ローカル・分散推論** | **VOICEVOX** / **COEIROINK (MYCOEIROINK)** / **SHAREVOX** | 公式話者およびカスタム話者に対応。RAMDisk 配置や複数ノードでの並列推論をサポート |
 | **サーバーレス GPU** | **Modal**（`VOICEVOX` / `COEIROINK` / 任意 `SHAREVOX`） | アイドル時はスケールトゥゼロで待機。GPU Memory Snapshot・予算上限停止に対応 |
-| **ボイスクローン** | **Chatterbox Multilingual** + **AudioSeal** | 同意制の音声収集・暗号化保存・電子透かし付与に対応（GPU 推奨、実験的 CPU モードあり） |
+| **ボイスクローン** | **Irodori-TTS v5** + **SilentCipher** / **Chatterbox Multilingual** + **AudioSeal** | 同意制の音声収集・暗号化保存・電子透かし付与に対応。RTX 30 世代以降は Irodori-TTS、それ以外の GPU と実験的 CPU モードは Chatterbox を自動選択 |
 | **クラウド TTS API（任意）** | **Azure Cognitive Services Speech** / **Google Cloud Text-to-Speech** | 任意設定で多段フォールバック先として追加可能 |
 | **音声認識・翻訳（STT）** | **Hayamimi Live**（`madpiero/hayamimi-cloud`） | リアルタイム字幕・多言語翻訳・ゲーム PC 連携・ボイスクローン語彙ガードに対応 |
 
@@ -44,7 +44,7 @@ graph TD
         GPUWorker["分散 Worker (VOICEVOX / SHAREVOX / COEIROINK)"]
         WorkerVol["ボランティア Worker (WebSocket 接続)"]
         ModalGPU["Modal サーバーレス GPU (Scale-to-Zero)"]
-        VoiceClone["VoiceClone (Chatterbox Multilingual + AudioSeal)"]
+        VoiceClone["VoiceClone (Irodori-TTS / Chatterbox)"]
         Cloud["クラウド TTS (Azure / GCP / Edge-TTS)"]
     end
 
@@ -80,10 +80,10 @@ graph TD
 - **イントネーション署名付きキャッシュとプリウォーム**: 読み・アクセント核・F0 ピッチ軌跡・境界無音長をキャッシュキー署名に含め、文脈違いの誤ヒットを防ぎながら L1/L2 キャッシュと定型句プリウォームを活用します。
 - **20ms Opus フレーム逐次再生**: 先頭チャンクの生成完了から順に再生を開始し、発話開始までの待ち時間を短縮します。
 
-### 2. マイボイスクローン（Chatterbox Multilingual + AudioSeal）
+### 2. マイボイスクローン（Irodori-TTS / Chatterbox）
 - **同意制の音声収集**: 事前同意のうえで VC 音声を自動収集するか、`/myvoice enroll` で定型台本を録音できます。自動収集はいつでも ON/OFF や撤回・データ削除が可能です。
 - **語彙重複ガード付きサンプル結合**: Hayamimi Live 字幕が利用可能な場合、語彙の重複を避けながら多様な音声サンプル（2〜4 本 / 8〜15 秒）を自動結合します。最大 3 世代の候補を WebUI で比較・切替でき、手動結合にも対応しています。
-- **暗号化・電子透かし・利用制御**: 参照音声と文字起こしはユーザー別鍵（`AES-256-GCM`）で暗号化保存し、生成音声には `AudioSeal` 電子透かしを付与します。既定は本人専用で、必要に応じて共有許可・サーバー許可リスト・通報機能を利用できます。
+- **暗号化・電子透かし・利用制御**: 参照音声と文字起こしはユーザー別鍵（`AES-256-GCM`）で暗号化保存し、生成音声には電子透かし（`SilentCipher` または `AudioSeal`）を付与します。既定は本人専用で、必要に応じて共有許可・サーバー許可リスト・通報機能を利用できます。
 - **推論エンジンの展開と非同期合成**: WebUI から `madpiero/ttsbot-voice-clone` を Worker へ展開できます（GPU 推奨、実験的 CPU モードは 40 文字以内）。合成は通常キューを塞がない非同期処理として動作します。
 
 ### 3. 分散コンピュート & ボランティア Worker

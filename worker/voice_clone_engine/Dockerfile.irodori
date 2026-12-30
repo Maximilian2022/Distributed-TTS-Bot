@@ -1,0 +1,52 @@
+# Irodori-TTS v5 Small (MeanFlow) ボイスクローンエンジン (NVIDIA RTX 30 世代以降)
+FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    UV_LINK_MODE=copy \
+    NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility \
+    HF_HOME=/var/cache/huggingface \
+    WANDB_MODE=disabled \
+    GRADIO_ANALYTICS_ENABLED=False \
+    VOICE_CLONE_MODEL=irodori \
+    VOICE_CLONE_REQUIRE_CUDA=1 \
+    IRODORI_AUTOTUNE=off \
+    IRODORI_TUNING_CACHE=/var/cache/huggingface/irodori_tuning.sqlite3
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates git ffmpeg libsndfile1 libgomp1 gcc libc6-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# 検証済みコミットと uv.lock で依存を固定
+ARG IRODORI_COMMIT=ee0d11b343646317a147f5ffc7afc01452ed309b
+WORKDIR /opt/irodori
+RUN git clone -q https://github.com/Aratako/Irodori-TTS.git . \
+    && git checkout -q "${IRODORI_COMMIT}" \
+    && uv sync --frozen --no-cache --extra cu128 \
+    && uv pip install --no-cache "aiohttp>=3.10.0" "scipy>=1.13.0" \
+    && rm -rf .git
+
+ENV PATH=/opt/irodori/.venv/bin:$PATH \
+    PYTHONPATH=/opt/irodori
+
+RUN python -c "import torch, aiohttp, scipy, silentcipher, dacvae; from irodori_tts.inference_runtime import InferenceRuntime; from irodori_tts.reference import encode_reference_wavs; print('Irodori-TTS import smoke test OK')"
+
+# 既存エンジンと同じ UID (キャッシュボリュームを共用するため)
+RUN useradd -m -u 10001 -s /bin/bash vcengine \
+    && mkdir -p /app /var/cache/huggingface \
+    && chown -R vcengine:vcengine /app /var/cache/huggingface
+
+WORKDIR /app
+COPY --chown=vcengine:vcengine server.py irodori_backend.py /app/
+
+ARG VOICE_CLONE_IMAGE_TAG=irodori-cu128-v1.0.0
+ENV VOICE_CLONE_IMAGE_TAG=${VOICE_CLONE_IMAGE_TAG}
+
+USER vcengine
+EXPOSE 50041
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=600s --retries=3 \
+    CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:50041/health', timeout=4).status == 200 else 1)"
+
+CMD ["python", "/app/server.py"]

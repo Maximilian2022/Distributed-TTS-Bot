@@ -1,4 +1,14 @@
-# TTSBot Voice Clone Engine (RTX 3090 隔離推論コンテナ)
+# TTSBot Voice Clone Engine
+
+| イメージ | モデル | 対象 | 定義 |
+| --- | --- | --- | --- |
+| `irodori-cu128-v*` | Irodori-TTS v5 Small MF (MIT) + SilentCipher | RTX 30 世代以降・VRAM 8 GB 以上 | `Dockerfile.irodori` / `irodori_backend.py` / `VERSION_IRODORI` |
+| `cu124-v*` | Chatterbox Multilingual (MIT) + AudioSeal | 上記以外の GPU・CPU 実験モード・Modal | `Dockerfile` / `server.py` / `VERSION` |
+
+`server.py` は両イメージ共通の HTTP サーバーで、`VOICE_CLONE_MODEL` でモデルを切り替えます。変更した場合は両方の VERSION を上げてください。
+Irodori では `IRODORI_AUTOTUNE=off` と軽量デコーダーが必須です。外すと、新しい長さの文のたびに数秒止まります。
+
+以下は Chatterbox イメージの説明です。
 
 - **採用モデル**: Chatterbox Multilingual (`chatterbox-tts==0.1.7`, MIT / 重みリビジョン `5bb1f6ee58e50c3b8d408bc82a6d3740c2db6e18`)
 - **ライセンス純度**: `pykakasi` (GPL-3.0) および `spacy-pkuseg` はインストール後アンインストール＆ビルド時検証で完全排除。テキスト前処理は Master 側（`TextCleaner` + `SudachiPy` + `NFKD`）で実施。

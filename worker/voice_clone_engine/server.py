@@ -6,7 +6,7 @@
 - 全出力へ AudioSeal 電子透かしを強制付与 (GPU 優先 / CPU フォールバック)。
 - 参照音声はメモリまたは `/dev/shm` 一時ファイルのみで処理し、終了時に必ず削除する。
 - 参照話者特徴 (`conds`) を SHA-256 キーでメモリ LRU キャッシュし、`offload_to_cpu` 時に完全クリアする。
-- 自前 30 層 Llama デコーダ (`_CustomLlamaT3Runner`) + 3 ヘッド軽量アライメント監視 (`_LightweightAlignmentGuard`) + 手動 `torch.cuda.CUDAGraph()` (1 段階 512 固定長キャッシュ) に対応。
+- 自前 30 層 Llama デコーダ (`_CustomLlamaT3Runner`) + 3 ヘッド軽量アライメント監視 (`_LightweightAlignmentGuard`) + 手動 `torch.cuda.CUDAGraph()` (512 / 1024 の 2 段階固定長キャッシュ) に対応。
 - 既定は安全な `legacy` (`AlignmentStreamAnalyzer` 有効・forward hook リーク毎推論除去) + S3Gen `n_cfm_timesteps=6`。
 - 全 GPU 操作 (`synthesize`, `set_tuning`, `bench_step`, `offload_to_cpu`) を専用単一スレッド executor へ集約。
 - 認証付き `GET /v1/diagnostics` と `POST /v1/bench_step` (teacher forcing + CUDA Event + parity 検証) を提供。
@@ -56,7 +56,29 @@ MIN_S3GEN_STEPS = 2
 MAX_S3GEN_STEPS = 20
 T3_STATIC_CACHE_MAX_LEN = 1280
 T3_FAST_MAX_LEN = 512
+T3_FAST_LONG_MAX_LEN = 1024
+T3_FAST_BUCKETS = (T3_FAST_MAX_LEN, T3_FAST_LONG_MAX_LEN)
 LLAMA_ALIGNED_HEADS = ((12, 15), (13, 11), (9, 2))
+
+
+class T3SequenceTooLongError(ValueError):
+    """高速経路の固定長キャッシュに収まらない入力 (異常ではないため高速経路は無効化しない)。"""
+
+
+def _plan_t3_fast_length(prefill_len: int, text_tok: int, max_new_tokens: int) -> Tuple[int, int]:
+    """固定長キャッシュの段階と生成上限を決め `(max_len, max_new_tokens)` を返す。
+
+    `max_new_tokens` は暴走防止用の緩い上限で、実際の生成量 (実測で最大 12 tok/text_tok 程度、
+    長い文ほど小さい) より大幅に大きい。現実的な必要量が収まる最小の段階を選び、上限はその残量へ切り詰める。
+    """
+    needed = min(int(max_new_tokens), int(text_tok) * 9 + 60)
+    for max_len in T3_FAST_BUCKETS:
+        budget = max_len - int(prefill_len)
+        if budget >= needed:
+            return max_len, min(int(max_new_tokens), budget)
+    raise T3SequenceTooLongError(
+        f"Sequence {prefill_len}+{needed} exceeds fast T3 limit {T3_FAST_BUCKETS[-1]}"
+    )
 
 
 def _rotate_half(x: Any, torch_mod: Any) -> Any:
@@ -202,7 +224,7 @@ class _CustomLlamaT3Runner:
             self.cos_table = cos.to(device=self.device, dtype=self.dtype).contiguous()
             self.sin_table = sin.to(device=self.device, dtype=self.dtype).contiguous()
 
-            # 固定 KV キャッシュ (1 段階 512) と I/O バッファ
+            # 固定 KV キャッシュ (長さ max_len) と I/O バッファ
             self.k_caches = [
                 torch_mod.zeros((2, self.num_kv_heads, self.max_len, self.head_dim), device=self.device, dtype=self.dtype)
                 for _ in range(self.num_layers)
@@ -500,6 +522,10 @@ def _sanitize_error_msg(err: Any, max_len: int = 200) -> str:
 def _format_timing_header(timing: Dict[str, Any]) -> str:
     if not timing:
         return ""
+    if timing.get("backend") == "irodori":
+        from irodori_backend import format_timing
+
+        return format_timing(timing)
     cond_flag = "hit" if timing.get("cond_hit") else "miss"
     extra = ""
     if timing.get("text_tok") is not None:
@@ -659,7 +685,7 @@ class ChatterboxAudioSealBackend:
         self._t3_cg_embed_buf: Any = None
         self._t3_cg_cache_pos_buf: Any = None
         self._t3_cg_pos_ids_buf: Any = None
-        self._t3_runner: Any = None
+        self._t3_runners: Dict[int, Any] = {}
         self._t3_runner_dtype: Any = None
         self._cudagraphs_failed: bool = False
         self._wm_disabled_compile_fn: Any = None
@@ -671,22 +697,33 @@ class ChatterboxAudioSealBackend:
         self._t3_cg_embed_buf = None
         self._t3_cg_cache_pos_buf = None
         self._t3_cg_pos_ids_buf = None
-        self._t3_runner = None
+        self._t3_runners = {}
         self._t3_runner_dtype = None
 
-    def _ensure_t3_runner(self, dtype: Any, torch_mod: Any, capture_graph: bool) -> _CustomLlamaT3Runner:
-        if self._t3_runner is None or self._t3_runner_dtype != dtype:
-            self._t3_runner = _CustomLlamaT3Runner(
+    def _ensure_t3_runner(
+        self,
+        dtype: Any,
+        torch_mod: Any,
+        capture_graph: bool,
+        max_len: int = T3_FAST_MAX_LEN,
+    ) -> _CustomLlamaT3Runner:
+        """固定長 (`max_len`) ごとのランナーを遅延生成する。dtype 変更時は全段階を破棄する。"""
+        if self._t3_runner_dtype != dtype:
+            self._t3_runners = {}
+            self._t3_runner_dtype = dtype
+        runner = self._t3_runners.get(max_len)
+        if runner is None:
+            runner = _CustomLlamaT3Runner(
                 t3=self.model.t3,
-                max_len=T3_FAST_MAX_LEN,
+                max_len=max_len,
                 device=self.device,
                 dtype=dtype,
                 torch_mod=torch_mod,
             )
-            self._t3_runner_dtype = dtype
-        if capture_graph and self._t3_runner._graph is None and self.device == "cuda":
-            self._t3_runner.capture_graph()
-        return self._t3_runner
+            self._t3_runners[max_len] = runner
+        if capture_graph and runner._graph is None and self.device == "cuda":
+            runner.capture_graph()
+        return runner
 
     def _resolve_t3_backend(self, cuda_ok: bool, torch_mod: Any, mode_override: Optional[str] = None) -> str:
         mode = str(mode_override if mode_override is not None else self.t3_backend_mode).strip().lower()
@@ -1163,11 +1200,17 @@ class ChatterboxAudioSealBackend:
         inputs_embeds = torch.cat([embeds, bos_embed], dim=1)
 
         prefill_len = int(inputs_embeds.size(1))
-        if prefill_len + max_new_tokens > T3_FAST_MAX_LEN:
-            raise ValueError(f"Sequence {prefill_len}+{max_new_tokens} exceeds T3_FAST_MAX_LEN={T3_FAST_MAX_LEN}")
+        fast_max_len, max_new_tokens = _plan_t3_fast_length(
+            prefill_len, int(text_tokens.size(-1)), max_new_tokens
+        )
 
         dtype = inputs_embeds.dtype
-        runner = self._ensure_t3_runner(dtype=dtype, torch_mod=torch, capture_graph=(use_graph and self.device == "cuda"))
+        runner = self._ensure_t3_runner(
+            dtype=dtype,
+            torch_mod=torch,
+            capture_graph=(use_graph and self.device == "cuda"),
+            max_len=fast_max_len,
+        )
         actual_be = "cudagraph" if (use_graph and runner._graph is not None) else "fast_eager"
 
         t_i = int(len_cond)
@@ -1462,6 +1505,9 @@ class ChatterboxAudioSealBackend:
                                 use_graph=True,
                             )
                             return toks, actual_be
+                        except T3SequenceTooLongError as long_err:
+                            logger.info(f"[VoiceCloneEngine] {long_err}; using legacy for this request only.")
+                            backend_name = "legacy"
                         except Exception as cg_err:
                             logger.exception(
                                 "[VoiceCloneEngine] T3 custom cudagraph error; disabling cudagraph and falling back to fast_eager."
@@ -1493,6 +1539,9 @@ class ChatterboxAudioSealBackend:
                                 use_graph=False,
                             )
                             return toks, actual_be
+                        except T3SequenceTooLongError as long_err:
+                            logger.info(f"[VoiceCloneEngine] {long_err}; using legacy for this request only.")
+                            backend_name = "legacy"
                         except Exception as fe_err:
                             logger.exception(
                                 "[VoiceCloneEngine] T3 fast_eager error; falling back to legacy t3.inference."
@@ -1682,7 +1731,7 @@ class ChatterboxAudioSealBackend:
             "t3_backend_mode": self.t3_backend_mode,
             "s3gen_steps": self.s3gen_steps,
             "cudagraphs_compiled": bool(
-                (self._t3_runner is not None and self._t3_runner._graph is not None)
+                any(r._graph is not None for r in self._t3_runners.values())
                 or self._t3_compiled_step is not None
             ),
             "has_t3_fallback": self.last_t3_fallback is not None,
@@ -2060,6 +2109,18 @@ def _extract_bearer_token(request: web.Request) -> str:
     return ""
 
 
+def _create_backend(vram_fraction: float, require_cuda: bool) -> Any:
+    """`VOICE_CLONE_MODEL` (chatterbox / irodori) に応じた推論バックエンドを生成する。"""
+    model = str(os.getenv("VOICE_CLONE_MODEL", "chatterbox") or "chatterbox").strip().lower()
+    if model == "irodori":
+        from irodori_backend import IrodoriBackend
+
+        return IrodoriBackend(_normalize_wav_24k_mono, vram_fraction=vram_fraction, require_cuda=require_cuda)
+    if model != "chatterbox":
+        raise ValueError(f"Unsupported VOICE_CLONE_MODEL: {model}")
+    return ChatterboxAudioSealBackend(vram_fraction=vram_fraction, require_cuda=require_cuda)
+
+
 def create_app(
     backend: Optional[Any] = None,
     secret: Optional[str] = None,
@@ -2082,7 +2143,7 @@ def create_app(
     engine = (
         backend
         if backend is not None
-        else ChatterboxAudioSealBackend(vram_fraction=resolved_vram_frac, require_cuda=require_cuda)
+        else _create_backend(vram_fraction=resolved_vram_frac, require_cuda=require_cuda)
     )
 
     try:
@@ -2127,6 +2188,9 @@ def create_app(
             return web.json_response({"error": "Invalid JSON body"}, status=400)
 
         text = str(payload.get("text") or "").strip()
+        if getattr(engine, "prefers_raw_text", False) is True:
+            # 漢字かな混じり文を直接読むエンジンは、かな変換前の原文を優先する
+            text = str(payload.get("raw_text") or "").strip() or text
         ref_b64 = str(payload.get("reference_wav_b64") or "").strip()
         language_id = str(payload.get("language_id") or "ja").strip() or "ja"
         if not text:
@@ -2373,6 +2437,23 @@ def create_app(
 
         app.on_startup.append(_start_bg)
         app.on_cleanup.append(_stop_bg)
+
+    if hasattr(engine, "warmup"):
+        async def _run_warmup() -> None:
+            async with sem:
+                try:
+                    await asyncio.get_running_loop().run_in_executor(gpu_executor, engine.warmup)
+                except Exception as e:
+                    logger.exception(f"Engine warmup failed: {e}")
+
+        async def _start_warmup(app_ref: web.Application) -> None:
+            app_ref["_vc_warmup_task"] = asyncio.create_task(_run_warmup())
+
+        async def _stop_warmup(app_ref: web.Application) -> None:
+            app_ref["_vc_warmup_task"].cancel()
+
+        app.on_startup.append(_start_warmup)
+        app.on_cleanup.append(_stop_warmup)
 
     async def _shutdown_gpu_exec(app_ref: web.Application) -> None:
         gpu_executor.shutdown(wait=False)

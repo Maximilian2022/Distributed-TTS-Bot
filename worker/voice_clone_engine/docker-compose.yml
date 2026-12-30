@@ -2,7 +2,7 @@ name: ttsbot-voice-clone
 
 services:
   voice-clone-cache-init:
-    image: ${VOICE_CLONE_IMAGE:-madpiero/ttsbot-voice-clone:cu124-v1.0.5}
+    image: ${VOICE_CLONE_IMAGE:-madpiero/ttsbot-voice-clone:cu124-v1.0.6}
     user: "0:0"
     restart: "no"
     healthcheck:
@@ -15,7 +15,7 @@ services:
       - vc_hf_cache_v2:/var/cache/huggingface
 
   voice-clone-engine:
-    image: ${VOICE_CLONE_IMAGE:-madpiero/ttsbot-voice-clone:cu124-v1.0.5}
+    image: ${VOICE_CLONE_IMAGE:-madpiero/ttsbot-voice-clone:cu124-v1.0.6}
     container_name: ttsworker-voice-clone
     restart: unless-stopped
     depends_on:

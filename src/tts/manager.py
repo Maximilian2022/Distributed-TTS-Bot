@@ -316,9 +316,9 @@ class TTSManager:
         """
         p_lower = str(provider or "").lower()
         if p_lower == "voice_clone":
-            from src.tts.voice_clone_client import normalize_for_chatterbox_ja
-            norm = normalize_for_chatterbox_ja(text)
-            return norm or text
+            from src.tts.voice_clone_client import prepare_raw_text_ja
+            # "vc2": 旧エンジン (Chatterbox) で作成済みのキャッシュ音声と分離する
+            return f"vc2|{prepare_raw_text_ja(text) or text}"
         if local_tts_kanji_reading and self._is_local_provider(provider):
             return TextCleaner.convert_kanji_for_local_tts(text)
         return text

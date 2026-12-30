@@ -4478,6 +4478,26 @@ class WebServer:
     _VC_MIN_AGENT_VERSION = "3.15.18"
     _VC_ENGINE_PORT = 50041
 
+    # Irodori エンジンの対応 GPU: Ampere (RTX 30) 以降。CUDA 12.8 版 PyTorch と CUDA Graph 高速化の要件
+    _VC_IRODORI_GPU_RE = re.compile(
+        r"\bRTX\s*(?:[345]0[5-9]0|PRO\s*[2-6]\d{3}|[2-6]\d{3}(?:\s+SFF)?\s+ADA|A[2-6]\d{3})\b"
+        r"|\b(?:A10G?|A30|A40|A100|L4|L40S?|H100|H200)\b",
+        re.IGNORECASE,
+    )
+    _VC_IRODORI_MIN_VRAM_GB = 7.5
+
+    @classmethod
+    def _select_voice_clone_image(cls, gpu_name: str, vram_gb: float, compute_mode: str) -> Optional[str]:
+        """対応 GPU なら Irodori イメージを返す。None は Chatterbox (バンドル既定) を使う意味。"""
+        if compute_mode == "cpu" or float(vram_gb or 0.0) < cls._VC_IRODORI_MIN_VRAM_GB:
+            return None
+        if not cls._VC_IRODORI_GPU_RE.search(str(gpu_name or "")):
+            return None
+        ver_file = Path(__file__).resolve().parent.parent.parent / "worker" / "voice_clone_engine" / "VERSION_IRODORI"
+        if not ver_file.is_file():
+            return None
+        return f"madpiero/ttsbot-voice-clone:irodori-cu128-v{ver_file.read_text(encoding='utf-8').strip()}"
+
     @staticmethod
     def _resolve_voice_clone_vram_fraction(vram_gb: float, requested: Any = None) -> float:
         """GPU 総 VRAM 容量に応じて Chatterbox 推論枠を自動算出し、明示指定があれば [0.1, 0.9] で採用する。"""
@@ -4855,10 +4875,14 @@ class WebServer:
             target_vram_gb = float(worker_specs["vram_gb"])
         else:
             target_vram_gb = 0.0
+        target_gpu_name = str(worker_specs.get("gpu_name") or "")
         req_vram = data.get("vram_fraction")
-        if target_vram_gb <= 0 and (req_vram is None or str(req_vram).strip().lower() in ("", "auto")):
+        if (
+            target_vram_gb <= 0 and (req_vram is None or str(req_vram).strip().lower() in ("", "auto"))
+        ) or not target_gpu_name:
             live_info = await self._fetch_worker_vc_status(worker)
-            target_vram_gb = float(live_info.get("vram_gb") or 0.0)
+            target_vram_gb = target_vram_gb or float(live_info.get("vram_gb") or 0.0)
+            target_gpu_name = target_gpu_name or str(live_info.get("gpu_name") or "")
         vram_fraction = self._resolve_voice_clone_vram_fraction(target_vram_gb, req_vram)
         master_secret = await self._ensure_voice_clone_engine_secret()
         target_nid = str(worker.get("node_id") or ip)
@@ -4866,6 +4890,8 @@ class WebServer:
         deploy_mode = "build" if str(data.get("deploy_mode") or "pull").strip().lower() == "build" else "pull"
         compute_mode = "cpu" if str(data.get("compute_mode") or "gpu").strip().lower() == "cpu" else "gpu"
         image_ref = str(data.get("image_ref") or "").strip() or None
+        if image_ref is None and deploy_mode == "pull":
+            image_ref = self._select_voice_clone_image(target_gpu_name, target_vram_gb, compute_mode)
 
         try:
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10.0)) as sess:
@@ -9167,7 +9193,7 @@ class WebServer:
                     "cuda_version": "12.4",
                     "cuda_variant": "cu124",
                     "version": "1.0.0",
-                    "image": "madpiero/ttsbot-voice-clone:cu124-v1.0.5",
+                    "image": "madpiero/ttsbot-voice-clone:cu124-v1.0.6",
                     "source_dir": "worker/voice_clone_engine",
                     "watermarker": "audioseal",
                     "excluded_packages": ["pykakasi", "spacy-pkuseg"],

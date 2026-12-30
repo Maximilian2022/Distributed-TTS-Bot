@@ -38,6 +38,7 @@ _RE_TRAILING_PUNCT = re.compile(r"([、。！？!?,]+)\s*$")
 _RE_KATAKANA_ONLY = re.compile(r"^[ァ-ヶー・]+$")
 _TRAILING_W_PUNCT = frozenset("、。！？!?,.")
 _RE_MULTI_SPACE = re.compile(r"\s{2,}")
+_RE_TAG_BRACKETS = re.compile(r"[\[\]<>]")
 
 
 def _strip_trailing_laugh_w(text: str) -> str:
@@ -159,6 +160,15 @@ def normalize_for_chatterbox_ja(text: str) -> str:
     if _RE_HAS_KANJI.search(out):
         logger.warning(f"[VoiceClone] Kanji remained after normalization: {out!r} (src={cleaned!r})")
     return out
+
+
+def prepare_raw_text_ja(text: str) -> str:
+    """漢字かな混じり文を直接読むエンジン (Irodori-TTS) 向けの原文整形。
+
+    `[...]` / `<...>` は演技指示タグとして解釈されるため、発言内の括弧は記号だけ取り除く。
+    """
+    cleaned = _strip_trailing_laugh_w(str(text or "").strip())
+    return _RE_MULTI_SPACE.sub(" ", _RE_TAG_BRACKETS.sub(" ", cleaned)).strip()
 
 
 @dataclass
@@ -537,6 +547,7 @@ class VoiceCloneClient:
 
         payload = {
             "text": norm_text,
+            "raw_text": prepare_raw_text_ja(text),
             "reference_wav_b64": base64.b64encode(ref_wav).decode("ascii"),
             "language_id": "ja",
             "speed": float(speed or 1.0),

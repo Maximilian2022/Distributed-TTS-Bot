@@ -376,6 +376,37 @@ class TestVoiceClonePhaseB(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mod._compute_max_new_tokens("これです"), 168)
         self.assertEqual(mod._compute_max_new_tokens("あ" * 100), 1000)
 
+    def test_t3_fast_length_plan_buckets(self):
+        mod = _load_engine_module()
+        plan = mod._plan_t3_fast_length
+        # 短文: 512 段階・上限はそのまま
+        self.assertEqual(plan(60, 6, 168), (512, 168))
+        # 本番で legacy に落ちていた長さ: 512 段階のまま上限だけ切り詰める
+        self.assertEqual(plan(60, 24, 476), (512, 452))
+        self.assertEqual(plan(64, 28, 608), (512, 448))
+        # さらに長い文: 1024 段階
+        self.assertEqual(plan(88, 52, 1000), (1024, 936))
+        # 1024 にも収まらない場合のみ専用例外
+        with self.assertRaises(mod.T3SequenceTooLongError):
+            plan(150, 110, 1000)
+
+    def test_t3_runner_per_bucket_and_dtype_reset(self):
+        mod = _load_engine_module()
+        backend = mod.ChatterboxAudioSealBackend(require_cuda=False)
+        backend.model = SimpleNamespace(t3=object())
+        backend.device = "cpu"
+        with patch.object(
+            mod, "_CustomLlamaT3Runner", side_effect=lambda **kw: SimpleNamespace(_graph=None, **kw)
+        ):
+            a = backend._ensure_t3_runner("bf16", None, False)
+            b = backend._ensure_t3_runner("bf16", None, False, max_len=1024)
+            self.assertEqual((a.max_len, b.max_len), (512, 1024))
+            self.assertIs(backend._ensure_t3_runner("bf16", None, False), a)
+            self.assertIsNot(backend._ensure_t3_runner("fp32", None, False), a)
+            self.assertEqual(set(backend._t3_runners), {512})
+        backend._reset_t3_cudagraph_state()
+        self.assertEqual(backend._t3_runners, {})
+
     async def test_engine_synthesize_emits_timing_and_health_fields(self):
         mod = _load_engine_module()
         backend = _FakeEngineBackend(delay=0.0)

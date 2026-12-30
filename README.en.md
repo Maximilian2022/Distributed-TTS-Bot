@@ -21,7 +21,7 @@
 
 **Distributed-TTS-Bot** is a self-hosted Japanese text-to-speech (TTS) bot for Discord, licensed under the Apache License 2.0.
 
-It starts cleanly with GPU-free engines (**Edge-TTS** / **Open JTalk**) and scales optionally to distributed **VOICEVOX** / **COEIROINK (MYCOEIROINK)** / **SHAREVOX** workers, **Modal** serverless GPUs, **Chatterbox Multilingual + AudioSeal** voice cloning, **Hayamimi Live** real-time speech-to-text and translation, emergency weather/earthquake alerts, and master/standby high-availability (HA) operation.
+It starts cleanly with GPU-free engines (**Edge-TTS** / **Open JTalk**) and scales optionally to distributed **VOICEVOX** / **COEIROINK (MYCOEIROINK)** / **SHAREVOX** workers, **Modal** serverless GPUs, watermarked **Irodori-TTS** voice cloning, **Hayamimi Live** real-time speech-to-text and translation, emergency weather/earthquake alerts, and master/standby high-availability (HA) operation.
 
 ### 🧩 Supported Engines
 
@@ -30,7 +30,7 @@ It starts cleanly with GPU-free engines (**Edge-TTS** / **Open JTalk**) and scal
 | **No API Key / No GPU** | **Edge-TTS** / **Open JTalk** | Usable out of the box; also acts as an automatic fallback when local/worker engines stall |
 | **Local / Distributed Inference** | **VOICEVOX** / **COEIROINK (MYCOEIROINK)** / **SHAREVOX** | Official and custom speakers with RAMDisk placement and parallel cluster dispatch |
 | **Serverless GPU** | **Modal** (`VOICEVOX` / `COEIROINK` / optional `SHAREVOX`) | Scales to zero while idle, with GPU Memory Snapshots and monthly budget cutoff |
-| **Voice Cloning** | **Chatterbox Multilingual** + **AudioSeal** | Consent-based voice collection, encrypted storage, and audio watermarking (GPU recommended; experimental CPU mode) |
+| **Voice Cloning** | **Irodori-TTS v5** + **SilentCipher** / **Chatterbox Multilingual** + **AudioSeal** | Consent-based voice collection, encrypted storage, and audio watermarking. RTX 30 series and newer use Irodori-TTS; other GPUs and the experimental CPU mode use Chatterbox |
 | **Cloud TTS APIs (Optional)** | **Azure Cognitive Services Speech** / **Google Cloud Text-to-Speech** | Optional multi-tier failover providers |
 | **Speech-to-Text & Translation** | **Hayamimi Live** (`madpiero/hayamimi-cloud`) | Live captions, multi-language translation, game-PC bridge, and voice-clone overlap filtering |
 
@@ -44,7 +44,7 @@ graph TD
         GPUWorker["Distributed Workers (VOICEVOX / SHAREVOX / COEIROINK)"]
         WorkerVol["Volunteer Workers (Outbound WebSocket)"]
         ModalGPU["Modal Serverless GPU (Scale-to-Zero)"]
-        VoiceClone["VoiceClone (Chatterbox Multilingual + AudioSeal)"]
+        VoiceClone["VoiceClone (Irodori-TTS / Chatterbox)"]
         Cloud["Cloud TTS (Azure / GCP / Edge-TTS)"]
     end
 
@@ -80,10 +80,10 @@ graph TD
 - **Prosody-Signed Caching & Prewarm**: Includes readings, accent nuclei, quantized F0 pitch contours, and boundary silence lengths in chunk cache keys to avoid cross-context collisions across L1/L2 caches and speculative prewarming.
 - **20ms Opus Streaming**: Begins playback as soon as the first chunk completes, reducing time-to-first-speech.
 
-### 2. Personal Voice Cloning (Chatterbox Multilingual + AudioSeal)
+### 2. Personal Voice Cloning (Irodori-TTS / Chatterbox)
 - **Consent-Based Sample Collection**: Supports opt-in automatic VC speech collection as well as explicit scripted recording via `/myvoice enroll`. Collection can be toggled or fully revoked and purged at any time.
 - **Lexical-Overlap-Guarded Merging**: When Hayamimi Live captions are available, diverse audio clips (2–4 segments / 8–15s) are merged while filtering lexically redundant utterances. Up to 3 composite candidates are retained for comparison, switching, or manual merging in the WebUI.
-- **Encryption, Watermarking & Access Control**: Reference audio and transcripts are encrypted with per-user keys (`AES-256-GCM`), and synthesized audio carries `AudioSeal` watermarks. Access defaults to the speaker only, with optional sharing grants, guild allowlists, and reporting tools.
+- **Encryption, Watermarking & Access Control**: Reference audio and transcripts are encrypted with per-user keys (`AES-256-GCM`), and synthesized audio carries a watermark (`SilentCipher` or `AudioSeal`). Access defaults to the speaker only, with optional sharing grants, guild allowlists, and reporting tools.
 - **WebUI Deployment & Async Synthesis**: Deploys `madpiero/ttsbot-voice-clone` to workers from the WebUI (GPU recommended; experimental CPU mode limited to 40 characters). Synthesis runs asynchronously so standard TTS queues remain unblocked.
 
 ### 3. Distributed Compute & Volunteer Workers

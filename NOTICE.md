@@ -39,6 +39,11 @@ See the [LICENSE](LICENSE) file for the full license text.
 - **google-cloud-texttospeech**: Apache License 2.0
 - **azure-cognitiveservices-speech**: MIT License
 
+### 5. Voice Clone Engine Images / ボイスクローンエンジン用イメージ
+Used only in the optional voice clone engine containers. Model weights are downloaded at runtime and are not redistributed in this repository.
+- **Irodori-TTS / Irodori-TTS-v5-Small-MF**: MIT License
+- **Chatterbox Multilingual**: MIT License
+
 ---
 
 ## Voice Synthesis Engines & Character Guidelines Disclaimer / 音声合成エンジン・キャラクター利用規約免責

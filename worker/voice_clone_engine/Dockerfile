@@ -31,7 +31,7 @@ RUN python3 -m pip install --upgrade pip \
 COPY server.py /app/server.py
 RUN chown -R vcengine:vcengine /app
 
-ARG VOICE_CLONE_IMAGE_TAG=cu124-v1.0.5
+ARG VOICE_CLONE_IMAGE_TAG=cu124-v1.0.6
 ENV VOICE_CLONE_IMAGE_TAG=${VOICE_CLONE_IMAGE_TAG}
 
 USER vcengine
