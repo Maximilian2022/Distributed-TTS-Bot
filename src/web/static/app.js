@@ -370,6 +370,8 @@ async function switchGuild(guildId) {
   loadUserProfile(currentGuildId);
   loadVoices();
   loadCustomVoices();
+  loadVoiceSharePolicy();
+  if (typeof window.loadMyVoiceCloneShares === "function") window.loadMyVoiceCloneShares();
   loadSyncSourceGuilds();
   await Promise.all([
     loadGuildRoles(currentGuildId),
@@ -11586,6 +11588,53 @@ if (document.readyState === "loading") {
 window.loadModalWorkers = loadModalWorkers;
 
 
+// --- マイボイスを「サーバー全員に許可」できるようにするスイッチ (サーバー管理者用) ---
+
+async function loadVoiceSharePolicy() {
+  const card = document.getElementById("voice-share-policy-card");
+  const toggle = document.getElementById("voice-share-all-toggle");
+  if (!card || !toggle) return;
+  const guildId = currentGuildId;
+  const isAdmin = Boolean(currentGuildPerms.is_admin || (window.APP_USER_DATA && window.APP_USER_DATA.is_admin));
+  card.style.display = "none";
+  if (!guildId || !isAdmin) return;
+  try {
+    const res = await fetch(`/api/voice_clone/share_policy?guild_id=${encodeURIComponent(guildId)}`, { credentials: "same-origin" });
+    if (!res.ok || guildId !== currentGuildId) return;
+    const data = await res.json();
+    if (guildId !== currentGuildId || !data.available) return;
+    toggle.checked = data.guild_all_enabled;
+    toggle.onchange = () => setVoiceShareAll(guildId, toggle);
+    card.style.display = "";
+  } catch (e) {
+    console.debug("Failed to load voice share policy:", e);
+  }
+}
+
+async function setVoiceShareAll(guildId, toggle) {
+  const enabled = toggle.checked;
+  toggle.disabled = true;
+  try {
+    const res = await fetch(`/api/voice_clone/share_policy?guild_id=${encodeURIComponent(guildId)}`, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ guild_all_enabled: enabled }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || "変更できませんでした");
+    const suffix = data.reset_users ? `（使っていた${data.reset_users}人は既定の話者に戻りました）` : "";
+    showToast((enabled ? "「サーバー全員に許可」を選べるようにしました" : "全員への共有を止めました") + suffix, "success");
+    if (typeof window.loadMyVoiceCloneShares === "function") window.loadMyVoiceCloneShares();
+    loadVoices();
+  } catch (e) {
+    toggle.checked = !enabled;
+    showToast(e.message, "error");
+  } finally {
+    toggle.disabled = false;
+  }
+}
+
 // --- カスタム音声 (サーバー管理者が登録した音声ファイルの声) ---
 
 const CUSTOM_VOICE_RIGHTS_TEXT = {
@@ -12223,22 +12272,30 @@ if (document.readyState === "loading") {
     }
   }
 
+  // いま選んでいる話者に関係なく、マイボイスが使える状態なら共有設定を表示する
+  let shareRequestSeq = 0;
+
   async function loadMyVoiceCloneShares() {
     const panel = document.getElementById("vc-clone-share-panel");
     if (!panel) return;
-    panel.replaceChildren();
+    const seq = ++shareRequestSeq;
     if (!currentGuildId) {
-      const msg = document.createElement("div");
-      msg.style.fontSize = "11px";
-      msg.style.color = "var(--text-muted)";
-      msg.textContent = "共有許可設定は対象サーバー選択後に表示されます（既定は本人限定）。";
-      panel.appendChild(msg);
+      panel.replaceChildren(); // サーバーが決まると switchGuild から読み直す
       return;
     }
     try {
       const r = await fetch("/api/me/voice_clone/shares?guild_id=" + encodeURIComponent(String(currentGuildId)), { credentials: "same-origin" });
-      if (!r.ok) return;
+      if (seq !== shareRequestSeq) return;
+      if (!r.ok) {
+        panel.replaceChildren();
+        return;
+      }
       const data = await r.json();
+      if (seq !== shareRequestSeq) return;
+      if (!data.usable) {
+        panel.replaceChildren();
+        return;
+      }
       const wrap = document.createElement("div");
       wrap.style.border = "1px solid var(--border-color)";
       wrap.style.borderRadius = "10px";
@@ -12250,7 +12307,7 @@ if (document.readyState === "loading") {
       const title = document.createElement("div");
       title.style.fontWeight = "600";
       title.style.fontSize = "12px";
-      title.textContent = "🤝 他メンバーへの共有許可 & ☁️ クラウド推論設定（既定 OFF = 本人限定）";
+      title.textContent = "🤝 他メンバーへの共有許可（既定は本人のみ）";
       wrap.appendChild(title);
 
       const pol = data.guild_policy || {};
@@ -12287,6 +12344,9 @@ if (document.readyState === "loading") {
       idInput.style.padding = "4px 8px";
       const existingIds = (data.shares || []).map((s) => String(s.grantee_user_id)).filter((x) => x !== "0");
       idInput.value = existingIds.join(",");
+      const syncIdInput = () => { idInput.style.display = modeSel.value === "guild_allowlist" ? "" : "none"; };
+      modeSel.addEventListener("change", syncIdInput);
+      syncIdInput();
 
       const consentLbl = document.createElement("label");
       consentLbl.style.display = "flex";
@@ -12324,28 +12384,39 @@ if (document.readyState === "loading") {
       }));
       wrap.appendChild(modeRow);
       wrap.appendChild(consentLbl);
+      if (!pol.guild_all_enabled) {
+        const allNote = document.createElement("div");
+        allNote.style.fontSize = "11px";
+        allNote.style.color = "var(--text-muted)";
+        allNote.textContent = "「サーバー全員に許可」は、サーバー管理者が「サーバー管理 → ボット設定」の「マイボイスの共有」で ON にすると使えます。";
+        wrap.appendChild(allNote);
+      }
 
-      const cloudRow = document.createElement("div");
-      cloudRow.style.display = "flex";
-      cloudRow.style.alignItems = "center";
-      cloudRow.style.gap = "8px";
-      cloudRow.style.fontSize = "11px";
-      const cloudBadge = document.createElement("span");
-      cloudBadge.textContent = "クラウド推論(Modal・管理者専用App): " + (data.cloud_inference_allowed ? "許可中" : "OFF（自宅LANのみ）");
-      cloudRow.appendChild(cloudBadge);
-      cloudRow.appendChild(makeBtn(data.cloud_inference_allowed ? "クラウド推論をOFF" : "クラウド推論を許可", "btn btn-secondary btn-sm", async () => {
-        const cr = await fetch("/api/me/voice_clone/cloud_consent", {
-          method: "POST",
-          credentials: "same-origin",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ allowed: !data.cloud_inference_allowed }),
-        });
-        if (cr.ok) {
-          showToast("クラウド推論同意を更新しました", "success");
+      // 全体設定 (システム統制 → ボイスクローン) が ON のときだけ、自分の声の同意を選べる
+      if (data.cloud_available) {
+        const cloudLbl = document.createElement("label");
+        cloudLbl.style.display = "flex";
+        cloudLbl.style.alignItems = "center";
+        cloudLbl.style.gap = "4px";
+        cloudLbl.style.fontSize = "11px";
+        const cloudChk = document.createElement("input");
+        cloudChk.type = "checkbox";
+        cloudChk.checked = Boolean(data.cloud_inference_allowed);
+        cloudChk.addEventListener("change", async () => {
+          const cr = await fetch("/api/me/voice_clone/cloud_consent", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ allowed: cloudChk.checked }),
+          });
+          const body = await cr.json().catch(() => ({}));
+          showToast(cr.ok ? "クラウドでの合成の設定を保存しました" : (body.error || "保存に失敗しました"), cr.ok ? "success" : "error");
           loadMyVoiceCloneShares();
-        }
-      }));
-      wrap.appendChild(cloudRow);
+        });
+        cloudLbl.appendChild(cloudChk);
+        cloudLbl.appendChild(document.createTextNode("自宅の GPU が使えないとき、自分の声をクラウド（Modal）で合成してよい"));
+        wrap.appendChild(cloudLbl);
+      }
 
       const shares = Array.isArray(data.shares) ? data.shares : [];
       if (shares.length > 0) {
@@ -12378,7 +12449,7 @@ if (document.readyState === "loading") {
         wrap.appendChild(aTxt);
       }
 
-      panel.appendChild(wrap);
+      panel.replaceChildren(wrap);
     } catch (_e) {
       // ignore
     }
@@ -13374,6 +13445,34 @@ if (document.readyState === "loading") {
     }
   }
 
+  async function loadAdminVoiceCloneCloud(enabled = null) {
+    const toggle = document.getElementById("vc-admin-cloud-toggle");
+    if (!toggle || !(window.APP_USER_DATA && window.APP_USER_DATA.is_admin)) return;
+    try {
+      const r = await fetch("/api/admin/voice_clone/cloud", {
+        credentials: "same-origin",
+        ...(enabled === null ? {} : {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ enabled }),
+        }),
+      });
+      const body = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(body.error || "設定を変更できませんでした");
+      toggle.checked = Boolean(body.enabled);
+      toggle.disabled = false;
+      if (enabled !== null) {
+        showToast("クラウド推論を" + (body.enabled ? "ON" : "OFF") + "にしました", "success");
+        loadMyVoiceCloneShares();
+      }
+    } catch (e) {
+      if (enabled !== null) {
+        toggle.checked = !enabled;
+        showToast(e.message, "error");
+      }
+    }
+  }
+
   async function loadAdminVoiceCloneReports() {
     return loadAdminVoiceCloneOverview();
   }
@@ -13391,6 +13490,12 @@ if (document.readyState === "loading") {
     bindClick("vc-admin-overview-refresh-btn", loadAdminVoiceCloneOverview);
     bindClick("vc-admin-config-save-btn", saveAdminVoiceCloneConfig);
     bindClick("vc-admin-health-test-btn", loadAdminVoiceCloneOverview);
+    const cloudToggle = document.getElementById("vc-admin-cloud-toggle");
+    if (cloudToggle && !cloudToggle.dataset.vcBound) {
+      cloudToggle.dataset.vcBound = "1";
+      cloudToggle.addEventListener("change", () => loadAdminVoiceCloneCloud(cloudToggle.checked));
+      loadAdminVoiceCloneCloud();
+    }
     const computeSel = document.getElementById("vc-admin-compute-mode-select");
     if (computeSel && !computeSel.dataset.vcBound) {
       computeSel.dataset.vcBound = "1";
@@ -13406,6 +13511,7 @@ if (document.readyState === "loading") {
     initVoiceCloneUI();
   }
   window.loadMyVoiceClone = loadMyVoiceClone;
+  window.loadMyVoiceCloneShares = loadMyVoiceCloneShares;
   window.loadAdminVoiceCloneOverview = loadAdminVoiceCloneOverview;
   window.loadAdminVoiceCloneReports = loadAdminVoiceCloneReports;
   window.stopAdminVoiceClonePolling = stopAdminVoiceClonePolling;

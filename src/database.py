@@ -4778,6 +4778,30 @@ class Database:
             await db.commit()
         return {"allowlist_enabled": new_allow, "guild_all_enabled": new_all}
 
+    async def set_guild_voice_clone_share_all(
+        self, guild_id: int, enabled: bool, fallback_speaker: str = "nanami"
+    ) -> int:
+        """「サーバー全員に許可」の可否を切り替える。OFF では全員共有の声を使用中の人を既定話者へ戻し、人数を返す。
+
+        持ち主の共有設定は残すため、再び ON にすると元の共有が有効になる。
+        """
+        gid = int(guild_id)
+        await self.set_guild_voice_clone_share_policy(gid, guild_all_enabled=enabled)
+        if enabled:
+            return 0
+        affected: set[int] = set()
+        async with self.get_connection() as db:
+            async with db.execute(
+                "SELECT owner_user_id FROM voice_clone_shares WHERE guild_id = ? AND grantee_user_id = 0", (gid,)
+            ) as cur:
+                owners = [int(r[0]) for r in await cur.fetchall()]
+            for owner in owners:
+                affected.update(await self._reset_other_users_clone_speaker(db, owner, fallback_speaker, guild_id=gid))
+            await db.commit()
+        for uid in affected:
+            self.invalidate_user_cache(user_id=uid)
+        return len(affected)
+
     async def check_voice_clone_share_grant(self, owner_id: int, guild_id: int, requester_id: int) -> bool:
         """キャッシュ非経由で共有許可とギルドポリシー（U2 折衷）を厳密検証。"""
         oid, gid, rid = int(owner_id), int(guild_id), int(requester_id)
@@ -5111,6 +5135,15 @@ class Database:
                 (oid, max(1, min(500, int(limit or 100)))),
             ) as cur:
                 return [dict(r) for r in await cur.fetchall()]
+
+    async def is_voice_clone_cloud_enabled(self) -> bool:
+        """Bot 全体でクラウド推論 (Modal) を使うか。未設定なら、同意済みの人がいる場合だけ従来どおり有効。"""
+        value = await self.get_credential("voice_clone_cloud_enabled")
+        if value:
+            return value == "1"
+        async with self.get_connection() as db:
+            async with db.execute("SELECT 1 FROM voice_clone_profiles WHERE cloud_inference_allowed = 1 LIMIT 1") as cur:
+                return await cur.fetchone() is not None
 
     async def set_voice_clone_cloud_consent(
         self,

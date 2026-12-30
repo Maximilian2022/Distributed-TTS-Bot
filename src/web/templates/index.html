@@ -1226,6 +1226,17 @@
               </form>
             </div>
 
+            <!-- マイボイスの全員共有の許可 (サーバー管理者のみ JS で表示) -->
+            <div id="voice-share-policy-card" class="card" style="display:none;margin-top:24px;">
+              <h3 style="margin:0 0 4px 0;font-size:16px;font-weight:700;">🤝 マイボイスの共有</h3>
+              <label style="display:flex;gap:8px;align-items:center;font-size:14px;cursor:pointer;margin:12px 0 6px 0;">
+                <input type="checkbox" id="voice-share-all-toggle"> メンバーが、自分のマイボイスを「サーバー全員に許可」できるようにする
+              </label>
+              <div style="font-size:12px;color:var(--text-muted);line-height:1.6;">
+                ON にしただけでは共有されません。声の持ち主が「マイ音声設定」で「サーバー全員に許可」を選ぶと、ほかのメンバーが使えるようになります。OFF にすると全員への共有が止まり、使っていた人は既定の話者に戻ります。
+              </div>
+            </div>
+
             <!-- カスタム音声 (サーバー管理者のみ JS で表示) -->
             <div id="custom-voices-card" class="card" style="display:none;margin-top:24px;">
               <h3 style="margin:0 0 4px 0;font-size:16px;font-weight:700;">🎤 カスタム音声</h3>
@@ -1997,6 +2008,17 @@
                 <div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap;">
                   <button type="button" class="btn btn-primary btn-sm" id="vc-admin-config-save-btn">設定を保存</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="vc-admin-health-test-btn">🩺 疎通テスト</button>
+                </div>
+              </div>
+
+              <!-- クラウド推論の全体設定 -->
+              <div class="card" id="vc-admin-cloud-card" style="margin-bottom:18px;padding:18px;">
+                <h3 style="margin:0 0 4px 0;font-size:15px;">☁️ クラウド推論（Modal・管理者専用 App）</h3>
+                <label style="display:flex;gap:8px;align-items:center;font-size:13px;cursor:pointer;margin:10px 0 6px 0;">
+                  <input type="checkbox" id="vc-admin-cloud-toggle" disabled> 自宅の GPU が使えないとき、マイボイスをクラウドで合成する
+                </label>
+                <div style="font-size:12px;color:var(--text-muted);line-height:1.6;">
+                  OFF の間は、声のデータを自宅の LAN の外へ送りません。ON にすると、あなたの声はすぐに対象になります。ほかの人の声は、本人が「マイ音声設定」で許可した場合だけ対象になります。
                 </div>
               </div>
 

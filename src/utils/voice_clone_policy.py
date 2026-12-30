@@ -92,7 +92,8 @@ async def authorize_clone_use(
     if expected_epoch is not None and cur_epoch != int(expected_epoch):
         return None
 
-    cloud_ok = bool(rec.get("cloud_inference_allowed", 0))
+    # クラウド推論は、Bot 管理者の全体設定と声の持ち主の同意の両方がそろったときだけ使う
+    cloud_ok = bool(rec.get("cloud_inference_allowed", 0)) and await db.is_voice_clone_cloud_enabled()
 
     # 本人利用
     if req_uid == owner_id:

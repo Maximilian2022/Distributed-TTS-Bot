@@ -674,6 +674,8 @@ class WebServer(CustomVoiceApiMixin):
         self.app.router.add_get("/api/me/voice_clone/progress", self.api_get_my_voice_clone_progress)
         self.app.router.add_get("/api/me/voice_clone/shares", self.api_get_my_voice_clone_shares)
         self.app.router.add_post("/api/me/voice_clone/shares", self.api_set_my_voice_clone_shares)
+        self.app.router.add_get("/api/voice_clone/share_policy", self.api_get_voice_clone_share_policy)
+        self.app.router.add_post("/api/voice_clone/share_policy", self.api_set_voice_clone_share_policy)
         self.app.router.add_delete("/api/me/voice_clone/shares/{guild_id}/{grantee_id}", self.api_delete_my_voice_clone_share)
         self.app.router.add_post("/api/me/voice_clone/cloud_consent", self.api_set_my_voice_clone_cloud_consent)
         self.app.router.add_post("/api/admin/voice_clone/emergency_stop_sharing", self.api_admin_voice_clone_emergency_stop_sharing)
@@ -693,6 +695,8 @@ class WebServer(CustomVoiceApiMixin):
         self.app.router.add_get("/api/admin/voice_clone/overview", self.api_admin_voice_clone_overview)
         self.app.router.add_post("/api/admin/voice_clone/setup_key", self.api_admin_voice_clone_setup_key)
         self.app.router.add_post("/api/admin/voice_clone/config", self.api_admin_voice_clone_config)
+        self.app.router.add_get("/api/admin/voice_clone/cloud", self.api_admin_voice_clone_cloud)
+        self.app.router.add_post("/api/admin/voice_clone/cloud", self.api_admin_voice_clone_cloud)
         self.app.router.add_post("/api/admin/voice_clone/deploy", self.api_admin_voice_clone_deploy)
         self.app.router.add_post("/api/admin/voice_clone/stop", self.api_admin_voice_clone_stop)
         self.app.router.add_get("/api/admin/voice_clone/worker_status", self.api_admin_voice_clone_worker_status)
@@ -4428,9 +4432,14 @@ class WebServer(CustomVoiceApiMixin):
             if (gid and hasattr(self.db, "get_guild_voice_clone_share_policy"))
             else {"allowlist_enabled": True, "guild_all_enabled": False}
         )
+        # 共有はサーバーごとの設定なので、選択中のサーバーの許可内容から求める
+        grantees = {s["grantee_user_id"] for s in shares}
+        share_mode = "guild_all" if "0" in grantees else ("guild_allowlist" if grantees else "private")
         return web.json_response(
             {
-                "share_mode": str((prof or {}).get("share_mode") or "private"),
+                "usable": bool(prof and prof.get("status") == "active" and self._get_vc_crypto().is_enabled()),
+                "share_mode": share_mode,
+                "cloud_available": await self.db.is_voice_clone_cloud_enabled(),
                 "share_epoch": int((prof or {}).get("share_epoch", 1) or 1),
                 "cloud_inference_allowed": bool((prof or {}).get("cloud_inference_allowed", 0)),
                 "guild_policy": guild_policy,
@@ -4439,6 +4448,37 @@ class WebServer(CustomVoiceApiMixin):
             },
             headers={"Cache-Control": "no-store"},
         )
+
+    async def _require_guild_admin(self, request: web.Request) -> Any:
+        guild, perms = await self._get_guild_and_perms(request, request.query.get("guild_id"))
+        if not perms["is_admin"]:
+            raise web.HTTPForbidden(
+                text=json.dumps({"error": "変更できるのはサーバー管理者だけです。"}), content_type="application/json"
+            )
+        return guild
+
+    async def api_get_voice_clone_share_policy(self, request: web.Request) -> web.Response:
+        guild = await self._require_guild_admin(request)
+        policy = await self.db.get_guild_voice_clone_share_policy(guild.id)
+        return web.json_response(
+            {"available": self._get_vc_crypto().is_enabled(), "guild_all_enabled": policy["guild_all_enabled"]},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def api_set_voice_clone_share_policy(self, request: web.Request) -> web.Response:
+        """サーバー管理者が、マイボイスの「サーバー全員に許可」を選べるようにするかを切り替える。"""
+        guild = await self._require_guild_admin(request)
+        try:
+            enabled = (await request.json()).get("guild_all_enabled")
+        except Exception:
+            enabled = None
+        if not isinstance(enabled, bool):
+            return web.json_response({"error": "guild_all_enabled must be true or false"}, status=400)
+        reset_users = await self.db.set_guild_voice_clone_share_all(
+            guild.id, enabled, fallback_speaker=self.config.default_speaker or "nanami"
+        )
+        logger.info(f"[VoiceClone] Share with whole guild {guild.id} set to {enabled} (reset_users={reset_users})")
+        return web.json_response({"success": True, "guild_all_enabled": enabled, "reset_users": reset_users})
 
     async def api_set_my_voice_clone_shares(self, request: web.Request) -> web.Response:
         user = self._require_auth(request)
@@ -4508,6 +4548,8 @@ class WebServer(CustomVoiceApiMixin):
         except Exception:
             return web.json_response({"error": "Invalid JSON body"}, status=400)
         allowed = bool(data.get("allowed", False))
+        if allowed and not await self.db.is_voice_clone_cloud_enabled():
+            return web.json_response({"error": "クラウド推論は Bot 管理者が OFF にしています。"}, status=400)
         prof = await self.db.set_voice_clone_cloud_consent(uid, allowed=allowed)
         if not prof:
             return web.json_response({"error": "先にマイボイスクローンの利用同意を完了してください。"}, status=404)
@@ -4926,6 +4968,24 @@ class WebServer(CustomVoiceApiMixin):
             "selector_url": selector_url,
             "timeout_seconds": timeout_sec,
         })
+
+    async def api_admin_voice_clone_cloud(self, request: web.Request) -> web.Response:
+        """クラウド推論の全体設定。変更した管理者自身の声には同じ選択を適用し、ほかの人の声は本人の同意に従う。"""
+        await self._require_admin(request)
+        if request.method == "POST":
+            try:
+                enabled = (await request.json()).get("enabled")
+            except Exception:
+                enabled = None
+            if not isinstance(enabled, bool):
+                return web.json_response({"error": "enabled must be true or false"}, status=400)
+            await self.db.set_credential("voice_clone_cloud_enabled", "1" if enabled else "0")
+            uid = int(self._require_auth(request).get("user_id") or 0)
+            if uid > 0:
+                await self.db.set_voice_clone_cloud_consent(uid, allowed=enabled)
+        return web.json_response(
+            {"enabled": await self.db.is_voice_clone_cloud_enabled()}, headers={"Cache-Control": "no-store"}
+        )
 
     async def api_admin_voice_clone_deploy(self, request: web.Request) -> web.Response:
         await self._require_admin(request)

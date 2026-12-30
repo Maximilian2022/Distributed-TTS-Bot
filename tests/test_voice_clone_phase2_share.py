@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from aiohttp.web import HTTPForbidden
 
 from src.cache_manager import CacheManager
 from src.database import Database
@@ -84,6 +88,60 @@ class TestPhase2Sharing(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(new_sep, prev_sep)
         gs = await self.db.get_guild_user_settings(gid, grantee)
         self.assertEqual(gs["speaker_id"], "nanami")
+
+    async def test_share_all_switch(self):
+        owner, other, member, gid = 50001, 50004, 50002, 9001
+        await self._create_active_owner(owner)
+        await self._create_active_owner(other)
+        spk = f"clone:{owner}"
+
+        web = WebServer.__new__(WebServer)
+        web.db, web.cache_manager = self.db, self.cache
+        web.config = SimpleNamespace(default_speaker="nanami", db_path=self.db_path, data_dir=self.tmpdir.name)
+        web._require_auth = lambda request: {"user_id": owner}
+        perms = {"is_admin": False, "has_role": True}
+
+        async def _perms(request, guild_id):
+            return SimpleNamespace(id=int(guild_id)), perms
+
+        web._get_guild_and_perms = _perms
+
+        def _request(body=None, guild_id=gid):
+            return SimpleNamespace(query={"guild_id": str(guild_id)}, json=AsyncMock(return_value=body))
+
+        async def _shares(guild_id=gid):
+            return json.loads((await web.api_get_my_voice_clone_shares(_request(guild_id=guild_id))).text)
+
+        # 管理ロールだけの人は変更できない
+        with self.assertRaises(HTTPForbidden):
+            await web.api_set_voice_clone_share_policy(_request({"guild_all_enabled": True}))
+        perms["is_admin"] = True
+        self.assertEqual((await web.api_set_voice_clone_share_policy(_request({"guild_all_enabled": "yes"}))).status, 400)
+        self.assertFalse(json.loads((await web.api_get_voice_clone_share_policy(_request())).text)["guild_all_enabled"])
+
+        # ON にしただけでは共有されず、持ち主が選ぶと使える
+        await web.api_set_voice_clone_share_policy(_request({"guild_all_enabled": True}))
+        self.assertIsNone(await authorize_clone_use(self.db, spk, member, guild_id=gid))
+        await self.db.set_voice_clone_share_config(owner, gid, "guild_all", [])
+        await self.db.set_voice_clone_share_config(other, gid, "guild_allowlist", [member + 1])
+        self.assertIsNotNone(await authorize_clone_use(self.db, spk, member, guild_id=gid))
+        await self.db.update_user_settings(user_id=member, speaker_id=spk, guild_id=gid)
+        await self.db.update_user_settings(user_id=member + 1, speaker_id=f"clone:{other}", guild_id=gid)
+
+        # 共有欄は選択中のサーバーの設定を返す
+        data = await _shares()
+        self.assertEqual((data["usable"], data["share_mode"]), (True, "guild_all"))
+        self.assertEqual((await _shares(gid + 1))["share_mode"], "private")
+
+        # OFF にすると全員共有だけが止まり、個別許可は残る
+        res = json.loads((await web.api_set_voice_clone_share_policy(_request({"guild_all_enabled": False}))).text)
+        self.assertEqual(res["reset_users"], 1)
+        self.assertIsNone(await authorize_clone_use(self.db, spk, member, guild_id=gid))
+        self.assertEqual((await self.db.get_guild_user_settings(gid, member))["speaker_id"], "nanami")
+        self.assertEqual((await self.db.get_guild_user_settings(gid, member + 1))["speaker_id"], f"clone:{other}")
+
+        await self.db.update_voice_clone_profile_state(owner, status="pending_approval")
+        self.assertFalse((await _shares())["usable"])
 
     async def test_shared_cache_isolation_and_purge(self):
         owner, grantee = 60001, 60002

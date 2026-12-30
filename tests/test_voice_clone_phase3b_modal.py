@@ -5,12 +5,15 @@ from __future__ import annotations
 import os
 import tempfile
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 from src.cloud.voice_clone_modal_template import build_voice_clone_modal_bundle
 from src.database import Database
 from src.tts.voice_clone_client import VoiceCloneEnginePool
 from src.utils.voice_clone_crypto import VoiceCloneCrypto
+from src.utils.voice_clone_policy import authorize_clone_use
+from src.web.server import WebServer
 
 
 class TestPhase3bModal(unittest.IsolatedAsyncioTestCase):
@@ -75,6 +78,45 @@ class TestPhase3bModal(unittest.IsolatedAsyncioTestCase):
             "proxy_key": "pk",
             "proxy_secret": "ps",
         }))
+
+    async def test_cloud_needs_global_switch_and_owner_consent(self):
+        admin, member = 910001, 910002
+        for uid in (admin, member):
+            dek = self.crypto.generate_user_dek()
+            await self.db.upsert_voice_clone_consent(uid, "v1", self.crypto.wrap_dek(dek, uid))
+            await self.db.update_voice_clone_profile_state(uid, status="active")
+
+        async def _allowed(uid):
+            return (await authorize_clone_use(self.db, f"clone:{uid}", uid)).cloud_inference_allowed
+
+        web = WebServer.__new__(WebServer)
+        web.db, web._require_admin, user = self.db, AsyncMock(), {"user_id": admin}
+        web._require_auth = lambda request: user
+
+        def _post(body):
+            return SimpleNamespace(method="POST", json=AsyncMock(return_value=body))
+
+        self.assertFalse(await self.db.is_voice_clone_cloud_enabled())
+        user["user_id"] = member
+        self.assertEqual((await web.api_set_my_voice_clone_cloud_consent(_post({"allowed": True}))).status, 400)
+
+        # 管理者が ON にしても、対象は管理者自身の声だけ
+        user["user_id"] = admin
+        self.assertEqual((await web.api_admin_voice_clone_cloud(_post({"enabled": "yes"}))).status, 400)
+        await web.api_admin_voice_clone_cloud(_post({"enabled": True}))
+        self.assertEqual((await _allowed(admin), await _allowed(member)), (True, False))
+        user["user_id"] = member
+        self.assertEqual((await web.api_set_my_voice_clone_cloud_consent(_post({"allowed": True}))).status, 200)
+        self.assertTrue(await _allowed(member))
+
+        # 全体を OFF にすると、同意済みの人の声も送らない
+        user["user_id"] = admin
+        await web.api_admin_voice_clone_cloud(_post({"enabled": False}))
+        self.assertEqual((await _allowed(admin), await _allowed(member)), (False, False))
+
+        # 全体設定がまだない既存環境では、以前の同意をそのまま有効にする
+        await self.db.set_credential("voice_clone_cloud_enabled", "")
+        self.assertTrue(await _allowed(member))
 
     async def test_cloud_consent_default_off(self):
         uid = 90001
