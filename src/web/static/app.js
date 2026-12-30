@@ -686,6 +686,8 @@ function renderVoiceChips() {
       styleText = displayName.substring(idx);
       displayName = displayName.substring(0, idx).trim();
     }
+    // 狭い枠で名前が切れないよう短くする（合成音声の表記は詳細パネルとツールチップに出る）
+    if (voice.is_clone) styleText = styleText.replace("・合成音声", "");
 
     const chip = document.createElement("div");
     chip.className = `voice-chip ${isSaved ? 'saved-active' : ''} ${isSelected ? 'selected' : ''}`.trim();
