@@ -44,6 +44,28 @@ TARGET_RMS = 10 ** (-23.0 / 20.0)  # -23 LUFS 相当
 MAX_TEXT_LEN = 300
 MAX_REF_BYTES = 15 * 1024 * 1024  # 15 MB
 MAX_COND_CACHE = 32
+ALLOWED_PRECISION_MODES = ("auto", "fp32", "bf16_autocast", "bf16_weights", "bf16")
+
+
+def _cast_t3_cond_for_dtype(t3_cond: Any, device: str, dtype: Any, torch_mod: Any) -> Any:
+    """`T3Cond` の浮動小数点テンソルのみを指定 dtype/device へコピー変換する (整数テンソルは維持)。"""
+    try:
+        from copy import copy as _shallow_copy
+
+        cloned = _shallow_copy(t3_cond)
+        for attr in ("speaker_emb", "clap_emb", "emotion_adv", "cond_prompt_speech_emb"):
+            val = getattr(cloned, attr, None)
+            if val is not None and torch_mod.is_tensor(val):
+                setattr(cloned, attr, val.to(device=device, dtype=dtype))
+        toks = getattr(cloned, "cond_prompt_speech_tokens", None)
+        if toks is not None and torch_mod.is_tensor(toks):
+            setattr(cloned, "cond_prompt_speech_tokens", toks.to(device=device))
+        # cond_prompt_speech_emb は prepare_conditioning で再生成できるよう None にして不整合防止
+        if getattr(cloned, "cond_prompt_speech_tokens", None) is not None and hasattr(cloned, "cond_prompt_speech_emb"):
+            cloned.cond_prompt_speech_emb = None
+        return cloned
+    except Exception:
+        return t3_cond
 
 
 def _normalize_wav_24k_mono(audio: np.ndarray, sr: int) -> bytes:
@@ -158,18 +180,56 @@ class ChatterboxAudioSealBackend:
         self.last_timing: Dict[str, Any] = {}
         self._s3gen_bf16_disabled: bool = False
 
-    def _resolve_precision(self, cuda_ok: bool, torch_mod: Any) -> str:
-        if not cuda_ok or self.precision_mode == "fp32":
+    def _resolve_precision(self, cuda_ok: bool, torch_mod: Any, mode_override: Optional[str] = None) -> str:
+        mode = str(mode_override if mode_override is not None else self.precision_mode).strip().lower()
+        if not cuda_ok or mode == "fp32":
             return "fp32"
-        if self.precision_mode in ("auto", "bf16"):
-            try:
-                major, _minor = torch_mod.cuda.get_device_capability()
-                bf16_ok = bool(getattr(torch_mod.cuda, "is_bf16_supported", lambda: False)())
-                if major >= 8 and bf16_ok:
-                    return "bf16"
-            except Exception as e:
-                logger.debug(f"[VoiceCloneEngine] bf16 capability probe fallback to fp32: {e}")
+        try:
+            major, _minor = torch_mod.cuda.get_device_capability()
+            bf16_ok = bool(getattr(torch_mod.cuda, "is_bf16_supported", lambda: False)())
+        except Exception as e:
+            logger.debug(f"[VoiceCloneEngine] bf16 capability probe fallback to fp32: {e}")
+            return "fp32"
+        if major < 8 or not bf16_ok:
+            return "fp32"
+        if mode == "bf16_autocast":
+            return "bf16_autocast"
+        if mode in ("auto", "bf16_weights", "bf16"):
+            return "bf16_weights"
         return "fp32"
+
+    def _apply_t3_weight_precision(self, precision: str, torch_mod: Any) -> str:
+        t3 = getattr(self.model, "t3", None)
+        if t3 is None or not hasattr(t3, "to"):
+            return "fp32" if precision == "bf16_weights" else precision
+        if precision == "bf16_weights":
+            t3.to(dtype=torch_mod.bfloat16)
+            return "bf16_weights"
+        t3.to(dtype=torch_mod.float32)
+        return precision
+
+    def set_precision(self, mode: str) -> Dict[str, Any]:
+        """推論精度モードを実行時に安全切替する (ベンチマーク・検証用)。"""
+        clean = str(mode or "").strip().lower()
+        if clean not in ALLOWED_PRECISION_MODES:
+            raise ValueError(f"Unsupported precision mode: {clean}")
+        self.ensure_loaded()
+        self._restore_to_cuda_if_offloaded()
+        import torch
+
+        self.precision_mode = clean
+        cuda_ok = (self.device == "cuda")
+        target_prec = self._resolve_precision(cuda_ok, torch, mode_override=clean)
+        self.active_precision = self._apply_t3_weight_precision(target_prec, torch)
+        self._s3gen_bf16_disabled = False
+        self._cond_cache.clear()
+        if cuda_ok:
+            try:
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
+        logger.info(f"[VoiceCloneEngine] Switched precision mode={clean} -> active={self.active_precision}")
+        return self.status()
 
     def offload_to_cpu(self) -> bool:
         """無通信時の VRAM 解放: モデル・透かし器を CPU へ退避し cond キャッシュを破棄して empty_cache() する。"""
@@ -214,6 +274,12 @@ class ChatterboxAudioSealBackend:
                 self.model.device = "cuda"
             except Exception:
                 pass
+        # model.to("cuda") 後に t3 の重み dtype を確実に復元
+        try:
+            import torch
+            self.active_precision = self._apply_t3_weight_precision(self.active_precision, torch)
+        except Exception:
+            pass
         if self.watermarker is not None and self.watermarker_device == "cuda":
             try:
                 self.watermarker.to("cuda")
@@ -346,6 +412,7 @@ class ChatterboxAudioSealBackend:
                     self.model = ChatterboxMultilingualTTS.from_pretrained(self.device)
             self.model_loaded = True
             self._load_error = None
+            self.active_precision = self._apply_t3_weight_precision(self.active_precision, torch)
             logger.info(
                 f"Loaded Chatterbox Multilingual on {self.device} "
                 f"(rev={MODEL_REVISION}, precision={self.active_precision})"
@@ -471,29 +538,69 @@ class ChatterboxAudioSealBackend:
                 text_tokens = F.pad(text_tokens, (1, 0), value=sot)
                 text_tokens = F.pad(text_tokens, (0, 1), value=eot)
 
-                use_bf16 = (self.device == "cuda" and self.active_precision == "bf16")
+                use_bf16_autocast = (self.device == "cuda" and self.active_precision == "bf16_autocast")
+                use_bf16_weights = (self.device == "cuda" and self.active_precision == "bf16_weights")
                 amp_ctx = (
                     torch.amp.autocast("cuda", dtype=torch.bfloat16)
-                    if use_bf16
+                    if use_bf16_autocast
                     else contextlib.nullcontext()
                 )
                 max_new_tokens = _compute_max_new_tokens(text)
+
+                t3_cond_in = (
+                    _cast_t3_cond_for_dtype(conds.t3, self.device, torch.bfloat16, torch)
+                    if use_bf16_weights
+                    else _cast_t3_cond_for_dtype(conds.t3, self.device, torch.float32, torch)
+                )
 
                 hook_snap = _snapshot_t3_hooks(self.model)
                 t_t3_0 = time.monotonic()
                 try:
                     with torch.inference_mode():
-                        with amp_ctx:
-                            speech_tokens = self.model.t3.inference(
-                                t3_cond=conds.t3,
-                                text_tokens=text_tokens,
-                                max_new_tokens=max_new_tokens,
-                                temperature=0.8,
-                                cfg_weight=float(cfg_weight),
-                                repetition_penalty=2.0,
-                                min_p=0.05,
-                                top_p=1.0,
-                            )
+                        if use_bf16_weights:
+                            try:
+                                speech_tokens = self.model.t3.inference(
+                                    t3_cond=t3_cond_in,
+                                    text_tokens=text_tokens,
+                                    max_new_tokens=max_new_tokens,
+                                    temperature=0.8,
+                                    cfg_weight=float(cfg_weight),
+                                    repetition_penalty=2.0,
+                                    min_p=0.05,
+                                    top_p=1.0,
+                                )
+                            except Exception as t3_err:
+                                logger.warning(
+                                    f"[VoiceCloneEngine] t3 bf16_weights error ({t3_err}); falling back to fp32."
+                                )
+                                _cleanup_t3_hooks(hook_snap)
+                                self.model.t3.to(dtype=torch.float32)
+                                self.active_precision = "fp32"
+                                use_bf16_weights = False
+                                t3_cond_fp32 = _cast_t3_cond_for_dtype(conds.t3, self.device, torch.float32, torch)
+                                hook_snap = _snapshot_t3_hooks(self.model)
+                                speech_tokens = self.model.t3.inference(
+                                    t3_cond=t3_cond_fp32,
+                                    text_tokens=text_tokens,
+                                    max_new_tokens=max_new_tokens,
+                                    temperature=0.8,
+                                    cfg_weight=float(cfg_weight),
+                                    repetition_penalty=2.0,
+                                    min_p=0.05,
+                                    top_p=1.0,
+                                )
+                        else:
+                            with amp_ctx:
+                                speech_tokens = self.model.t3.inference(
+                                    t3_cond=t3_cond_in,
+                                    text_tokens=text_tokens,
+                                    max_new_tokens=max_new_tokens,
+                                    temperature=0.8,
+                                    cfg_weight=float(cfg_weight),
+                                    repetition_penalty=2.0,
+                                    min_p=0.05,
+                                    top_p=1.0,
+                                )
                 finally:
                     _cleanup_t3_hooks(hook_snap)
                 t_t3_1 = time.monotonic()
@@ -503,7 +610,7 @@ class ChatterboxAudioSealBackend:
 
                 t_s3_0 = time.monotonic()
                 with torch.inference_mode():
-                    if use_bf16 and not self._s3gen_bf16_disabled:
+                    if use_bf16_autocast and not self._s3gen_bf16_disabled:
                         try:
                             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                                 wav_tensor, _ = self.model.s3gen.inference(
@@ -512,7 +619,7 @@ class ChatterboxAudioSealBackend:
                                 )
                         except Exception as s3_err:
                             logger.warning(
-                                f"[VoiceCloneEngine] s3gen bf16 error ({s3_err}); disabling bf16 for s3gen and retrying in FP32."
+                                f"[VoiceCloneEngine] s3gen bf16_autocast error ({s3_err}); disabling bf16 for s3gen and retrying in FP32."
                             )
                             self._s3gen_bf16_disabled = True
                             wav_tensor, _ = self.model.s3gen.inference(
@@ -607,6 +714,16 @@ class ChatterboxAudioSealBackend:
 
     def status(self) -> dict:
         cuda_avail = self._probe_cuda_available()
+        vram_alloc_mb = 0.0
+        vram_resv_mb = 0.0
+        if cuda_avail:
+            try:
+                import torch
+
+                vram_alloc_mb = round(torch.cuda.memory_allocated() / (1024 * 1024), 1)
+                vram_resv_mb = round(torch.cuda.memory_reserved() / (1024 * 1024), 1)
+            except Exception:
+                pass
         return {
             "device": "cuda" if cuda_avail else "cpu",
             "cuda_required": self.require_cuda,
@@ -618,6 +735,8 @@ class ChatterboxAudioSealBackend:
             "watermarker_device": self.watermarker_device,
             "precision": self.active_precision,
             "cond_cache_size": len(self._cond_cache),
+            "vram_allocated_mb": vram_alloc_mb,
+            "vram_reserved_mb": vram_resv_mb,
             "offloaded_to_cpu": self.offloaded_to_cpu,
             "image_tag": self.image_tag,
             "load_error": self._load_error,
@@ -779,9 +898,35 @@ def create_app(
             headers=headers,
         )
 
+    async def handle_precision(request: web.Request) -> web.Response:
+        if not resolved_secret:
+            return web.json_response({"error": "Engine shared secret is not configured"}, status=503)
+        presented = _extract_bearer_token(request)
+        if not presented or not hmac.compare_digest(presented, resolved_secret):
+            return web.json_response({"error": "Unauthorized"}, status=401)
+        if not hasattr(engine, "set_precision"):
+            return web.json_response({"error": "Precision switching not supported"}, status=501)
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
+        mode = str(payload.get("precision") or "").strip().lower()
+        if mode not in ALLOWED_PRECISION_MODES:
+            return web.json_response({"error": f"Invalid precision: {mode}"}, status=400)
+        async with sem:
+            try:
+                st = await asyncio.get_running_loop().run_in_executor(None, engine.set_precision, mode)
+            except ValueError as e:
+                return web.json_response({"error": str(e)}, status=400)
+            except Exception as e:
+                logger.exception(f"Precision switch failed: {e}")
+                return web.json_response({"error": "Precision switch failed"}, status=500)
+        return web.json_response({"success": True, **st})
+
     app = web.Application(client_max_size=24 * 1024 * 1024)
     app.router.add_get("/health", handle_health)
     app.router.add_post("/v1/synthesize", handle_synthesize)
+    app.router.add_post("/v1/precision", handle_precision)
 
     idle_offload_sec = max(0, int(os.getenv("VOICE_CLONE_IDLE_OFFLOAD_SEC", "900") or 0))
     if idle_offload_sec > 0 and hasattr(engine, "offload_to_cpu"):

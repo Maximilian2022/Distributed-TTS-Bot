@@ -404,3 +404,24 @@ class TestVoiceClonePhaseB(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(r.status, 200)
             self.assertIn("X-VoiceClone-Timing", r.headers)
             self.assertIn("prec=bf16", r.headers["X-VoiceClone-Timing"])
+
+            # POST /v1/precision の認証ガード & 正常切替
+            backend.set_precision = lambda mode: {**backend.status(), "precision": mode, "vram_allocated_mb": 1234.5}
+            rp_unauth = await client.post("/v1/precision", json={"precision": "fp32"})
+            self.assertEqual(rp_unauth.status, 401)
+            rp_bad = await client.post(
+                "/v1/precision",
+                json={"precision": "invalid"},
+                headers={"Authorization": "Bearer sec-timing"},
+            )
+            self.assertEqual(rp_bad.status, 400)
+            rp_ok = await client.post(
+                "/v1/precision",
+                json={"precision": "bf16_weights"},
+                headers={"Authorization": "Bearer sec-timing"},
+            )
+            self.assertEqual(rp_ok.status, 200)
+            rp_data = await rp_ok.json()
+            self.assertTrue(rp_data["success"])
+            self.assertEqual(rp_data["precision"], "bf16_weights")
+            self.assertEqual(rp_data["vram_allocated_mb"], 1234.5)

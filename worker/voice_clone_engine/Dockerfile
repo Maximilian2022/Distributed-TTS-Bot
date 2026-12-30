@@ -7,7 +7,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     NVIDIA_VISIBLE_DEVICES=all \
     NVIDIA_DRIVER_CAPABILITIES=compute,utility \
     VOICE_CLONE_REQUIRE_CUDA=1 \
-    VOICE_CLONE_IMAGE_TAG=cu124-v1.0.1 \
+    VOICE_CLONE_IMAGE_TAG=cu124-v1.0.2 \
     HF_HOME=/var/cache/huggingface
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
