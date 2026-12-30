@@ -1062,3 +1062,79 @@
 - **ドキュメント更新**:
   - `README.md` / `README.en.md`: 誇張表現・個人環境表現（「自分用」「AIの助け」「GTX 1080」「既定 $28」等）を除去し、事実ベースの上品なトーンへ統一。`pycord` → `discord.py` 修正、Release/Docker Pulls 動的バッジ追加、対応エンジン一覧・Mermaid 図・機能 1〜11 網羅（VoiceClone・Modal・Hayamimi Live STT・翻訳・防災速報・Gemini 読み学習補助・マルチ Bot プール・HA・WebUI 認証/構成）・全 17 スラッシュコマンド表・`madpiero/ttsbot-mecari:20261227` 同期。
   - 先行修正済みの `src/web/static/app.js`（CPU デプロイ UI 修正）および `tests/test_voice_clone_admin_deploy.py` とあわせてコミット・プッシュ。
+
+## 2026-12-30 21:21 JST — VoiceClone 推論エンジン `cu124-v1.0.1` 高速化実装・RTX 3090 実測ベンチマーク
+- **実装内容**（コミット `f71a0dc` / Release `Distributed-TTS-Bot-v2026.12.30.170` / イメージ `madpiero/ttsbot-voice-clone:cu124-v1.0.1`）:
+  - 参照話者特徴 (`conds`) の SHA-256 + `exaggeration` LRU キャッシュ（最大 32 件、`offload_to_cpu()` 時クリア）。
+  - `chatterbox-tts==0.1.7` の `AlignmentStreamAnalyzer` forward hook 蓄積リークを推論前後差分で完全除去。
+  - 毎リクエスト `torch.cuda.empty_cache()` 廃止（OOM 時のみクリア）。
+  - AudioSeal 電子透かしの CUDA 化（失敗時 CPU 自動フォールバック）、`perth` 二重透かしスキップ。
+  - TF32 有効化、Ampere 以降向け `VOICE_CLONE_PRECISION=auto` (`bf16` autocast)、文字数適応 `max_new_tokens`。
+  - 段階別タイミング計測（`X-VoiceClone-Timing` ヘッダ、`/health` 拡張）。
+- **検証 & RTX 3090 (`192.168.11.200`) 実測 Before/After**:
+  - サンドボックス 24/24 PASS (skipped=1)、残骸ゼロ。Master ローリング反映 `/health 200 OK`。
+  - `'そういう時代なん？'`: `8,955ms` → **`5,051ms` (`srv=4,969ms`, -44%)** [`cond=1ms(hit) t3=3640ms(49tok,13.5it/s) s3gen=1227ms wm=93ms(cuda) post=0ms prec=bf16`]
+  - `'これです'`: `7,784ms` → **`3,945ms` (`srv=3,897ms`, -49%)** [`cond=1ms(hit) t3=2611ms(39tok,14.9it/s) s3gen=1215ms wm=64ms(cuda) post=0ms prec=bf16`]
+  - `'ちょっとテストでーす'`: `10,104ms` → **`6,693ms` (`srv=6,652ms`, -34%)** [`cond=1ms(hit) t3=5241ms(63tok,12.0it/s) s3gen=1311ms wm=90ms(cuda) post=2ms prec=bf16`]
+  - 初回 (`cond_hit=False`, モデルロード込み): `67,646ms` (`cond=1,606ms(miss)` → 2回目以降 `1ms(hit)`)。出力波形は `rms=0.0708`, `peak=0.50〜0.78` で正常。
+- **新たに特定した改善余地**: `t3` で `torch.amp.autocast(bf16)` を使うと毎回重みキャストが発生し、`18.5 it/s` (FP32) → `12.0〜14.9 it/s` に微減。`VOICE_CLONE_PRECISION=fp32` (TF32 のみ) または重み自体の事前 `bf16` キャスト化 (`v1.0.2`) でさらに高速化可能。
+
+## 2026-12-30 21:52 JST — 漢字省略バグ根治・自動収集通知サイレント化・`cu124-v1.0.2` 3 方式 A/B/C 実測比較
+- **1. 文字省略・謎読みバグ根治**（コミット `f416b77`）:
+  - 原因: `src/tts/voice_clone_client.py` が `get_sudachi_tokenizer()` の `(tokenizer, split_mode)` タプル戻り値を展開せず `.tokenize()` を呼んでおり、毎回 `AttributeError` が握り潰されて全漢字が未変換のまま Chatterbox へ渡っていた（`[UNK]` 省略）。
+  - 修正: `src/tts/voice_clone_client.py` で **Mecari ハイブリッド解析を第 1 優先**（英字混在文・フォールバック時はタプル展開修正済み SudachiPy + 数字対応 + 末尾句読点保持）、`src/tts/manager.py` の `resolve_cache_text()` に `voice_clone` 分岐を追加して旧省略キャッシュを自動回避。
+  - 実コンテナ確認: `'何してるの'` → `'なにしてるの'`、`'という機能紹介でした'` → `'とゆーきのーしょーかいでした'`、`'DiscordのURLとGitHubのPR見ておいて'` → `'DiscordのURLとGitHubのPRみておいて'`（漢字残存 0 文字）。
+- **2. 自動収集開始のテキストチャンネル通知を既定サイレント化**（コミット `cda1841`）:
+  - `src/cogs/vc_handler.py`: `_announce_voice_clone_recording_once()` を既定オフに変更（`VOICE_CLONE_ANNOUNCE_COLLECTION=channel` 明示指定時のみ投稿）。サンドボックス 9/9 PASS、Master 無停止反映済み。
+- **3. `cu124-v1.0.2`（`ccfb599`）RTX 3090 3 方式同一条件ベンチマーク**（修正後かな変換・同一参照音声・4 発話平均）:
+  - **案A `bf16_weights`（既定・採用）**: 平均 **4,420 ms** | `t3`: 16.8〜18.3 it/s | `s3gen`: 830〜895 ms | `wm`: 21〜65 ms | VRAM alloc **2,436 MB** / resv **2,850 MB**
+  - **案B `fp32` (TF32)**: 平均 **5,161 ms** | `t3`: 18.0〜18.8 it/s | `s3gen`: 900〜1,008 ms | `wm`: 55〜76 ms | VRAM alloc **3,458 MB** / resv **3,754 MB**
+  - **旧 `bf16_autocast`**: 平均 **6,417 ms** | `t3`: 15.0〜15.9 it/s | `s3gen`: 970〜1,069 ms | `wm`: 33〜82 ms | VRAM alloc **3,453 MB** / resv **4,730 MB**
+  - 全発話 `rms=0.0708`, `peak=0.33〜0.93`（無音・クリップなし）。VRAM 約 1.0〜1.9 GB 削減と高速性を両立する `bf16_weights` を稼働モードとして設定完了（Pascal 等/CPU は自動で `fp32` へフォールバック）。
+
+## 2026-12-30 22:48 JST — VoiceClone `cu124-v1.0.3` 実機ベンチマーク & Claude Opus 5.5 クロスレビュー
+- **実装・公開内容**（コミット `f5de0b4` / GitHub Actions `52756979886` 全ジョブ成功 / イメージ `madpiero/ttsbot-voice-clone:cu124-v1.0.3`）:
+  - `worker/voice_clone_engine/server.py`: `AlignmentStreamAnalyzer` を外した高速 T3 デコードループ（`SDPA` + `StaticCache` + `torch.compile(backend="cudagraphs")`）、S3Gen `n_cfm_timesteps` 調整（既定 `6`）、`TORCH_COMPILE_DISABLE=1` 除去 & AudioSeal `torch.compiler.disable` 保護、`POST /v1/precision` 後方互換拡張。
+  - フォールバック既定タグ 4 箇所（`voice_clone_modal_template.py`, `modal_deployer.py`, `agent.py`, `server.py`）を `cu124-v1.0.3` へ統一。
+  - サンドボックス 4 スイート **38/38 PASS (skipped=1、残骸ゼロ)**、Master `./scripts/rolling_update.sh` 完了（`/health 200 OK`）、RTX 3090 (`worker_MASTERSOMEN2022`) 展開完了。
+- **RTX 3090 実機ベンチマーク結果**（`bf16_weights` / 短文 4 発話）:
+  - `legacy_s10`: 平均 **6,082.5 ms** (`t3`: 15.6〜16.8 it/s, `s3gen`: 970〜1,070 ms, tokens: 72/91/88/65, 暴走 0)
+  - **`legacy_s6`（本番安全退避・現在稼働中）**: 平均 **4,200.2 ms** (`t3`: 16.7〜18.3 it/s, `s3gen`: **537〜621 ms**, tokens: 66/41/78/66, 暴走 0, `rms=0.0708`, `peak=0.53〜0.70`)
+  - `sdpa_s10`: 平均 8,109.8 ms (1/4 暴走 `300 tok`)
+  - `cudagraphs_s10/6/5/4`: すべて初回ウォーム 12.5〜20.6s 後に例外で `sdpa` へフォールバック（`cg_compiled=False`）、1〜3/4 発話で 168〜371 tok の長尺暴走発生。`s3gen_steps` 単体は `10→6→5→4` で `1,000ms → 580ms → 550ms → 427ms` と線形短縮を確認。
+- **Claude Opus 5.5 読み取り専用クロスレビュー (2 ラウンド / `session_id: 40fa3bca-165b-499b-bda1-94ef37daa6f9`)**:
+  - ボード: `scratch/design_voice_clone_speedup_review.md`
+  - 重要合意: ① `cudagraphs` は未計測で `sdpa` 単独では `AlignmentStreamAnalyzer` 除去により暴走する ② `legacy_s10→s6` 差 1,882ms のうち S3Gen 削減は約 440ms、残りは非固定シードのトークン数ブレ ③ 真のボトルネックは T3 の 1 ステップ ~55ms（Python/HF 呼び出し・kernel launch 律速） ④ **`server.py:292` / `docker-compose.yml:36` の既定値 `auto` は次回再起動時に暴走経路へ戻るリスクがあり、P0 (`v1.0.4`) で `_resolve_t3_backend` の `auto` を暫定 `legacy` へ修正すべき** ⑤ 次期 `v1.0.5` では teacher forcing 計測 → `AttentionInterface` 経由の軽量アライメント監視 + 自前 `torch.cuda.CUDAGraph()` 化を推奨（フレーズキャッシュは `src/tts/manager.py:2429-2445` に既存実装ありで撤回済み）。
+- **ステータス**: RTX 3090 本番は `bf16_weights` + `legacy` + `s3gen_steps=6` で安定稼働中。`v1.0.4`（P0 修正）・`v1.0.5`（P1/P2）の実装可否はユーザー判断待ち。
+
+## 2026-12-30 23:43 JST — VoiceClone `cu124-v1.0.4` (P0安全化) & `cu124-v1.0.5` (自前Llama+手動CUDAGraph) 大幅高速化達成
+- **1. `cu124-v1.0.4` (`c851598` / Run `52764688413` success)**:
+  - P0 安全化（`_resolve_t3_backend` の `auto → legacy` 暫定固定、`server.py` / `docker-compose*.yml` 既定 `legacy`、`t3_be` 実態修正、`last_t3_fallback` サニタイズ、`text_tok`/`audio_dur` 追加）。
+  - P1-1 診断・計測（認証付き `GET /v1/diagnostics`, `POST /v1/bench_step`）追加。
+  - RTX 3090 実測（`transformers==5.2.0`, `torch==2.6.0+cu124`）: `legacy_dynamic` `56.2ms/step` (17.8 it/s, prefill 172.6ms)、`sdpa_static` `52.0ms/step` (19.2 it/s, prefill 72.7ms) → Python/HF 呼び出し律速を実証。
+- **2. `cu124-v1.0.5` (`0f6446f` / Run `52768889813` success / サンドボックス 39/39 PASS)**:
+  - 自前 30 層 Llama デコーダ (`_CustomLlamaT3Runner`) + 3 ヘッド軽量アライメント監視 (`_LightweightAlignmentGuard`: 本家同一 `(12,15),(13,11),(9,2)`) + 手動 `torch.cuda.CUDAGraph()`（1 段階 512 固定長キャッシュ、全 GPU 操作を専用単一スレッド executor に集約、`torch.no_grad()` 統一、重み移動・dtype 変更時に自動破棄）。
+  - `Dockerfile`: `VOICE_CLONE_IMAGE_TAG` を `ARG` 化して `COPY server.py` 直後へ移動（次回以降の CI ビルド高速化）。
+- **RTX 3090 実機検証結果 (`bf16_weights` / `s3gen_steps=6`)**:
+  - **teacher forcing & parity** (`steps=30`, `prefill_len=180`):
+    - `legacy`: `57.046ms/step` (**17.5 it/s**), prefill `86.18ms`, VRAM `2,485 / 3,252 MB`
+    - `fast_eager`: `44.467ms/step` (22.5 it/s), prefill `48.59ms`, parity `max_abs_diff = 0.0625`
+    - **`cudagraph`**: **`7.462ms/step` (134.0 it/s / 7.6 倍速)**, prefill **`43.92ms`**, capture `393.3ms`, parity **`max_abs_diff = 0.0625`**, VRAM `2,607 / 2,726 MB`
+  - **実発話 12 発話比較**:
+    - 15 文字以下 11/11 発話: `cudagraph_s6` 平均 **`1,360.8 ms`**（最速 **`1,099 ms`**, **105.2〜121.9 it/s**, 暴走 **0 / 11**） vs `legacy_s6` 平均 `5,252.8 ms`（**約 3.86 倍高速化**）。
+    - 18 文字 1 発話 (`text_tok=24`, 実トークン 136): `_compute_max_new_tokens` (`476`) により `60+476 > 512` 誤判定で安全に `legacy` へフォールバック（`v1.0.6` で `min(max_new_tokens, 512 - prefill_len)` クリップ修正予定）。
+- **本番状態**: RTX 3090 (`worker_MASTERSOMEN2022`) は `cu124-v1.0.5` / `bf16_weights` + **`cudagraph` (`cudagraphs_compiled=true`)** + `s3gen_steps=6` でウォーム稼働中。Master `ttsbot-app-1` `healthy`。`v1.0.5` の `auto` 既定値は安全のため `legacy` 維持中。
+
+## 2026-12-31 01:55 JST — リリース完了実物確認（Irodori-TTS v5 & Chatterbox `cu124-v1.0.6` / `Distributed-TTS-Bot-v2026.12.30.178`）
+- **対象コミット・タグ**: `90fe3fb` (`feat(voice-clone): add Irodori-TTS v5 engine and fix the Chatterbox long-text slowdown`), `3120f12` (`test(voice-clone): expect the Irodori image job in the release workflow`), タグ / GitHub Release `Distributed-TTS-Bot-v2026.12.30.178` (Latest) 公開確認済み。
+- **GitHub Actions 確認**:
+  - Run `52789641605` (`90fe3fb`): `Build & Push VoiceClone Engine Image` (`cu124-v1.0.6`) ✓ 成功、`Build & Push VoiceClone Engine Image (Irodori)` (`irodori-cu128-v1.0.0`) ✓ 成功、CodeQL ✓ 成功。
+  - Run `52791686984` (`3120f12`): `Build, Push to Docker Hub & Create GitHub Release` ✓ 成功、CodeQL ✓ 成功。
+- **Docker Hub 公開確認済み (`docker manifest inspect`)**:
+  - `madpiero/ttsbot:latest` / `madpiero/ttsbot:Distributed-TTS-Bot-v2026.12.30.178` (`sha256:d51307bddb94569bbee8eec0baa8045576646e22104d4ab183cccdcfdf0ad91a`)
+  - `madpiero/ttsbot-voice-clone:cu124-v1.0.6`
+  - `madpiero/ttsbot-voice-clone:irodori-cu128-v1.0.0`
+- **本番状態**:
+  - Master `ttsbot-app-1`: `healthy`（`irodori` 対応コード反映済み）。
+  - RTX 3090 (`192.168.11.200:50041`): `irodori-cu128-v1.0.0` (`Aratako/Irodori-TTS-v5-Small-MF`, SilentCipher 透かし有効, `warmed_up: true`, `vram_allocated_mb: 2733.2`) で稼働中。
+- **対応方針**: 上記リリースおよび本番反映はすでに完了済みのため、重複リリース・本番再起動は未実施とし、運用履歴・外部記憶の同期のみ実施。
