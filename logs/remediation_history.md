@@ -1046,3 +1046,19 @@
   - `tests/test_hayamimi_auto_deploy.py`, `tests/test_voice_clone_admin_deploy.py`, `tests/test_voice_clone_phase_b.py` 更新・追加。隔離サンドボックス `unittest discover` で 613 件 + 修正 3 ファイル 25/25 件 PASS、残骸コンテナゼロ。
   - `./scripts/rolling_update.sh --build` 反映完了: 本番 `ttsbot-app-1` `healthy` (`HTTP 200`), `PyNaCl 1.6.2`, `davey 0.2.2`, `has_nacl: True`。
   - `MasterOMEN2022` (`192.168.11.200`) が自動 `v3.15.21` 更新後、稼働中コンテナに対し `health={'ready': True, 'http_status': 200, 'status': 'ok'}` を実機確認。直後に `POST /hayamimi/stop {"remove_volumes": true}` でコンテナ・`ttsbot-hayamimi_hayamimi_models`・`ttsbot-hayamimi_hayamimi_data`・ネットワークを完全削除（`running: False`, `8833` ポート閉鎖、本番 DB `hayamimi_ws_url` = `ws://192.168.11.244:8833/ws/stream` 無変更）。
+
+## 2026-12-30 08:57 JST — VoiceClone CPU モードデプロイ UI バグ修正（無再起動・即時反映）
+- **原因**: バックエンド（`src/web/server.py`）と Worker Agent（`src/web/static/agent.py`）は `compute_mode="cpu"`（`docker-compose.cpu.yml`）に既対応だったが、フロントエンド `src/web/static/app.js` に `!w.has_gpu` で一律「GPU必須（対象外）」と弾く旧判定が残っており、かつ `#vc-admin-compute-mode-select` の `change` 連動再描画が未接続だった。
+- **修正**: `src/web/static/app.js`（Python 原子的書換: 572,126 → 573,435 bytes）を修正。
+  - 実行モードが `cpu` のとき、CPU Worker に `CPU実行 (40字以内)` バッジと **「🚀 CPUデプロイ」** ボタンを表示（VRAM プルダウン自動非表示、`compute_mode: "cpu"` を送信）。
+  - 稼働中の停止・接続先切替ボタンは実行モードに関わらず常に表示。
+  - `#vc-admin-compute-mode-select` に `change` イベントを登録し、切替即時に Worker 一覧を再描画。
+- **検証**: `node --check src/web/static/app.js` OK、`curl http://127.0.0.1:8088/static/app.js` で本番無再起動配信確認 (`LIVE_MATCH_COUNT=1`)。サンドボックス回帰テスト実行・残骸ゼロ確認（未コミット、分割生成方針確認と合わせてリリース判断）。
+
+## 2026-12-30 09:11 JST — GitHub SEO 最適化（Description / Topics 20 個 / README 日英刷新）
+- **GitHub メタデータ更新**:
+  - Description を上品・事実ベースの日英ハイブリッド（`VOICEVOX`, `COEIROINK`, `SHAREVOX`, `Chatterbox`, `AudioSeal`, `Edge-TTS`, `Modal`, `Hayamimi Live STT`, `Discord TTS Bot`, `Discord読み上げBot`）へ更新。
+  - Topics を 10 → **20 個（上限フル）** に最適化（`discord-tts`, `japanese-tts`, `edge-tts`, `voice-cloning`, `chatterbox`, `speech-to-text`, `self-hosted`, `python`, `distributed-computing`, `serverless-gpu`, `modal` を追加）。
+- **ドキュメント更新**:
+  - `README.md` / `README.en.md`: 誇張表現・個人環境表現（「自分用」「AIの助け」「GTX 1080」「既定 $28」等）を除去し、事実ベースの上品なトーンへ統一。`pycord` → `discord.py` 修正、Release/Docker Pulls 動的バッジ追加、対応エンジン一覧・Mermaid 図・機能 1〜11 網羅（VoiceClone・Modal・Hayamimi Live STT・翻訳・防災速報・Gemini 読み学習補助・マルチ Bot プール・HA・WebUI 認証/構成）・全 17 スラッシュコマンド表・`madpiero/ttsbot-mecari:20261227` 同期。
+  - 先行修正済みの `src/web/static/app.js`（CPU デプロイ UI 修正）および `tests/test_voice_clone_admin_deploy.py` とあわせてコミット・プッシュ。
