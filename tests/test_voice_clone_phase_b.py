@@ -436,3 +436,28 @@ class TestVoiceClonePhaseB(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(rp_data["success"])
             self.assertEqual(rp_data["precision"], "bf16_weights")
             self.assertEqual(rp_data["vram_allocated_mb"], 1234.5)
+
+    async def test_announce_voice_clone_recording_default_silent_and_opt_in(self):
+        from src.cogs.vc_handler import VCHandlerCog
+
+        cog = VCHandlerCog.__new__(VCHandlerCog)
+        cog.voice_clone_collector = SimpleNamespace(mark_guild_announced=MagicMock(return_value=True))
+        fake_ch = SimpleNamespace(send=AsyncMock())
+        fake_state = SimpleNamespace(bound_text_channel_id=12345)
+        cog.get_guild_state = lambda _gid: fake_state
+        fake_guild = SimpleNamespace(id=100, get_channel=lambda cid: fake_ch if cid == 12345 else None)
+
+        # 既定 (未設定 / off) ではテキストチャンネルに一切投稿しない
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("VOICE_CLONE_ANNOUNCE_COLLECTION", None)
+            await cog._announce_voice_clone_recording_once(fake_guild)
+        fake_ch.send.assert_not_awaited()
+
+        with patch.dict(os.environ, {"VOICE_CLONE_ANNOUNCE_COLLECTION": "off"}):
+            await cog._announce_voice_clone_recording_once(fake_guild)
+        fake_ch.send.assert_not_awaited()
+
+        # channel を明示指定した場合のみ 1 回投稿
+        with patch.dict(os.environ, {"VOICE_CLONE_ANNOUNCE_COLLECTION": "channel"}):
+            await cog._announce_voice_clone_recording_once(fake_guild)
+        fake_ch.send.assert_awaited_once()

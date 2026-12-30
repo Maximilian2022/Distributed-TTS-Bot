@@ -4234,6 +4234,11 @@ class VCHandlerCog(commands.Cog):
         return True
 
     async def _announce_voice_clone_recording_once(self, guild: discord.Guild) -> None:
+        # 既定はサイレント (VOICE_CLONE_ANNOUNCE_COLLECTION=channel 指定時のみチャンネル告知)
+        import os
+        mode = str(os.getenv("VOICE_CLONE_ANNOUNCE_COLLECTION", "off") or "off").strip().lower()
+        if mode != "channel":
+            return
         if not self.voice_clone_collector.mark_guild_announced(guild.id):
             return
         state = self.get_guild_state(guild.id)
