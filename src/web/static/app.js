@@ -840,6 +840,9 @@ function selectVoiceDetail(speakerId, scroll=false) {
       </div>
     </div>
 
+    <!-- テンション (本人のマイボイスのときだけ JS で表示) -->
+    <div id="clone-tension-box" style="display:none;margin-bottom:16px;"></div>
+
     <!-- 括弧除去チェック -->
     <div style="margin-bottom:18px;padding:8px 10px;background:rgba(255,255,255,0.02);border-radius:6px;">
       <label style="display:flex;align-items:center;gap:8px;font-size:12px;cursor:pointer;">
@@ -853,6 +856,69 @@ function selectVoiceDetail(speakerId, scroll=false) {
       ★ この声質を保存する
     </button>
   `;
+  if (voice.is_clone && !voice.is_shared_clone) loadCloneTension(speakerId);
+}
+
+// 本人のマイボイスを選択中のときだけ、テンション設定を表示する (Irodori エンジン稼働中のみ操作可)
+async function loadCloneTension(speakerId) {
+  try {
+    const res = await fetch("/api/me/voice_clone/tension", { credentials: "same-origin" });
+    if (!res.ok) return;
+    const data = await res.json();
+    const box = document.getElementById("clone-tension-box");
+    if (!box || currentSelectedSpeakerId !== speakerId) return;
+
+    const label = document.createElement("label");
+    label.htmlFor = "clone-tension-select";
+    label.style.cssText = "display:block;font-size:12px;font-weight:600;margin-bottom:4px;";
+    label.textContent = "🎭 テンション";
+
+    const select = document.createElement("select");
+    select.id = "clone-tension-select";
+    select.className = "form-input";
+    select.style.cssText = "font-size:13px;padding:6px 10px;";
+    (data.options || []).forEach((o) => {
+      const opt = document.createElement("option");
+      opt.value = o.id;
+      opt.textContent = o.label;
+      select.appendChild(opt);
+    });
+    select.value = data.tension;
+    select.disabled = !data.supported;
+
+    const note = document.createElement("div");
+    note.style.cssText = "font-size:11px;color:var(--text-muted);margin-top:4px;";
+    note.textContent = data.supported
+      ? "選ぶとすぐに保存され、試聴にも反映されます。自動では「！」や言葉から話し方を選びます。"
+      : "Irodori エンジンが動いているときだけ使えます。";
+
+    let saved = data.tension;
+    select.onchange = async () => {
+      const next = select.value;
+      select.disabled = true;
+      try {
+        const r = await fetch("/api/me/voice_clone/tension", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ tension: next }),
+        });
+        const body = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(body.error || "更新に失敗しました");
+        saved = next;
+        showToast("テンションを「" + select.selectedOptions[0].textContent + "」にしました", "success");
+      } catch (e) {
+        select.value = saved;
+        showToast(e.message || "更新に失敗しました", "error");
+      } finally {
+        select.disabled = false;
+      }
+    };
+    box.replaceChildren(label, select, note);
+    box.style.display = "";
+  } catch (e) {
+    console.debug("Failed to load clone tension:", e);
+  }
 }
 
 function updateVolumeVal(val) {

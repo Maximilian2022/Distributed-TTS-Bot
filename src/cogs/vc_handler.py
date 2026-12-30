@@ -30,6 +30,7 @@ from src.utils.voice_clone_crypto import VoiceCloneCrypto, is_clone_speaker_id
 from src.utils.voice_clone_policy import authorize_clone_use
 from src.utils.voice_clone_storage import purge_user_voice_clone_all
 from src.stt.voice_clone_collector import VoiceCloneCollector
+from src.tts.emotion import CURRENT_MOOD, resolve_mood
 from src.tts.laugh import CURRENT_LAUGH_PLAN, build_laugh_plan, detect_laugh
 from src.stt.hayamimi_client import (
     HayamimiTranslator,
@@ -295,6 +296,7 @@ class QueueItem:
     # 投稿の原文から判定した笑いの強さ (0=なし) と、w 系の笑いを含むか
     laugh_level: int = 0
     laugh_has_w: bool = False
+    clone_raw_text: str = ""  # テンション自動判定用の投稿原文 (整形で「！」や絵文字が失われるため)
 
     def to_dict(self) -> Dict[str, Any]:
         d = asdict(self)
@@ -2919,7 +2921,8 @@ class VCHandlerCog(commands.Cog):
 
         # 本人限定ボイスクローン: 通常キューの先頭をブロックせず非同期合成 → 完了後末尾投入
         if is_clone_speaker_id(item.speaker_id):
-            item.laugh_level, item.laugh_has_w = detect_laugh(getattr(message, "content", "") or "")
+            item.clone_raw_text = getattr(message, "content", "") or ""
+            item.laugh_level, item.laugh_has_w = detect_laugh(item.clone_raw_text)
             await self._dispatch_voice_clone_item(message.guild, state, item)
             return
 
@@ -4028,6 +4031,16 @@ class VCHandlerCog(commands.Cog):
                     )
                 except Exception as e:
                     logger.warning(f"[VoiceClone] Laugh plan skipped: {e}")
+            try:
+                CURRENT_MOOD.set(
+                    resolve_mood(
+                        await self.db.get_voice_clone_profile(grant.owner_id),
+                        item.clone_raw_text,
+                        laughing=CURRENT_LAUGH_PLAN.get() is not None,
+                    )
+                )
+            except Exception as e:
+                logger.warning(f"[VoiceClone] Tension setting skipped: {e}")
             try:
                 audio_path = await asyncio.wait_for(
                     self.tts_manager.get_audio_path(

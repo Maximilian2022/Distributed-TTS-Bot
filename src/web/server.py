@@ -89,6 +89,7 @@ from src.utils.voice_clone_storage import (
     save_encrypted_audio_blob,
     set_laugh_enabled,
 )
+from src.tts.emotion import CURRENT_MOOD, TENSION_LABELS, normalize_tension, resolve_mood
 from src.tts.laugh import LAUGH_SOURCE_TYPE
 
 _CLONE_PREVIEW_ALLOWLIST = frozenset({
@@ -676,6 +677,8 @@ class WebServer:
         self.app.router.add_post("/api/me/voice_clone/consent", self.api_voice_clone_consent)
         self.app.router.add_post("/api/me/voice_clone/autocollect", self.api_voice_clone_autocollect)
         self.app.router.add_post("/api/me/voice_clone/laugh", self.api_voice_clone_laugh)
+        self.app.router.add_get("/api/me/voice_clone/tension", self.api_voice_clone_get_tension)
+        self.app.router.add_post("/api/me/voice_clone/tension", self.api_voice_clone_set_tension)
         self.app.router.add_get("/api/me/voice_clone/sample/{sample_id}/audio", self.api_voice_clone_sample_audio)
         self.app.router.add_post("/api/me/voice_clone/approve", self.api_voice_clone_approve)
         self.app.router.add_post("/api/me/voice_clone/composite/rebuild", self.api_voice_clone_composite_rebuild)
@@ -3542,7 +3545,11 @@ class WebServer:
                 return web.json_response({"error": "Voice clone preview only allows preset phrases"}, status=400)
             preview_user_id = uid
 
+        mood_token = None
         try:
+            if preview_user_id:
+                # 試聴にも保存済みのテンション設定を反映する
+                mood_token = CURRENT_MOOD.set(resolve_mood(await self.db.get_voice_clone_profile(preview_user_id), text))
             # プレビュー用音声の取得 (通常は共有ID=0、クローンは本人IDで厳格分離)
             with background_synthesis():
                 audio_path = await self.tts_manager.get_audio_path(
@@ -3567,6 +3574,9 @@ class WebServer:
         except Exception as e:
             logger.error(f"Error generating preview audio: {e}", exc_info=True)
             return web.json_response({"error": str(e)}, status=500)
+        finally:
+            if mood_token is not None:
+                CURRENT_MOOD.reset(mood_token)
 
     async def api_get_voices(self, request: web.Request) -> web.Response:
         user = self._require_auth(request)
@@ -4097,6 +4107,41 @@ class WebServer:
             return web.json_response({"error": "Consent is required first"}, status=400)
         removed = await set_laugh_enabled(self.db, self._get_vc_data_dir(), uid, data["enabled"])
         return web.json_response({"success": True, "laugh_enabled": data["enabled"], "deleted_samples": removed})
+
+    async def api_voice_clone_get_tension(self, request: web.Request) -> web.Response:
+        """本人のテンション設定と、いま効くエンジン (Irodori) が動いているかを返す。"""
+        user = self._require_auth(request)
+        uid = int(user.get("user_id") or 0)
+        prof = await self.db.get_voice_clone_profile(uid) if uid > 0 else None
+        if not prof or prof.get("status") != "active":
+            return web.json_response({"error": "Voice clone profile is not active"}, status=404)
+        client = getattr(self.tts_manager, "voice_clone_client", None)
+        return web.json_response(
+            {
+                "tension": normalize_tension(prof.get("tension")),
+                "supported": bool(client is not None and await client.has_irodori_engine()),
+                "options": [{"id": k, "label": v} for k, v in TENSION_LABELS.items()],
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def api_voice_clone_set_tension(self, request: web.Request) -> web.Response:
+        user = self._require_auth(request)
+        uid = int(user.get("user_id") or 0)
+        if uid <= 0:
+            return web.json_response({"error": "Discordアカウントでログインしてください。"}, status=403)
+        try:
+            data = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
+        tension = data.get("tension") if isinstance(data, dict) else None
+        if not isinstance(tension, str) or tension not in TENSION_LABELS:
+            return web.json_response({"error": "Unknown tension"}, status=400)
+        prof = await self.db.get_voice_clone_profile(uid)
+        if not prof or prof.get("status") != "active":
+            return web.json_response({"error": "Voice clone profile is not active"}, status=400)
+        await self.db.update_voice_clone_profile_state(uid, tension=tension)
+        return web.json_response({"success": True, "tension": tension})
 
     async def api_voice_clone_sample_audio(self, request: web.Request) -> web.Response:
         user = self._require_auth(request)

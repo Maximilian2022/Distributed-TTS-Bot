@@ -957,6 +957,7 @@ class Database:
                 ("cloud_consent_version", "TEXT NOT NULL DEFAULT ''"),
                 ("cloud_inference_allowed", "INTEGER NOT NULL DEFAULT 0"),
                 ("laugh_enabled", "INTEGER NOT NULL DEFAULT 1"),
+                ("tension", "TEXT NOT NULL DEFAULT 'auto'"),
             ):
                 if col_name not in vcp_cols:
                     await db.execute(f"ALTER TABLE voice_clone_profiles ADD COLUMN {col_name} {col_ddl}")
@@ -4639,7 +4640,7 @@ class Database:
                        last_session_id, epoch,
                        share_mode, share_epoch, share_consent_version,
                        cloud_consent_version, cloud_inference_allowed,
-                       laugh_enabled, created_at, updated_at
+                       laugh_enabled, tension, created_at, updated_at
                 FROM voice_clone_profiles
                 WHERE user_id = ?
                 """,
@@ -5189,6 +5190,7 @@ class Database:
         last_session_id: Optional[str] = None,
         auto_collect_enabled: Optional[bool] = None,
         laugh_enabled: Optional[bool] = None,
+        tension: Optional[str] = None,
         bump_epoch: bool = False,
         expected_epoch: Optional[int] = None,
         allowed_current_statuses: Optional[Tuple[str, ...]] = None,
@@ -5226,6 +5228,9 @@ class Database:
         if laugh_enabled is not None:
             sets.append("laugh_enabled = ?")
             params.append(1 if laugh_enabled else 0)
+        if tension is not None:
+            sets.append("tension = ?")
+            params.append(str(tension))
         if bump_epoch:
             sets.append("epoch = epoch + 1")
         if not sets:

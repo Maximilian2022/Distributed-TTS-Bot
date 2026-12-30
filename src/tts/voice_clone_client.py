@@ -23,6 +23,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import aiohttp
 
 from src.cache_manager import validate_wav_bytes
+from src.tts.emotion import CURRENT_MOOD, apply_mood
 from src.tts.laugh import CURRENT_LAUGH_PLAN, LAUGH_SOURCE_TYPE, render_laugh_marks
 from src.tts.node_pool import voice_clone_host_busy_context
 from src.utils.text_cleaner import get_sudachi_tokenizer
@@ -171,21 +172,23 @@ def prepare_raw_text_ja(text: str) -> str:
     """漢字かな混じり文を直接読むエンジン (Irodori-TTS) 向けの原文整形。
 
     `[...]` / `<...>` は演技指示タグとして解釈されるため、発言内の括弧は記号だけ取り除く。
-    `CURRENT_LAUGH_PLAN` があれば「笑」「w」を笑い声のタグに置き換える。
+    `CURRENT_LAUGH_PLAN` があれば「笑」「w」を笑い声のタグに置き換え、`CURRENT_MOOD` の話し方タグを付ける。
     """
     plan = CURRENT_LAUGH_PLAN.get()
     marked = render_laugh_marks(str(text or "").replace(_LAUGH_MARK, "").strip(), plan, _LAUGH_MARK)
     cleaned = _RE_MULTI_SPACE.sub(" ", _RE_TAG_BRACKETS.sub(" ", _strip_trailing_laugh_w(marked))).strip()
-    if plan is None or _LAUGH_MARK not in cleaned:
-        return cleaned
-    tagged = cleaned.replace(_LAUGH_MARK, plan.tag)
-    # エンジンの文字数上限を超える場合は、本文を優先して笑い声を諦める
-    return tagged if len(tagged) <= _ENGINE_MAX_TEXT_LEN else cleaned.replace(_LAUGH_MARK, "").strip()
+    result = cleaned
+    if plan is not None and _LAUGH_MARK in cleaned:
+        tagged = cleaned.replace(_LAUGH_MARK, plan.tag)
+        # エンジンの文字数上限を超える場合は、本文を優先して笑い声を諦める
+        result = tagged if len(tagged) <= _ENGINE_MAX_TEXT_LEN else cleaned.replace(_LAUGH_MARK, "").strip()
+    return apply_mood(result, CURRENT_MOOD.get(), _ENGINE_MAX_TEXT_LEN)
 
 
 def has_laugh_tag(prepared_text: str) -> bool:
     """`prepare_raw_text_ja` の結果に笑いのタグが入っているか (発言内の `[` は除去済み)。"""
-    return "[" in prepared_text
+    plan = CURRENT_LAUGH_PLAN.get()
+    return plan is not None and plan.tag in prepared_text
 
 
 @dataclass
@@ -521,6 +524,14 @@ class VoiceCloneClient:
                 logger.debug(f"[VoiceClone] Engine model lookup failed for {eng.node_id}: {e}")
                 return False
         return cached[1] == "irodori"
+
+    async def has_irodori_engine(self) -> bool:
+        """テンション設定が効くエンジン (Irodori) が、いま使える LAN エンジンの中にあるか。"""
+        self._sync_manual_default()
+        engines = self.pool.pick_candidates(
+            norm_text_len=1, pool_enabled=bool(getattr(self.config, "voice_clone_pool_enabled", True))
+        )
+        return any(await asyncio.gather(*(self._is_irodori(e) for e in engines)))
 
     async def _load_laugh_reference(
         self,
