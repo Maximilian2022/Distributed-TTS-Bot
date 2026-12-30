@@ -60,7 +60,7 @@ class TestPhase1And3a(unittest.TestCase):
         self.assertIn("voice-clone-image:", wf)
         self.assertIn("docker manifest inspect", wf)
         self.assertIn("type=registry,ref=madpiero/ttsbot-voice-clone:buildcache", wf)
-        self.assertIn("needs: [changes, voice-clone-image]", wf)
+        self.assertIn("needs: [changes, voice-clone-image, voice-clone-irodori-image]", wf)
 
     def test_phase3a_node_secret_derivation_and_isolation(self):
         s1 = derive_voice_clone_node_secret("master-key-xyz", "node_a")
