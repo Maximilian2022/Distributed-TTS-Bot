@@ -32,6 +32,9 @@ logger = logging.getLogger(__name__)
 
 # 正規表現事前コンパイル (ホットパス保護)
 _RE_HAS_KANJI = re.compile(r"[\u4E00-\u9FFF\u3400-\u4DBF々]")
+_RE_HAS_ASCII_ALPHA = re.compile(r"[A-Za-z]")
+_RE_HAS_DIGIT = re.compile(r"[0-9０-９]")
+_RE_TRAILING_PUNCT = re.compile(r"([、。！？!?,]+)\s*$")
 _RE_KATAKANA_ONLY = re.compile(r"^[ァ-ヶー・]+$")
 _TRAILING_W_PUNCT = frozenset("、。！？!?,.")
 _RE_MULTI_SPACE = re.compile(r"\s{2,}")
@@ -72,8 +75,47 @@ def _katakana_to_hiragana(text: str) -> str:
     return "".join(out)
 
 
+def _normalize_with_sudachi(text: str) -> str:
+    """SudachiPy タプル戻り値 `(tokenizer, split_mode)` を安全に展開して漢字・数字をかな変換する。"""
+    raw_tok = get_sudachi_tokenizer()
+    if isinstance(raw_tok, tuple):
+        tokenizer = raw_tok[0] if len(raw_tok) >= 1 else None
+        split_mode = raw_tok[1] if len(raw_tok) >= 2 else None
+    else:
+        tokenizer = raw_tok
+        split_mode = None
+    if tokenizer is None:
+        return text
+
+    try:
+        if split_mode is None:
+            from sudachipy import SplitMode
+
+            split_mode = SplitMode.C
+        morphemes = tokenizer.tokenize(text, split_mode)
+        parts: List[str] = []
+        for m in morphemes:
+            surface = m.surface()
+            if not surface:
+                continue
+            if _RE_KATAKANA_ONLY.match(surface):
+                parts.append(surface)
+            elif _RE_HAS_KANJI.search(surface) or _RE_HAS_DIGIT.search(surface):
+                reading = m.reading_form() or ""
+                if reading and reading != "*" and reading != "キゴウ":
+                    parts.append(_katakana_to_hiragana(reading))
+                else:
+                    parts.append(surface)
+            else:
+                parts.append(surface)
+        return "".join(parts)
+    except Exception as e:
+        logger.warning(f"[VoiceClone] Sudachi normalization failed; keeping text as-is: {e}")
+        return text
+
+
 def normalize_for_chatterbox_ja(text: str) -> str:
-    """Chatterbox Multilingual 日本語向け前処理 (pykakasi 不要 / SudachiPy + NFKD)。"""
+    """Chatterbox Multilingual 日本語向け前処理 (Mecari 優先 + SudachiPy フォールバック + NFKD)。"""
     cleaned = str(text or "").strip()
     if not cleaned:
         return ""
@@ -81,35 +123,42 @@ def normalize_for_chatterbox_ja(text: str) -> str:
     if not cleaned:
         return ""
 
-    tokenizer = get_sudachi_tokenizer()
-    if tokenizer is None:
-        return _RE_MULTI_SPACE.sub(" ", unicodedata.normalize("NFKD", cleaned)).strip()
+    joined = cleaned
+    needs_kanji_or_digit = bool(_RE_HAS_KANJI.search(cleaned) or _RE_HAS_DIGIT.search(cleaned))
+    has_ascii_alpha = bool(_RE_HAS_ASCII_ALPHA.search(cleaned))
 
-    try:
-        from sudachipy import SplitMode
+    # 1. 第 1 優先: Mecari ハイブリッド解析 (英字を含まない漢字・数字混在文は文脈依存の読み・長音が最良)
+    if needs_kanji_or_digit and not has_ascii_alpha:
+        try:
+            from src.utils.mecari_bridge import analyze_hybrid
 
-        morphemes = tokenizer.tokenize(cleaned, SplitMode.C)
-        parts = []
-        for m in morphemes:
-            surface = m.surface()
-            if not surface:
-                continue
-            if _RE_KATAKANA_ONLY.match(surface):
-                parts.append(surface)
-            elif _RE_HAS_KANJI.search(surface):
-                reading = m.reading_form() or ""
-                if reading and reading != "*":
-                    parts.append(_katakana_to_hiragana(reading))
-                else:
-                    parts.append(surface)
-            else:
-                parts.append(surface)
-        joined = "".join(parts)
-    except Exception as e:
-        logger.debug(f"[VoiceClone] Sudachi normalization fallback: {e}")
-        joined = cleaned
+            h_res = analyze_hybrid(cleaned)
+            phrases = getattr(h_res, "phrases", None) if h_res is not None else None
+            if phrases:
+                out_parts: List[str] = []
+                for p in phrases:
+                    src_txt = str(p.get("text") or "")
+                    pron = str(p.get("pron_hira") or src_txt).strip()
+                    if not pron:
+                        continue
+                    m_punc = _RE_TRAILING_PUNCT.search(src_txt)
+                    if m_punc and not _RE_TRAILING_PUNCT.search(pron):
+                        pron += m_punc.group(1)
+                    out_parts.append(pron)
+                if out_parts:
+                    joined = "".join(out_parts)
+        except Exception as e:
+            logger.warning(f"[VoiceClone] Mecari normalization fallback to SudachiPy: {e}")
+            joined = cleaned
 
-    return _RE_MULTI_SPACE.sub(" ", unicodedata.normalize("NFKD", joined)).strip()
+    # 2. 第 2 優先: SudachiPy (英字混在文・Mecari 未使用/失敗・漢字残存時)
+    if _RE_HAS_KANJI.search(joined) or (needs_kanji_or_digit and joined == cleaned):
+        joined = _normalize_with_sudachi(joined)
+
+    out = _RE_MULTI_SPACE.sub(" ", unicodedata.normalize("NFKD", joined)).strip()
+    if _RE_HAS_KANJI.search(out):
+        logger.warning(f"[VoiceClone] Kanji remained after normalization: {out!r} (src={cleaned!r})")
+    return out
 
 
 @dataclass

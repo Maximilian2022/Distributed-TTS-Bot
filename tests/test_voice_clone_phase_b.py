@@ -116,11 +116,22 @@ class TestVoiceClonePhaseB(unittest.IsolatedAsyncioTestCase):
         with patch.dict(sys.modules, {"pykakasi": None}):
             out = normalize_for_chatterbox_ja("新しい企画について話し合うマジ助かるw")
             self.assertNotIn("はなしあう ", out)
+            self.assertIn("はなしあう", out)
+            self.assertNotRegex(out, r"[\u4E00-\u9FFF]")
             self.assertFalse(out.endswith("w"))
             self.assertNotIn("  ", out)
+
+            for sample in ("何してるの", "という機能紹介でした", "成長しろよ", "そういう時代なん？"):
+                norm_s = normalize_for_chatterbox_ja(sample)
+                self.assertNotRegex(norm_s, r"[\u4E00-\u9FFF]", msg=f"Kanji remained for {sample!r}: {norm_s!r}")
+                if "？" in sample:
+                    self.assertIn("?", norm_s)
+
             out_en = normalize_for_chatterbox_ja("DiscordのURLとGitHubのPR見ておいて")
             self.assertIn("Discord", out_en)
             self.assertIn("GitHub", out_en)
+            self.assertIn("みて", out_en)
+            self.assertNotRegex(out_en, r"[\u4E00-\u9FFF]")
 
     def test_strip_trailing_laugh_w_linear_time_and_edges(self):
         import time
