@@ -417,7 +417,9 @@ class TestVoiceCloneAdminDeploy(unittest.IsolatedAsyncioTestCase):
 
         # UI に CPU 対象外・推奨・VRAM 注意バッジが含まれること
         js = Path("src/web/static/app.js").read_text(encoding="utf-8")
-        self.assertIn("GPU必須（対象外）", js)
+        self.assertIn("GPU必須（CPUモード切替で可）", js)
+        self.assertIn("🚀 CPUデプロイ", js)
+        self.assertIn('computeSel.addEventListener("change"', js)
         self.assertIn("⭐ 推奨", js)
         self.assertIn("⚠️ VRAM/世代注意", js)
 

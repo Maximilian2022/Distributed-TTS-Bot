@@ -12646,6 +12646,9 @@ window.loadModalWorkers = loadModalWorkers;
         empty.textContent = "登録済みの Worker ノードがありません。先に「Bot & ノード管理」から GPU Worker を接続してください。";
         workersList.appendChild(empty);
       } else {
+        const computeModeElTop = document.getElementById("vc-admin-compute-mode-select");
+        const selectedComputeMode = computeModeElTop ? String(computeModeElTop.value || "gpu") : "gpu";
+        const isCpuMode = selectedComputeMode === "cpu";
         workers.forEach((w) => {
           const vc = w.voice_clone || {};
           const dep = vc.deploy || {};
@@ -12710,8 +12713,8 @@ window.loadModalWorkers = loadModalWorkers;
 
           if (!w.online) {
             btns.appendChild(makeBadge("オフライン", "rgba(231,76,60,0.2)", "#e74c3c"));
-          } else if (!w.has_gpu) {
-            btns.appendChild(makeBadge("GPU必須（対象外）", "rgba(149,165,166,0.22)", "#95a5a6"));
+          } else if (!w.has_gpu && !isCpuMode && !vc.running) {
+            btns.appendChild(makeBadge("GPU必須（CPUモード切替で可）", "rgba(149,165,166,0.22)", "#95a5a6"));
           } else if (!w.supports_voice_clone_deploy) {
             btns.appendChild(makeBtn("⬆️ Agent更新", "btn btn-secondary btn-sm", async () => {
               const r = await fetch("/api/worker/update", {
@@ -12728,66 +12731,79 @@ window.loadModalWorkers = loadModalWorkers;
               }
             }));
           } else {
-            const recFrac = Number(
-              w.recommended_vram_fraction ||
-                (vramGb >= 20 ? 0.33 : (vramGb >= 14 ? 0.50 : (vramGb >= 10 ? 0.72 : (vramGb > 0 ? 0.85 : 0.33))))
-            );
-            const vramSelect = document.createElement("select");
-            vramSelect.className = "form-control";
-            vramSelect.style.width = "auto";
-            vramSelect.style.fontSize = "11px";
-            vramSelect.style.padding = "4px 6px";
-            vramSelect.setAttribute("aria-label", "VRAM上限比率");
-            const vramOptions = [
-              ["", "VRAM自動 (" + Math.round(recFrac * 100) + "%" + (vramGb > 0 ? " / 約" + (vramGb * recFrac).toFixed(1) + "GB" : "") + ")"],
-              ["0.33", "VRAM 33% (24GB向け)"],
-              ["0.5", "VRAM 50% (16GB向け)"],
-              ["0.72", "VRAM 72% (11-12GB向け)"],
-              ["0.85", "VRAM 85% (専用/8GB向け)"],
-            ];
-            vramOptions.forEach(([val, label]) => {
-              const opt = document.createElement("option");
-              opt.value = val;
-              opt.textContent = label;
-              vramSelect.appendChild(opt);
-            });
-            btns.appendChild(vramSelect);
-            btns.appendChild(makeBtn(vc.running ? "🔄 再デプロイ" : "🚀 デプロイ", "btn btn-primary btn-sm", async () => {
-              const deployModeEl = document.getElementById("vc-admin-deploy-mode-select");
-              const computeModeEl = document.getElementById("vc-admin-compute-mode-select");
-              const payload = {
-                node_id: w.node_id,
-                ip: w.ip,
-                auto_setup_key: true,
-                auto_configure_url: true,
-                deploy_mode: deployModeEl ? deployModeEl.value : "pull",
-                compute_mode: computeModeEl ? computeModeEl.value : "gpu",
-              };
-              if (vramSelect.value !== "") {
-                payload.vram_fraction = Number(vramSelect.value);
-              }
-              const r = await fetch("/api/admin/voice_clone/deploy", {
-                method: "POST",
-                credentials: "same-origin",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify(payload),
-              });
-              const res = await r.json().catch(() => ({}));
-              if (r.ok) {
-                const fracNote = res.vram_fraction ? " (VRAM上限 " + Math.round(Number(res.vram_fraction) * 100) + "%)" : "";
-                if (res.url_switch_pending) {
-                  showToast(String(w.node_name) + " へのデプロイを開始しました" + fracNote + "。既存URLを維持中のため完了後に切替できます", "success");
-                } else {
-                  showToast(String(w.node_name) + " への自動デプロイを開始しました" + fracNote + "（URL自動反映済み）", "success");
-                }
-                vcForcePollCount = 3;
-                if (typeof loadMyVoiceClone === "function") loadMyVoiceClone();
+            const canDeployHere = Boolean(w.has_gpu || isCpuMode);
+            const effComputeMode = (w.has_gpu && !isCpuMode) ? "gpu" : "cpu";
+            let vramSelect = null;
+            if (canDeployHere) {
+              if (effComputeMode === "gpu") {
+                const recFrac = Number(
+                  w.recommended_vram_fraction ||
+                    (vramGb >= 20 ? 0.33 : (vramGb >= 14 ? 0.50 : (vramGb >= 10 ? 0.72 : (vramGb > 0 ? 0.85 : 0.33))))
+                );
+                vramSelect = document.createElement("select");
+                vramSelect.className = "form-control";
+                vramSelect.style.width = "auto";
+                vramSelect.style.fontSize = "11px";
+                vramSelect.style.padding = "4px 6px";
+                vramSelect.setAttribute("aria-label", "VRAM上限比率");
+                const vramOptions = [
+                  ["", "VRAM自動 (" + Math.round(recFrac * 100) + "%" + (vramGb > 0 ? " / 約" + (vramGb * recFrac).toFixed(1) + "GB" : "") + ")"],
+                  ["0.33", "VRAM 33% (24GB向け)"],
+                  ["0.5", "VRAM 50% (16GB向け)"],
+                  ["0.72", "VRAM 72% (11-12GB向け)"],
+                  ["0.85", "VRAM 85% (専用/8GB向け)"],
+                ];
+                vramOptions.forEach(([val, label]) => {
+                  const opt = document.createElement("option");
+                  opt.value = val;
+                  opt.textContent = label;
+                  vramSelect.appendChild(opt);
+                });
+                btns.appendChild(vramSelect);
               } else {
-                showToast(res.error || "デプロイ開始に失敗しました", "error");
+                btns.appendChild(makeBadge("CPU実行 (40字以内)", "rgba(52,152,219,0.20)", "#5dade2"));
               }
-              scheduleAdminVoiceClonePoll(1200);
-              loadAdminVoiceCloneOverview();
-            }));
+              const deployBtnLabel = vc.running
+                ? "🔄 再デプロイ"
+                : (effComputeMode === "cpu" ? "🚀 CPUデプロイ" : "🚀 デプロイ");
+              btns.appendChild(makeBtn(deployBtnLabel, "btn btn-primary btn-sm", async () => {
+                const deployModeEl = document.getElementById("vc-admin-deploy-mode-select");
+                const payload = {
+                  node_id: w.node_id,
+                  ip: w.ip,
+                  auto_setup_key: true,
+                  auto_configure_url: true,
+                  deploy_mode: deployModeEl ? deployModeEl.value : "pull",
+                  compute_mode: effComputeMode,
+                };
+                if (effComputeMode === "gpu" && vramSelect && vramSelect.value !== "") {
+                  payload.vram_fraction = Number(vramSelect.value);
+                }
+                const r = await fetch("/api/admin/voice_clone/deploy", {
+                  method: "POST",
+                  credentials: "same-origin",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify(payload),
+                });
+                const res = await r.json().catch(() => ({}));
+                if (r.ok) {
+                  const modeNote = effComputeMode === "cpu"
+                    ? " (CPU実験モード)"
+                    : (res.vram_fraction ? " (VRAM上限 " + Math.round(Number(res.vram_fraction) * 100) + "%)" : "");
+                  if (res.url_switch_pending) {
+                    showToast(String(w.node_name) + " へのデプロイを開始しました" + modeNote + "。既存URLを維持中のため完了後に切替できます", "success");
+                  } else {
+                    showToast(String(w.node_name) + " への自動デプロイを開始しました" + modeNote + "（URL自動反映済み）", "success");
+                  }
+                  vcForcePollCount = 3;
+                  if (typeof loadMyVoiceClone === "function") loadMyVoiceClone();
+                } else {
+                  showToast(res.error || "デプロイ開始に失敗しました", "error");
+                }
+                scheduleAdminVoiceClonePoll(1200);
+                loadAdminVoiceCloneOverview();
+              }));
+            }
             if (vc.running) {
               const curEngUrl = String((data.engine && data.engine.url) || "").replace(/\/+$/, "");
               const thisEngUrl = "http://" + String(w.ip) + ":50041";
@@ -12913,6 +12929,13 @@ window.loadModalWorkers = loadModalWorkers;
     bindClick("vc-admin-overview-refresh-btn", loadAdminVoiceCloneOverview);
     bindClick("vc-admin-config-save-btn", saveAdminVoiceCloneConfig);
     bindClick("vc-admin-health-test-btn", loadAdminVoiceCloneOverview);
+    const computeSel = document.getElementById("vc-admin-compute-mode-select");
+    if (computeSel && !computeSel.dataset.vcBound) {
+      computeSel.dataset.vcBound = "1";
+      computeSel.addEventListener("change", () => {
+        loadAdminVoiceCloneOverview();
+      });
+    }
   }
 
   if (document.readyState === "loading") {
