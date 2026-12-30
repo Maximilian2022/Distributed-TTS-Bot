@@ -425,6 +425,37 @@ class WebApiTest(_Base):
         self.assertEqual((await self._call("GET", "/api/voices"))[1]["voices"], [])
         self.assertEqual((await self._call("POST", "/api/preview", json=preview))[0], 403)
 
+    async def test_shared_voice_shows_owner_name_and_preview(self):
+        owner = ADMIN
+        dek = self.crypto.generate_user_dek()
+        await self.db.upsert_voice_clone_consent(owner, "v1", self.crypto.wrap_dek(dek, owner))
+        await self.db.update_voice_clone_profile_state(owner, status="active", reference_rel_path="r.enc")
+        await self.db.set_voice_clone_share_config(owner, GID, "guild_allowlist", [MEMBER, OUTSIDER])
+        _vid, custom_spk = await self._register()
+        spk = f"clone:{owner}"
+        preview = {"text": "こんにちは！これはテスト読み上げです。", "speaker_id": spk, "guild_id": str(GID)}
+
+        self.uid = MEMBER
+        voices = (await self._call("GET", "/api/voices"))[1]["voices"]
+        self.assertEqual([v["id"] for v in voices], [custom_spk, spk])
+        self.assertEqual(voices[1]["name"], "管理人さんの声 (共有・合成音声)")
+        self.assertEqual((await self._call("POST", "/api/preview", json=preview))[0], 200)
+        # 持ち主の試聴と同じ音声を使い、共有の利用回数には数えない
+        self.assertEqual(self.web.tts_manager.get_audio_path.call_args.kwargs["user_id"], owner)
+        self.assertEqual(await self.db.list_voice_clone_usage_audit(owner), [])
+        self.assertEqual((await self._call("POST", "/api/preview", json={**preview, "text": "自由な文"}))[0], 400)
+        self.assertEqual((await self._call("POST", "/api/preview", json={**preview, "guild_id": OTHER_GID}))[0], 403)
+
+        # 許可されていても、サーバーにいない人には名前も声も出さない
+        self.uid = OUTSIDER
+        self.assertEqual((await self._call("GET", "/api/voices"))[1]["voices"], [])
+        self.assertEqual((await self._call("POST", "/api/preview", json=preview))[0], 403)
+
+        # 共有をやめると、すぐに試聴できなくなる
+        self.uid = MEMBER
+        await self.db.set_voice_clone_share_config(owner, GID, "private", [])
+        self.assertEqual((await self._call("POST", "/api/preview", json=preview))[0], 403)
+
     async def test_only_admins_of_the_guild_can_manage(self):
         vid, _spk = await self._register()
         requests = (

@@ -695,6 +695,10 @@ class CommandsCog(commands.Cog):
         current_speaker_id = settings["speaker_id"]
         speaker_info = self.config.voices.get(current_speaker_id)
         speaker_name = speaker_info.name if speaker_info else custom_voices.get(current_speaker_id, current_speaker_id)
+        if current_speaker_id not in custom_voices and is_clone_speaker_id(current_speaker_id):
+            owner_id = parse_clone_owner_id(current_speaker_id) or 0
+            owner = interaction.guild.get_member(owner_id) if interaction.guild else None
+            speaker_name = "マイボイス" if owner_id == user_id else f"{owner.display_name}さんの声 (共有)" if owner else "共有マイボイス"
         dashboard_url = getattr(self.config, "web_dashboard_url", "http://localhost:8088") or "http://localhost:8088"
         vol_pct = int(round(settings.get("volume", 0.8) * 100))
 

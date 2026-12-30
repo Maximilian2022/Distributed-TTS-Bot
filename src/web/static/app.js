@@ -765,7 +765,9 @@ function selectVoiceDetail(speakerId, scroll=false) {
     edge: { bg: '#00a4ef', label: 'Edge (無料)' },
     azure: { bg: '#0078d4', label: 'Azure Speech' }
   };
-  const pInfo = (voice.is_custom ? { bg: '#0f766e', label: 'カスタム音声 (合成音声)' } : providerColors[voice.provider]) || { bg: '#5865f2', label: voice.provider };
+  const pInfo = (voice.is_custom ? { bg: '#0f766e', label: 'カスタム音声 (合成音声)' }
+    : voice.is_shared_clone ? { bg: '#8b5cf6', label: '共有マイボイス (合成音声)' }
+    : providerColors[voice.provider]) || { bg: '#5865f2', label: voice.provider };
 
   const genderLabel = voice.gender === 'female' ? '👧 女性ボイス' : (voice.gender === 'male' ? '👦 男性ボイス' : '🤖 中性/キャラクター');
   const genderClass = voice.gender === 'female' ? 'gender-female' : (voice.gender === 'male' ? 'gender-male' : 'gender-neutral');
@@ -801,7 +803,7 @@ function selectVoiceDetail(speakerId, scroll=false) {
         <span style="font-size:10px;color:#23a55a;font-weight:600;">⚡ 0% / 1.0x は即時再生</span>
       </div>
       <div style="display:flex;gap:6px;">
-        <input type="text" id="preview-text-input" class="form-input" style="font-size:12px;padding:6px 10px;" value="こんにちは！超低遅延で自然な音声をお届けします。" placeholder="試聴テキスト...">
+        <input type="text" id="preview-text-input" class="form-input" style="font-size:12px;padding:6px 10px;" value="こんにちは！超低遅延で自然な音声をお届けします。" placeholder="試聴テキスト..." ${voice.is_clone ? 'readonly title="この声の試聴では、決まった文だけを再生できます"' : ''}>
         <button type="button" id="preview-btn" class="btn btn-secondary btn-sm" onclick="testPreviewAudio()" style="white-space:nowrap;padding:6px 12px;font-size:12px;">試聴 🔊</button>
       </div>
     </div>

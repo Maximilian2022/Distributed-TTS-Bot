@@ -3411,6 +3411,8 @@ class WebServer(CustomVoiceApiMixin):
             speaker_name = v_cfg.name if v_cfg else (speaker_id or "未設定 (初期値)")
             if is_custom_voice_id(parse_clone_owner_id(speaker_id)):
                 speaker_name = "カスタム音声"
+            elif is_clone_speaker_id(speaker_id):
+                speaker_name = "マイボイス" if is_clone_owner(speaker_id, user_id) else "共有マイボイス"
 
             result.append({
                 "guild_id": str(g.id),
@@ -3546,21 +3548,21 @@ class WebServer(CustomVoiceApiMixin):
         if is_clone_speaker_id(speaker_id):
             uid = int(user.get("user_id") or 0)
             voice_id = parse_clone_owner_id(speaker_id)
-            if is_custom_voice_id(voice_id):
+            if not is_clone_owner(speaker_id, uid):
+                # 共有マイボイスとカスタム音声は、いまそのサーバーで使える人だけが試聴できる
                 guild_id = data.get("guild_id")
                 grant = await authorize_clone_use(self.db, speaker_id, uid, guild_id=guild_id)
                 if grant is None or not await self._is_member_of_guild(uid, guild_id):
-                    return web.json_response({"error": "このカスタム音声は現在使えません。"}, status=403)
-                uid = voice_id  # 確認済みなので、以降は声の ID を所有者として合成する
-            elif not is_clone_owner(speaker_id, uid):
-                return web.json_response({"error": "Forbidden: cannot preview another user's voice clone"}, status=403)
+                    return web.json_response({"error": "この声は現在使えません。"}, status=403)
+                # 読めるのは下の定型文だけなので、発言者名の前置きと利用回数の加算をせず、持ち主の試聴と同じ音声を使う
+                uid = voice_id
             if not self._get_vc_crypto().is_enabled():
                 return web.json_response({"error": "Voice clone feature is disabled"}, status=400)
             is_active, _ = await self.db.is_voice_clone_active_for_epoch(uid)
             if not is_active:
                 return web.json_response({"error": "Voice clone profile is not active"}, status=400)
             if text not in _CLONE_PREVIEW_ALLOWLIST:
-                return web.json_response({"error": "Voice clone preview only allows preset phrases"}, status=400)
+                return web.json_response({"error": "この声の試聴では、決まった文だけを再生できます。"}, status=400)
             preview_user_id = uid
 
         mood_token = None
@@ -3642,14 +3644,22 @@ class WebServer(CustomVoiceApiMixin):
         if uid > 0 and req_gid_raw and self._get_vc_crypto().is_enabled() and self.db and hasattr(self.db, "list_shared_voice_clones_for_user"):
             try:
                 req_gid = int(req_gid_raw)
-                shared_list = await self.db.list_shared_voice_clones_for_user(uid, req_gid)
-                for sh in shared_list:
+                guild = self.bot.get_guild(req_gid) if self.bot else None
+                shared_list = (
+                    await self.db.list_shared_voice_clones_for_user(uid, req_gid)
+                    if await self._is_member_of_guild(uid, req_gid) else []
+                )
+                # 自分の声・カスタム音声の次に並べる
+                pos = sum(1 for v in voices_list if v.get("is_clone"))
+                for i, sh in enumerate(shared_list):
                     oid = int(sh["owner_user_id"])
-                    voices_list.append({
+                    owner = await self._get_or_fetch_member(guild, oid)
+                    owner_name = f"{owner.display_name}さん" if owner else f"ID:{str(oid)[-4:]}"
+                    voices_list.insert(pos + i, {
                         "id": make_clone_speaker_id(oid),
-                        "name": f"共有マイボイス (ID:{str(oid)[-4:]}・合成音声)",
+                        "name": f"{owner_name}の声 (共有・合成音声)",
                         "gender": "custom",
-                        "description": "他メンバーからこのサーバーで共有許可された合成音声",
+                        "description": "声の持ち主が、このサーバーで共有している合成音声です。読み上げでは、先に発言者の名前を既定の話者で読みます（1日50回まで）。",
                         "provider": CLONE_PROVIDER,
                         "azure_voice": "",
                         "google_voice": "",
@@ -3658,7 +3668,7 @@ class WebServer(CustomVoiceApiMixin):
                         "is_shared_clone": True,
                     })
             except Exception as e:
-                logger.debug(f"Failed to list shared voice clones in api_get_voices: {e}")
+                logger.warning(f"[VoiceClone] Failed to list shared voices: {e}")
         return web.json_response({"voices": voices_list})
 
     # --- 本人限定ボイスクローン API (/api/me/voice_clone/*) & 管理者通報 API ---
@@ -7677,6 +7687,11 @@ class WebServer(CustomVoiceApiMixin):
             speaker_id = st.get("speaker_id", "")
             voice_info = self.config.voices.get(speaker_id)
             speaker_name = getattr(voice_info, "name", speaker_id) if voice_info else custom_names.get(speaker_id, speaker_id)
+            if is_clone_owner(speaker_id, uid):
+                speaker_name = "マイボイス"
+            elif is_clone_speaker_id(speaker_id) and speaker_id not in custom_names:
+                owner = guild.get_member(parse_clone_owner_id(speaker_id) or 0)
+                speaker_name = f"{owner.display_name}さんの声 (共有)" if owner else "共有マイボイス"
             provider = getattr(voice_info, "provider", "UNKNOWN").upper() if voice_info else "UNKNOWN"
 
             avatar_url = f"/api/avatar/{uid}" if has_avatar(uid) else ""
