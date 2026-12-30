@@ -24,7 +24,8 @@ from src.utils.voice_clone_crypto import (
     is_clone_speaker_id,
     make_clone_speaker_id,
 )
-from src.utils.voice_clone_storage import purge_user_voice_clone_all
+from src.utils.voice_clone_storage import purge_user_voice_clone_all, set_laugh_enabled
+from src.tts.laugh import LAUGH_SOURCE_TYPE
 from src.utils.alert_service import (
     alert_service,
     CATEGORY_BOT,
@@ -1965,7 +1966,7 @@ class CommandsCog(commands.Cog):
             interaction,
             "✅ **本人限定ボイスクローンの同意を記録しました**\n"
             f"• 同意バージョン: `{prof.get('consent_version')}`\n"
-            f"• 自動収集: `{'ON' if auto_collect else 'OFF'}`\n"
+            f"• 自動収集: `{'ON' if auto_collect else 'OFF'}`（話し声に加えて、笑い声も「笑」「w」の再現用に保存します。不要なら `/myvoice laugh enabled:False`）\n"
             "• いつでも `/myvoice delete` で全データ（暗号鍵・参照音声・候補・キャッシュ）を即時完全削除できます。",
             deferred=deferred,
         )
@@ -1983,9 +1984,12 @@ class CommandsCog(commands.Cog):
             )
             return
         samples = await self.db.list_voice_clone_samples(uid) if hasattr(self.db, "list_voice_clone_samples") else []
+        laugh_count = sum(1 for s in samples if s.get("source_type") == LAUGH_SOURCE_TYPE)
+        samples = [s for s in samples if s.get("source_type") != LAUGH_SOURCE_TYPE]
         total_dur = round(sum(float(s.get("duration_sec") or 0.0) for s in samples), 1)
         best_q = max((float(s.get("quality_score") or 0.0) for s in samples), default=0.0)
         from src.stt.voice_clone_collector import (
+            MAX_LAUGH_SAMPLES_PER_USER,
             PROMOTION_MIN_BEST_QUALITY,
             PROMOTION_MIN_SAMPLES,
             PROMOTION_MIN_TOTAL_SEC,
@@ -2040,6 +2044,7 @@ class CommandsCog(commands.Cog):
             f"• 状態: `{status_val}` (epoch `{prof.get('epoch')}`) / 収集タップ: `{'稼働中' if listening else '待機中'}`\n"
             f"• 同意バージョン: `{prof.get('consent_version') or '-'}` / VC自動収集: `{'ON' if prof.get('auto_collect_enabled') else 'OFF'}`\n"
             f"• 候補: `{len(samples)}/{PROMOTION_MIN_SAMPLES}` 件 / 合計: `{total_dur:.1f}/{PROMOTION_MIN_TOTAL_SEC:.1f}` 秒 / 最良品質: `{best_q:.2f}/{PROMOTION_MIN_BEST_QUALITY:.2f}`\n"
+            f"• 笑い声の再現: `{'ON' if prof.get('laugh_enabled', 1) else 'OFF'}` / 収集済みの笑い声: `{laugh_count}/{MAX_LAUGH_SAMPLES_PER_USER}` 件\n"
             f"• 直近スキップ理由: `{reason_ja or 'なし'}`\n"
             f"• 次のステップ: {next_action}\n"
             f"• 現在の話者ID: `{cur_spk}`",
@@ -2187,6 +2192,21 @@ class CommandsCog(commands.Cog):
                         pass
         await interaction.response.send_message(
             f"✅ VC自動収集を **{'ON' if enabled else 'OFF'}** にしました。",
+            ephemeral=True,
+        )
+
+    @myvoice_group.command(name="laugh", description="「笑」「w」をあなたの声の笑い声にする機能の ON/OFF を切り替えます。")
+    @app_commands.describe(enabled="OFF にすると笑い声の収集も止め、収集済みの笑い声を削除します")
+    async def myvoice_laugh(self, interaction: discord.Interaction, enabled: bool) -> None:
+        uid = interaction.user.id
+        prof = await self.db.get_voice_clone_profile(uid)
+        if not prof or prof.get("status") == "revoked":
+            await interaction.response.send_message("⚠️ 先に `/myvoice consent` で同意してください。", ephemeral=True)
+            return
+        removed = await set_laugh_enabled(self.db, self._vc_data_dir(), uid, enabled)
+        await interaction.response.send_message(
+            "✅ 「笑」「w」を笑い声で読み上げます。" if enabled
+            else f"✅ 笑い声機能を **OFF** にしました（収集済みの笑い声 {removed} 件を削除）。",
             ephemeral=True,
         )
 

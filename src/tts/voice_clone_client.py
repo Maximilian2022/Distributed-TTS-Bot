@@ -23,8 +23,10 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import aiohttp
 
 from src.cache_manager import validate_wav_bytes
+from src.tts.laugh import CURRENT_LAUGH_PLAN, LAUGH_SOURCE_TYPE, render_laugh_marks
 from src.tts.node_pool import voice_clone_host_busy_context
 from src.utils.text_cleaner import get_sudachi_tokenizer
+from src.utils.voice_clone_composite import append_laugh_clips
 from src.utils.voice_clone_crypto import VoiceCloneCrypto
 from src.utils.voice_clone_storage import load_encrypted_audio_blob
 
@@ -39,6 +41,9 @@ _RE_KATAKANA_ONLY = re.compile(r"^[ァ-ヶー・]+$")
 _TRAILING_W_PUNCT = frozenset("、。！？!?,.")
 _RE_MULTI_SPACE = re.compile(r"\s{2,}")
 _RE_TAG_BRACKETS = re.compile(r"[\[\]<>]")
+_LAUGH_MARK = "\ue100"  # 笑い声の位置を示す内部用の私用領域文字
+_ENGINE_MAX_TEXT_LEN = 300
+_ENGINE_MODEL_TTL_SEC = 300.0
 
 
 def _strip_trailing_laugh_w(text: str) -> str:
@@ -166,9 +171,21 @@ def prepare_raw_text_ja(text: str) -> str:
     """漢字かな混じり文を直接読むエンジン (Irodori-TTS) 向けの原文整形。
 
     `[...]` / `<...>` は演技指示タグとして解釈されるため、発言内の括弧は記号だけ取り除く。
+    `CURRENT_LAUGH_PLAN` があれば「笑」「w」を笑い声のタグに置き換える。
     """
-    cleaned = _strip_trailing_laugh_w(str(text or "").strip())
-    return _RE_MULTI_SPACE.sub(" ", _RE_TAG_BRACKETS.sub(" ", cleaned)).strip()
+    plan = CURRENT_LAUGH_PLAN.get()
+    marked = render_laugh_marks(str(text or "").replace(_LAUGH_MARK, "").strip(), plan, _LAUGH_MARK)
+    cleaned = _RE_MULTI_SPACE.sub(" ", _RE_TAG_BRACKETS.sub(" ", _strip_trailing_laugh_w(marked))).strip()
+    if plan is None or _LAUGH_MARK not in cleaned:
+        return cleaned
+    tagged = cleaned.replace(_LAUGH_MARK, plan.tag)
+    # エンジンの文字数上限を超える場合は、本文を優先して笑い声を諦める
+    return tagged if len(tagged) <= _ENGINE_MAX_TEXT_LEN else cleaned.replace(_LAUGH_MARK, "").strip()
+
+
+def has_laugh_tag(prepared_text: str) -> bool:
+    """`prepare_raw_text_ja` の結果に笑いのタグが入っているか (発言内の `[` は除去済み)。"""
+    return "[" in prepared_text
 
 
 @dataclass
@@ -395,6 +412,7 @@ class VoiceCloneClient:
         self.pool = VoiceCloneEnginePool()
         self.on_modal_synth_usage: Optional[Callable[[str, str, float], Any]] = None
         self.last_worker_label: str = "VoiceClone"
+        self._engine_models: Dict[str, Tuple[float, str]] = {}
         self._sync_manual_default()
 
     def _sync_manual_default(self) -> None:
@@ -485,6 +503,52 @@ class VoiceCloneClient:
         except Exception as e:
             return {"status": "unreachable", "error": str(e), "available": False}
 
+    async def _is_irodori(self, eng: VoiceCloneEngine) -> bool:
+        """エンジンの種類を /health で確認する (5 分間保持)。分からない場合は False。"""
+        if eng.kind == "modal":
+            return False
+        cached = self._engine_models.get(eng.url)
+        now = time.monotonic()
+        if cached is None or now - cached[0] > _ENGINE_MODEL_TTL_SEC:
+            try:
+                async with self._get_session().get(
+                    f"{eng.url}/health", timeout=aiohttp.ClientTimeout(total=2.0), allow_redirects=False
+                ) as resp:
+                    body = await resp.json()
+                cached = (now, str(body.get("engine_model") or ""))
+                self._engine_models[eng.url] = cached
+            except Exception as e:
+                logger.debug(f"[VoiceClone] Engine model lookup failed for {eng.node_id}: {e}")
+                return False
+        return cached[1] == "irodori"
+
+    async def _load_laugh_reference(
+        self,
+        db: Any,
+        crypto: VoiceCloneCrypto,
+        data_dir: str,
+        dek: bytes,
+        owner_id: int,
+        ref_wav: bytes,
+    ) -> Optional[bytes]:
+        """通常の参照音声の後ろに、本人の笑い声サンプルをつないだものを返す。"""
+        plan = CURRENT_LAUGH_PLAN.get()
+        if plan is None or not plan.sample_ids or plan.owner_id != owner_id:
+            return None
+        try:
+            rows = {int(r["id"]): r for r in await db.list_voice_clone_samples(owner_id)}
+            clips = [
+                await asyncio.to_thread(
+                    load_encrypted_audio_blob, crypto, data_dir, owner_id, dek, "sample_audio", str(rows[i]["rel_path"])
+                )
+                for i in plan.sample_ids
+                if i in rows and str(rows[i].get("source_type") or "") == LAUGH_SOURCE_TYPE
+            ]
+            return await asyncio.to_thread(append_laugh_clips, ref_wav, clips) if clips else None
+        except Exception as e:
+            logger.warning(f"[VoiceClone] Laugh reference unavailable for user {owner_id}: {e}")
+            return None
+
     async def synthesize_for_user(
         self,
         db: Any,
@@ -555,6 +619,13 @@ class VoiceCloneClient:
             "cfg_weight": 0.5,
         }
 
+        laugh_ref: Optional[bytes] = None
+        if has_laugh_tag(payload["raw_text"]):
+            laugh_ref = await self._load_laugh_reference(db, crypto, data_dir, dek, effective_owner, ref_wav)
+        laugh_payload = (
+            {**payload, "reference_wav_b64": base64.b64encode(laugh_ref).decode("ascii")} if laugh_ref else payload
+        )
+
         wav_bytes = b""
         last_err: Optional[Exception] = None
         for eng in candidates:
@@ -566,6 +637,8 @@ class VoiceCloneClient:
                 headers["Modal-Key"] = eng.proxy_key
                 headers["Modal-Secret"] = eng.proxy_secret
 
+            # 笑い声を加えた参照音声は Irodori だけに使う (Chatterbox では声質が崩れるため)
+            eng_payload = laugh_payload if laugh_ref and await self._is_irodori(eng) else payload
             t0 = time.monotonic()
             try:
                 async with eng._sem:
@@ -577,7 +650,7 @@ class VoiceCloneClient:
                             req_timeout = self.timeout_seconds if eng.kind != "modal" else max(self.timeout_seconds, 120.0)
                             async with session.post(
                                 f"{eng.url}/v1/synthesize",
-                                json=payload,
+                                json=eng_payload,
                                 headers=headers,
                                 timeout=aiohttp.ClientTimeout(total=req_timeout, connect=10.0),
                                 allow_redirects=False,

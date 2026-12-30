@@ -41,6 +41,7 @@ from .sharevox_tts import SharevoxTTSClient
 from .coeiroink_tts import CoeiroinkTTSClient, build_coeiroink_warmup_payload
 from .edge_tts import EdgeTTSClient
 from .openjtalk_tts import OpenJTalkTTSClient
+from .laugh import CURRENT_LAUGH_PLAN
 from .voice_clone_client import VoiceCloneClient
 from .node_pool import (
     TTSNodePool,
@@ -316,9 +317,13 @@ class TTSManager:
         """
         p_lower = str(provider or "").lower()
         if p_lower == "voice_clone":
-            from src.tts.voice_clone_client import prepare_raw_text_ja
+            from src.tts.voice_clone_client import has_laugh_tag, prepare_raw_text_ja
             # "vc2": 旧エンジン (Chatterbox) で作成済みのキャッシュ音声と分離する
-            return f"vc2|{prepare_raw_text_ja(text) or text}"
+            prepared = prepare_raw_text_ja(text) or text
+            plan = CURRENT_LAUGH_PLAN.get()
+            # 笑い声つきの音声は、参照に使うサンプルごとに分ける
+            suffix = f"|laugh:{plan.signature}" if plan is not None and has_laugh_tag(prepared) else ""
+            return f"vc2|{prepared}{suffix}"
         if local_tts_kanji_reading and self._is_local_provider(provider):
             return TextCleaner.convert_kanji_for_local_tts(text)
         return text
@@ -2344,7 +2349,7 @@ class TTSManager:
                 speaker_id,
                 pitch,
                 speed,
-                f"{prefix_text}|{text}",
+                f"{prefix_text}|{self.resolve_cache_text(text, provider)}",
                 user_id=user_id,
                 clone_epoch=clone_grant.epoch,
                 clone_share_epoch=clone_grant.share_epoch,

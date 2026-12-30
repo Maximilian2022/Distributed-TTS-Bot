@@ -84,6 +84,7 @@ graph TD
 - **同意制の音声収集**: 事前同意のうえで VC 音声を自動収集するか、`/myvoice enroll` で定型台本を録音できます。自動収集はいつでも ON/OFF や撤回・データ削除が可能です。
 - **語彙重複ガード付きサンプル結合**: Hayamimi Live 字幕が利用可能な場合、語彙の重複を避けながら多様な音声サンプル（2〜4 本 / 8〜15 秒）を自動結合します。最大 3 世代の候補を WebUI で比較・切替でき、手動結合にも対応しています。
 - **暗号化・電子透かし・利用制御**: 参照音声と文字起こしはユーザー別鍵（`AES-256-GCM`）で暗号化保存し、生成音声には電子透かし（`SilentCipher` または `AudioSeal`）を付与します。既定は本人専用で、必要に応じて共有許可・サーバー許可リスト・通報機能を利用できます。
+- **「笑」「w」の笑い声化**: Irodori-TTS エンジンでは、「笑」「w」「www」を本人の声の笑い声で読み上げます。自動収集で見つけた笑い声を手本に使い、`/myvoice laugh` でいつでも OFF にできます。
 - **推論エンジンの展開と非同期合成**: WebUI から `madpiero/ttsbot-voice-clone` を Worker へ展開できます（GPU 推奨、実験的 CPU モードは 40 文字以内）。合成は通常キューを塞がない非同期処理として動作します。
 
 ### 3. 分散コンピュート & ボランティア Worker
@@ -173,7 +174,7 @@ docker compose up -d --build
 | `/skip` | 現在再生中の音声をスキップして次へ進行 |
 | `/voice` | 自分の声質（話者）・速度・ピッチ・音量を設定 |
 | `/volume` | 自分の読み上げ音量（0%〜200%、既定 80%）を設定・確認 |
-| `/myvoice consent\|status\|enroll\|candidates\|activate\|autocollect\|delete\|report` | ボイスクローンの同意・状態確認・台本録音・候補選択・自動収集切替・削除・通報 |
+| `/myvoice consent\|status\|enroll\|candidates\|activate\|autocollect\|laugh\|delete\|report` | ボイスクローンの同意・状態確認・台本録音・候補選択・自動収集切替・笑い声切替・削除・通報 |
 | `/userdict add\|delete\|list` | 個人専用辞書（自分の発言・名前に優先適用）を管理 |
 | `/dict add\|delete\|list` | サーバー共通辞書を管理 |
 | `/ng add\|delete\|list\|preset` | NG ワード（伏字・ピー音置換）と標準プリセットを管理 |

@@ -32,6 +32,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import aiohttp
 import numpy as np
 
+from src.stt.laugh_detector import LAUGH_MAX_SEC, LAUGH_MIN_SEC, LaughAnalysis, analyze_laugh, is_laugh_transcript
+from src.tts.laugh import LAUGH_SOURCE_TYPE
 from src.utils.async_task import safe_create_task
 from src.utils.voice_clone_composite import (
     COMPOSITE_SOURCE_TYPES,
@@ -60,6 +62,9 @@ TRANSCRIPT_RETENTION_SEC = 60.0
 TRANSCRIPT_BACKFILL_WINDOW_SEC = 6.0
 ECAPA_SIMILARITY_THRESHOLD = 0.65
 REQUIRED_AUTO_SESSIONS = 2
+MAX_LAUGH_SAMPLES_PER_USER = 6
+# 笑い声の候補を確定する前に、Hayamimi の字幕が届くのを待つ時間
+LAUGH_TRANSCRIPT_WAIT_SEC = 3.5
 # U4-B: 採用済みサンプルの合計秒数・件数・最良品質スコアによる承認待ち昇格基準
 PROMOTION_MIN_SAMPLES = 2
 PROMOTION_MIN_TOTAL_SEC = 5.0
@@ -783,23 +788,41 @@ class VoiceCloneCollector:
             self._record_outcome(buf.user_id, buf.guild_id, buf.source_type, False, "contaminated", duration_sec=dur_est)
             self._resolve_future_safe(enroll_fut, {"accepted": False, "reason": "contaminated"}, loop=loop)
             return
-        if buf.total_bytes < self._min_buf_bytes:
+        too_short = buf.total_bytes < self._min_buf_bytes
+        maybe_laugh = buf.source_type == "auto_vc" and LAUGH_MIN_SEC <= dur_est <= LAUGH_MAX_SEC + 1.0
+        if too_short and not (maybe_laugh and self._has_event_loop(loop)):
             self._record_outcome(buf.user_id, buf.guild_id, buf.source_type, False, "too_short", duration_sec=dur_est)
             self._resolve_future_safe(enroll_fut, {"accepted": False, "reason": "too_short"}, loop=loop)
             return
-        coro = self.process_captured_segment(
-            guild_id=buf.guild_id,
-            user_id=buf.user_id,
-            session_id=buf.session_id,
-            pcm_bytes=b"".join(buf.chunks),
-            source_type=buf.source_type,
-            started_at=buf.started_at,
-            ended_at=buf.last_ts,
-        )
+        pcm_bytes = b"".join(buf.chunks)
+
+        async def _process() -> Dict[str, Any]:
+            if maybe_laugh:
+                try:
+                    laugh = await self._process_laugh_candidate(buf, pcm_bytes, too_short=too_short)
+                except Exception as e:
+                    logger.warning(f"[VoiceClone] Laugh sample processing failed for user {buf.user_id}: {e}")
+                    laugh = None
+                if laugh is not None:
+                    return laugh
+                if too_short:
+                    self._record_outcome(
+                        buf.user_id, buf.guild_id, buf.source_type, False, "too_short", duration_sec=dur_est
+                    )
+                    return {"accepted": False, "reason": "too_short"}
+            return await self.process_captured_segment(
+                guild_id=buf.guild_id,
+                user_id=buf.user_id,
+                session_id=buf.session_id,
+                pcm_bytes=pcm_bytes,
+                source_type=buf.source_type,
+                started_at=buf.started_at,
+                ended_at=buf.last_ts,
+            )
 
         async def _run_and_resolve() -> None:
             try:
-                res = await coro
+                res = await _process()
             except Exception as e:
                 logger.warning(f"[VoiceClone] Segment processing error for user {buf.user_id}: {e}")
                 res = {"accepted": False, "reason": f"error:{type(e).__name__}"}
@@ -813,6 +836,140 @@ class VoiceCloneCollector:
                 safe_create_task(_run_and_resolve(), name=f"vc_clone_proc_{buf.user_id}")
             except RuntimeError:
                 self._resolve_future_safe(enroll_fut, {"accepted": False, "reason": "no_event_loop"}, loop=loop)
+
+    @staticmethod
+    def _has_event_loop(loop: Optional[asyncio.AbstractEventLoop]) -> bool:
+        if loop is not None and loop.is_running():
+            return True
+        try:
+            asyncio.get_running_loop()
+            return True
+        except RuntimeError:
+            return False
+
+    def _transcripts_between(self, guild_id: int, user_id: int, start: float, end: float) -> List[str]:
+        with self._lock:
+            dq = self._recent_transcripts.get((int(guild_id or 0), int(user_id or 0)))
+            return [txt for (ts, txt) in (dq or ()) if start <= ts <= end and txt]
+
+    async def _process_laugh_candidate(
+        self, buf: _ActiveBuffer, pcm_bytes: bytes, too_short: bool
+    ) -> Optional[Dict[str, Any]]:
+        """笑い声なら専用サンプルとして保存する。笑い声でなければ None (通常の処理へ進む)。"""
+        sig = await asyncio.to_thread(_pcm48_stereo_to_float24_mono, pcm_bytes)
+        analysis = await asyncio.to_thread(analyze_laugh, sig, TARGET_SR)
+        # 1.5 秒未満は声のサンプルにならないため、音だけで断定できなくても字幕を確かめる価値がある
+        if not (analysis.is_laugh or (too_short and analysis.is_candidate)):
+            return None
+        with self._lock:
+            has_transcripts = bool(self._recent_transcripts.get((buf.guild_id, buf.user_id)))
+        if has_transcripts:
+            await asyncio.sleep(LAUGH_TRANSCRIPT_WAIT_SEC)
+        # 字幕は発話の終了後に届くため、直前の発話の分を拾わないよう開始後から見る
+        texts = self._transcripts_between(
+            buf.guild_id, buf.user_id, buf.started_at + 0.3, buf.last_ts + LAUGH_TRANSCRIPT_WAIT_SEC + 0.5
+        )
+        if any(is_laugh_transcript(t) for t in texts):
+            pass
+        elif texts or not analysis.is_laugh:
+            return None
+        return await self._save_laugh_sample(buf, sig, analysis)
+
+    async def _save_laugh_sample(
+        self, buf: _ActiveBuffer, sig: np.ndarray, analysis: LaughAnalysis
+    ) -> Optional[Dict[str, Any]]:
+        """笑い声を暗号化保存する。上限を超える場合は最も品質の低いものと入れ替える。"""
+        uid, gid = int(buf.user_id), int(buf.guild_id)
+        data_dir = getattr(self.config, "data_dir", None) or str(Path(getattr(self.config, "db_path", "data/bot.db")).parent)
+        crypto = VoiceCloneCrypto(data_dir=data_dir)
+        if not crypto.is_enabled():
+            return None
+
+        def _may_collect(prof: Optional[Dict[str, Any]]) -> bool:
+            return bool(
+                prof
+                and str(prof.get("status") or "") in ("collecting", "pending_approval", "active")
+                and prof.get("wrapped_dek")
+                and prof.get("auto_collect_enabled")
+                and int(prof.get("laugh_enabled", 1) or 0)
+            )
+
+        profile = await self.db.get_voice_clone_profile(uid)
+        if not _may_collect(profile):
+            return None
+        epoch = int(profile.get("epoch") or 0)
+        if hasattr(self.db, "acquire_voice_clone_collect_lock") and not await self.db.acquire_voice_clone_collect_lock(
+            uid, self.bot_index, gid, buf.session_id, ttl_sec=120.0
+        ):
+            return None
+        try:
+            dek = crypto.unwrap_dek(str(profile["wrapped_dek"]), uid)
+            similarity: Optional[float] = None
+            emb_enc = str(profile.get("embedding_enc") or "")
+            if emb_enc:
+                base_emb = crypto.decrypt_embedding(emb_enc, dek, uid)
+                similarity = round(cosine_similarity(base_emb, _extract_speaker_fingerprint(sig, TARGET_SR)), 4)
+                if similarity < self.similarity_threshold:
+                    return None
+
+            existing = [
+                s for s in await self.db.list_voice_clone_samples(uid)
+                if str(s.get("source_type") or "") == LAUGH_SOURCE_TYPE
+            ]
+            worst: Optional[Dict[str, Any]] = None
+            if len(existing) >= MAX_LAUGH_SAMPLES_PER_USER:
+                worst = min(existing, key=lambda s: (float(s.get("quality_score") or 0.0), int(s.get("id") or 0)))
+                if analysis.quality < float(worst.get("quality_score") or 0.0) + MIN_REPLACE_QUALITY_DELTA:
+                    return None
+
+            wav_bytes = await asyncio.to_thread(_float24_to_wav_bytes, sig)
+            rel_path = await asyncio.to_thread(
+                save_encrypted_audio_blob,
+                crypto,
+                data_dir,
+                uid,
+                dek,
+                "sample_audio",
+                f"laugh_{int(time.time())}_{uuid.uuid4().hex[:6]}.wav.enc",
+                wav_bytes,
+            )
+            sample_id = await self.db.add_voice_clone_sample(
+                user_id=uid,
+                guild_id=gid,
+                session_id=buf.session_id,
+                rel_path=rel_path,
+                duration_sec=analysis.duration_sec,
+                source_type=LAUGH_SOURCE_TYPE,
+                ecapa_similarity=similarity,
+                quality_score=analysis.quality,
+                status="candidate",
+                audio_sha256=hashlib.sha256(wav_bytes).hexdigest(),
+                style=analysis.style,
+            )
+            # 保存中に撤回・再同意・OFF への変更があれば取り消す
+            latest = await self.db.get_voice_clone_profile(uid)
+            if not _may_collect(latest) or int(latest.get("epoch") or 0) != epoch:
+                await self._delete_sample_row_and_file(uid, {"id": sample_id, "rel_path": rel_path}, data_dir)
+                return {"accepted": False, "reason": "revoked_during_processing"}
+            if worst is not None:
+                await self._delete_sample_row_and_file(uid, worst, data_dir)
+        finally:
+            if hasattr(self.db, "release_voice_clone_collect_lock"):
+                try:
+                    await self.db.release_voice_clone_collect_lock(uid, self.bot_index, buf.session_id)
+                except Exception:
+                    pass
+        self._record_outcome(
+            uid, gid, LAUGH_SOURCE_TYPE, True, "laugh_saved",
+            duration_sec=analysis.duration_sec, quality_score=analysis.quality, similarity=similarity,
+        )
+        return {
+            "accepted": True,
+            "reason": "laugh_saved",
+            "sample_id": sample_id,
+            "style": analysis.style,
+            "duration_sec": analysis.duration_sec,
+        }
 
     async def process_captured_segment(
         self,
@@ -882,7 +1039,7 @@ class VoiceCloneCollector:
                 if not row:
                     raise LookupError(f"サンプル #{xi} が見つかりません。")
                 if str(row.get("source_type") or "") not in SINGLE_SOURCE_TYPES:
-                    raise ValueError(f"サンプル #{xi} は結合済み候補のため再結合できません。")
+                    raise ValueError(f"サンプル #{xi} は結合に使えない種類です（結合済み候補・笑い声）。")
                 picked.append({**row, "transcript": crypto.decrypt_transcript(str(row.get("transcript_enc") or ""), dek, uid)})
             comp_source_type = "manual_composite"
         else:

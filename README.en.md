@@ -84,6 +84,7 @@ graph TD
 - **Consent-Based Sample Collection**: Supports opt-in automatic VC speech collection as well as explicit scripted recording via `/myvoice enroll`. Collection can be toggled or fully revoked and purged at any time.
 - **Lexical-Overlap-Guarded Merging**: When Hayamimi Live captions are available, diverse audio clips (2–4 segments / 8–15s) are merged while filtering lexically redundant utterances. Up to 3 composite candidates are retained for comparison, switching, or manual merging in the WebUI.
 - **Encryption, Watermarking & Access Control**: Reference audio and transcripts are encrypted with per-user keys (`AES-256-GCM`), and synthesized audio carries a watermark (`SilentCipher` or `AudioSeal`). Access defaults to the speaker only, with optional sharing grants, guild allowlists, and reporting tools.
+- **Laughter for "笑" and "w"**: With the Irodori-TTS engine, "笑", "w" and "www" are spoken as laughter in the owner's cloned voice, guided by laughs found during auto-collection. Turn it off at any time with `/myvoice laugh`.
 - **WebUI Deployment & Async Synthesis**: Deploys `madpiero/ttsbot-voice-clone` to workers from the WebUI (GPU recommended; experimental CPU mode limited to 40 characters). Synthesis runs asynchronously so standard TTS queues remain unblocked.
 
 ### 3. Distributed Compute & Volunteer Workers
@@ -173,7 +174,7 @@ Once started, open `http://localhost:8088` (or your host IP/domain) in a browser
 | `/skip` | Skips the currently playing utterance |
 | `/voice` | Configures your speaker, speed, pitch, and volume |
 | `/volume` | Sets or checks your playback volume (0%–200%, default 80%) |
-| `/myvoice consent\|status\|enroll\|candidates\|activate\|autocollect\|delete\|report` | Manages voice-clone consent, status, enrollment, candidates, auto-collection, deletion, and reporting |
+| `/myvoice consent\|status\|enroll\|candidates\|activate\|autocollect\|laugh\|delete\|report` | Manages voice-clone consent, status, enrollment, candidates, auto-collection, laughter, deletion, and reporting |
 | `/userdict add\|delete\|list` | Manages your personal reading dictionary (prioritized for your messages) |
 | `/dict add\|delete\|list` | Manages the guild-wide reading dictionary |
 | `/ng add\|delete\|list\|preset` | Manages NG words (masking/beep replacement) and standard presets |

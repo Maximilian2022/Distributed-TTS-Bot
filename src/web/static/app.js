@@ -11497,6 +11497,7 @@ window.loadModalWorkers = loadModalWorkers;
     noise_or_se: "ノイズ/SE判定",
     speaker_mismatch: "話者不一致",
     sample_limit_reached: "候補上限(12件)",
+    laugh_saved: "笑い声として採用",
     locked_by_other_bot: "他Bot収集中",
     auto_collect_disabled: "自動収集OFF",
     embedding_compare_error: "声紋比較エラー",
@@ -12106,9 +12107,10 @@ window.loadModalWorkers = loadModalWorkers;
       badge.style.color = st === "active" ? "#2ecc71" : "#99aab5";
       summary.textContent =
         "状態: " + (labelMap[st] || st) +
-        " | 候補: " + String((data.samples || []).length) + "件" +
+        " | 候補: " + String((data.samples || []).filter((s) => !s.is_laugh).length) + "件" +
         " | セッション一致: " + String(prof.session_match_count || 0) +
-        " | 自動収集: " + (prof.auto_collect_enabled ? "ON" : "OFF");
+        " | 自動収集: " + (prof.auto_collect_enabled ? "ON" : "OFF") +
+        " | 笑い声: " + (prof.laugh_enabled ? "ON" : "OFF");
 
       if (st === "none" || st === "revoked") {
         actions.appendChild(makeBtn("同意して開始", "btn btn-primary btn-sm", async () => {
@@ -12140,6 +12142,25 @@ window.loadModalWorkers = loadModalWorkers;
           } else {
             const err = await r.json().catch(() => ({}));
             showToast(err.error || "更新に失敗しました", "error");
+          }
+          loadMyVoiceClone();
+        }));
+
+        const nextLaugh = !prof.laugh_enabled;
+        actions.appendChild(makeBtn(nextLaugh ? "笑い声をON" : "笑い声をOFF", "btn btn-secondary btn-sm", async () => {
+          const r = await fetch("/api/me/voice_clone/laugh", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ enabled: nextLaugh }),
+          });
+          const res = await r.json().catch(() => ({}));
+          if (r.ok) {
+            showToast(nextLaugh
+              ? "「笑」「w」を笑い声で読み上げます"
+              : "笑い声をOFFにしました（収集済み " + String(res.deleted_samples || 0) + "件を削除）", "success");
+          } else {
+            showToast(res.error || "更新に失敗しました", "error");
           }
           loadMyVoiceClone();
         }));
@@ -12222,7 +12243,8 @@ window.loadModalWorkers = loadModalWorkers;
 
       const samples = Array.isArray(data.samples) ? data.samples : [];
       const compositeSamples = samples.filter((s) => Boolean(s.is_composite));
-      const singleSamples = samples.filter((s) => !s.is_composite);
+      const laughSamples = samples.filter((s) => Boolean(s.is_laugh));
+      const singleSamples = samples.filter((s) => !s.is_composite && !s.is_laugh);
       const selectedForMerge = new Set();
 
       if (prof && (prof.status === "collecting" || prof.status === "pending_approval" || prof.status === "active")) {
@@ -12339,7 +12361,9 @@ window.loadModalWorkers = loadModalWorkers;
           manual_composite: "手動結合",
           auto_vc: "自動収集",
           enroll: "手動録音",
+          laugh: "笑い声",
         };
+        const laughStyleMap = { breathy: "息まじり", giggle: "高めのクスクス", hearty: "大笑い", chuckle: "軽い笑い" };
         const tLabel = typeLabelMap[s.source_type] || String(s.source_type || "-");
         const srcIds = Array.isArray(s.composite_source_ids) ? s.composite_source_ids : [];
         let lineText =
@@ -12347,6 +12371,9 @@ window.loadModalWorkers = loadModalWorkers;
           String(Number(s.duration_sec || 0).toFixed(1)) + "s | 品質: " +
           String(s.quality_score ?? "-") + " | 類似度: " +
           String(s.ecapa_similarity ?? "-");
+        if (s.is_laugh && laughStyleMap[s.style]) {
+          lineText += " | 種類: " + laughStyleMap[s.style];
+        }
         if (srcIds.length > 0) {
           lineText += " | 結合元: " + srcIds.map((id) => "#" + String(id)).join(" + ");
         }
@@ -12405,7 +12432,7 @@ window.loadModalWorkers = loadModalWorkers;
           loadMyVoiceClone();
         });
         if (s.is_active_reference) applyBtn.disabled = true;
-        right.appendChild(applyBtn);
+        if (!s.is_laugh) right.appendChild(applyBtn);
 
         const delBtn = makeBtn("削除", "btn btn-danger btn-sm", async () => {
           const r = await fetch("/api/me/voice_clone/sample/" + encodeURIComponent(String(s.id)), {
@@ -12446,6 +12473,16 @@ window.loadModalWorkers = loadModalWorkers;
         singleTitle.textContent = "🎙️ 単体サンプル (" + String(singleSamples.length) + "件)";
         list.appendChild(singleTitle);
         singleSamples.forEach((s) => list.appendChild(renderSampleRow(s, true)));
+      }
+
+      if (laughSamples.length > 0) {
+        const laughTitle = document.createElement("div");
+        laughTitle.style.fontSize = "12px";
+        laughTitle.style.fontWeight = "600";
+        laughTitle.style.marginTop = "8px";
+        laughTitle.textContent = "😂 笑い声サンプル (" + String(laughSamples.length) + "件) — 「笑」「w」の笑い方の手本に使います";
+        list.appendChild(laughTitle);
+        laughSamples.forEach((s) => list.appendChild(renderSampleRow(s, false)));
       }
       loadMyVoiceCloneProgress();
       loadMyVoiceCloneShares();

@@ -67,6 +67,24 @@ def load_encrypted_audio_blob(
     return crypto.decrypt_user_blob(encrypted, dek, user_id, purpose=purpose)
 
 
+async def set_laugh_enabled(db: Any, data_dir: Union[str, Path], user_id: int, enabled: bool) -> int:
+    """笑い声機能を切り替える。OFF のときは収集済みの笑い声も削除し、削除件数を返す。"""
+    uid = int(user_id)
+    await db.update_voice_clone_profile_state(uid, laugh_enabled=bool(enabled))
+    removed = 0
+    if not enabled:
+        for row in await db.list_voice_clone_samples(uid):
+            if str(row.get("source_type") or "") != "laugh":
+                continue
+            await db.delete_voice_clone_sample(uid, int(row["id"]))
+            try:
+                validate_user_relative_file(data_dir, uid, str(row["rel_path"])).unlink(missing_ok=True)
+            except Exception as e:
+                logger.warning(f"[VoiceClone] Failed to delete laugh sample file for user {uid}: {e}")
+            removed += 1
+    return removed
+
+
 async def purge_user_voice_clone_all(
     db: Any,
     cache_manager: Any,

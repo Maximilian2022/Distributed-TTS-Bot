@@ -914,6 +914,7 @@ class Database:
                     transcript_enc TEXT NOT NULL DEFAULT '',
                     composite_source_ids TEXT NOT NULL DEFAULT '',
                     audio_sha256 TEXT NOT NULL DEFAULT '',
+                    style TEXT NOT NULL DEFAULT '',
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )
             """)
@@ -955,6 +956,7 @@ class Database:
                 ("share_consent_version", "TEXT NOT NULL DEFAULT ''"),
                 ("cloud_consent_version", "TEXT NOT NULL DEFAULT ''"),
                 ("cloud_inference_allowed", "INTEGER NOT NULL DEFAULT 0"),
+                ("laugh_enabled", "INTEGER NOT NULL DEFAULT 1"),
             ):
                 if col_name not in vcp_cols:
                     await db.execute(f"ALTER TABLE voice_clone_profiles ADD COLUMN {col_name} {col_ddl}")
@@ -966,6 +968,7 @@ class Database:
                 ("transcript_enc", "TEXT NOT NULL DEFAULT ''"),
                 ("composite_source_ids", "TEXT NOT NULL DEFAULT ''"),
                 ("audio_sha256", "TEXT NOT NULL DEFAULT ''"),
+                ("style", "TEXT NOT NULL DEFAULT ''"),
             ):
                 if col_name not in vcs_cols:
                     await db.execute(f"ALTER TABLE voice_clone_samples ADD COLUMN {col_name} {col_ddl}")
@@ -4636,7 +4639,7 @@ class Database:
                        last_session_id, epoch,
                        share_mode, share_epoch, share_consent_version,
                        cloud_consent_version, cloud_inference_allowed,
-                       created_at, updated_at
+                       laugh_enabled, created_at, updated_at
                 FROM voice_clone_profiles
                 WHERE user_id = ?
                 """,
@@ -5185,6 +5188,7 @@ class Database:
         session_match_count: Optional[int] = None,
         last_session_id: Optional[str] = None,
         auto_collect_enabled: Optional[bool] = None,
+        laugh_enabled: Optional[bool] = None,
         bump_epoch: bool = False,
         expected_epoch: Optional[int] = None,
         allowed_current_statuses: Optional[Tuple[str, ...]] = None,
@@ -5219,6 +5223,9 @@ class Database:
         if auto_collect_enabled is not None:
             sets.append("auto_collect_enabled = ?")
             params.append(1 if auto_collect_enabled else 0)
+        if laugh_enabled is not None:
+            sets.append("laugh_enabled = ?")
+            params.append(1 if laugh_enabled else 0)
         if bump_epoch:
             sets.append("epoch = epoch + 1")
         if not sets:
@@ -5272,6 +5279,7 @@ class Database:
         transcript_enc: str = "",
         composite_source_ids: str = "",
         audio_sha256: str = "",
+        style: str = "",
     ) -> int:
         """ボイスクローン候補音声メタデータを登録"""
         uid = int(user_id)
@@ -5283,9 +5291,9 @@ class Database:
                 INSERT INTO voice_clone_samples (
                     user_id, guild_id, session_id, source_type, rel_path,
                     duration_sec, ecapa_similarity, quality_score, status,
-                    transcript_enc, composite_source_ids, audio_sha256
+                    transcript_enc, composite_source_ids, audio_sha256, style
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     uid,
@@ -5300,6 +5308,7 @@ class Database:
                     str(transcript_enc or ""),
                     str(composite_source_ids or ""),
                     str(audio_sha256 or ""),
+                    str(style or ""),
                 ),
             )
             await db.commit()
@@ -5338,7 +5347,7 @@ class Database:
                 sql = (
                     "SELECT id, user_id, guild_id, session_id, source_type, rel_path, "
                     "duration_sec, ecapa_similarity, quality_score, status, "
-                    "transcript_enc, composite_source_ids, audio_sha256, created_at "
+                    "transcript_enc, composite_source_ids, audio_sha256, style, created_at "
                     "FROM voice_clone_samples WHERE user_id = ? AND status = ? ORDER BY id DESC"
                 )
                 params: Tuple[Any, ...] = (uid, str(status))
@@ -5346,7 +5355,7 @@ class Database:
                 sql = (
                     "SELECT id, user_id, guild_id, session_id, source_type, rel_path, "
                     "duration_sec, ecapa_similarity, quality_score, status, "
-                    "transcript_enc, composite_source_ids, audio_sha256, created_at "
+                    "transcript_enc, composite_source_ids, audio_sha256, style, created_at "
                     "FROM voice_clone_samples WHERE user_id = ? ORDER BY id DESC"
                 )
                 params = (uid,)

@@ -87,7 +87,9 @@ from src.utils.voice_clone_storage import (
     load_encrypted_audio_blob,
     purge_user_voice_clone_all,
     save_encrypted_audio_blob,
+    set_laugh_enabled,
 )
+from src.tts.laugh import LAUGH_SOURCE_TYPE
 
 _CLONE_PREVIEW_ALLOWLIST = frozenset({
     "こんにちは！これはテスト読み上げです。",
@@ -673,6 +675,7 @@ class WebServer:
         self.app.router.add_post("/api/admin/voice_clone/emergency_stop_sharing", self.api_admin_voice_clone_emergency_stop_sharing)
         self.app.router.add_post("/api/me/voice_clone/consent", self.api_voice_clone_consent)
         self.app.router.add_post("/api/me/voice_clone/autocollect", self.api_voice_clone_autocollect)
+        self.app.router.add_post("/api/me/voice_clone/laugh", self.api_voice_clone_laugh)
         self.app.router.add_get("/api/me/voice_clone/sample/{sample_id}/audio", self.api_voice_clone_sample_audio)
         self.app.router.add_post("/api/me/voice_clone/approve", self.api_voice_clone_approve)
         self.app.router.add_post("/api/me/voice_clone/composite/rebuild", self.api_voice_clone_composite_rebuild)
@@ -3650,6 +3653,7 @@ class WebServer:
                 "share_mode": str(prof.get("share_mode") or "private"),
                 "share_epoch": int(prof.get("share_epoch", 1) or 1),
                 "cloud_inference_allowed": bool(prof.get("cloud_inference_allowed", 0)),
+                "laugh_enabled": bool(prof.get("laugh_enabled", 1)),
             }
         raw_samples = await self.db.list_voice_clone_samples(uid)
         crypto = self._get_vc_crypto()
@@ -3682,6 +3686,8 @@ class WebServer:
                 "created_at": s.get("created_at"),
                 "transcript": txt,
                 "is_composite": is_comp,
+                "is_laugh": src_type == LAUGH_SOURCE_TYPE,
+                "style": str(s.get("style") or ""),
                 "composite_source_ids": parse_composite_source_ids(s.get("composite_source_ids")),
                 "is_active_reference": is_active_ref,
             })
@@ -4074,6 +4080,24 @@ class WebServer:
         await self.db.update_voice_clone_profile_state(uid, auto_collect_enabled=enabled)
         return web.json_response({"success": True, "auto_collect_enabled": enabled})
 
+    async def api_voice_clone_laugh(self, request: web.Request) -> web.Response:
+        """「笑」「w」を笑い声にする機能の ON/OFF。OFF にすると収集済みの笑い声も削除する。"""
+        user = self._require_auth(request)
+        uid = int(user.get("user_id") or 0)
+        if uid <= 0:
+            return web.json_response({"error": "Discordアカウントでログインしてください。"}, status=403)
+        try:
+            data = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
+        if not isinstance(data, dict) or not isinstance(data.get("enabled"), bool):
+            return web.json_response({"error": "enabled must be a boolean"}, status=400)
+        prof = await self.db.get_voice_clone_profile(uid)
+        if not prof or prof.get("status") == "revoked":
+            return web.json_response({"error": "Consent is required first"}, status=400)
+        removed = await set_laugh_enabled(self.db, self._get_vc_data_dir(), uid, data["enabled"])
+        return web.json_response({"success": True, "laugh_enabled": data["enabled"], "deleted_samples": removed})
+
     async def api_voice_clone_sample_audio(self, request: web.Request) -> web.Response:
         user = self._require_auth(request)
         uid = int(user.get("user_id") or 0)
@@ -4145,6 +4169,8 @@ class WebServer:
             target = next((s for s in samples if int(s["id"]) == sid_int), None)
             if not target:
                 return web.json_response({"error": "Sample not found"}, status=404)
+            if str(target.get("source_type") or "") == LAUGH_SOURCE_TYPE:
+                return web.json_response({"error": "笑い声サンプルは参照音声に設定できません。"}, status=400)
             try:
                 dek = crypto.unwrap_dek(str(prof["wrapped_dek"]), uid)
                 data_dir = getattr(self.config, "data_dir", str(Path(self.config.db_path).parent))

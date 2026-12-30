@@ -327,3 +327,23 @@ def build_composite_wav(
         wf.writeframes(pcm16.tobytes())
     dur_sec = round(combined.size / float(TARGET_SR), 2)
     return buf.getvalue(), dur_sec
+
+
+def append_laugh_clips(ref_wav: bytes, laugh_wavs: Sequence[bytes]) -> bytes:
+    """参照音声の後ろに笑い声をつなぐ。参照音声側は加工せず、笑い声の音量だけをそろえる。"""
+    ref = _wav_bytes_to_float24_mono(ref_wav)
+    ref_rms = float(np.sqrt(np.mean(ref * ref) + 1e-12))
+    gap = np.zeros(int(TARGET_SR * COMPOSITE_GAP_MS / 1000), dtype=np.float32)
+    parts: List[np.ndarray] = [ref]
+    for raw in laugh_wavs:
+        clip = _normalize_and_fade(_trim_silence(_wav_bytes_to_float24_mono(raw)), fade_ms=15)
+        rms = float(np.sqrt(np.mean(clip * clip) + 1e-12))
+        parts += [gap, clip * (ref_rms / rms)]
+    pcm16 = np.clip(np.concatenate(parts) * 32767.0, -32768.0, 32767.0).astype(np.int16)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(TARGET_SR)
+        wf.writeframes(pcm16.tobytes())
+    return buf.getvalue()
