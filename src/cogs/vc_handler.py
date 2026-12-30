@@ -27,6 +27,7 @@ from src.utils.streaming_audio import StreamingAudioSource, get_beep_pcm
 from src.utils.gemini_tutor import GeminiTutorClient
 from src.utils.avatar_manager import cache_member_info_and_avatar
 from src.utils.alert_service import alert_service, CATEGORY_BOT, SEVERITY_ERROR
+from src.utils.custom_voice import delete_guild_custom_voices
 from src.utils.voice_clone_crypto import VoiceCloneCrypto, is_clone_speaker_id
 from src.utils.voice_clone_policy import authorize_clone_use
 from src.utils.voice_clone_storage import purge_user_voice_clone_all
@@ -4059,7 +4060,8 @@ class VCHandlerCog(commands.Cog):
         prof_epoch = grant.epoch
         prof_share_epoch = grant.share_epoch
         # U1-A: 他者による共有クローン利用時は read_username=False でも発言者名プレフィックスを強制設定
-        if not grant.is_owner:
+        # (管理者登録のカスタム音声は特定メンバーの声ではないため、通常の話者と同じ扱い)
+        if not grant.is_owner and not grant.is_custom:
             if not item.author_prefix:
                 name, _ = TextCleaner.apply_ng_words(item.user_name, await self.db.get_ng_words(guild.id))
                 item.author_prefix = f"{name.strip()}さんから、"
@@ -4346,8 +4348,7 @@ class VCHandlerCog(commands.Cog):
 
     # --- ボイスクローン退出・キック時即時削除リスナー ---
 
-    async def _user_has_any_shared_guild(self, user_id: int, exclude_guild_id: Optional[int] = None) -> bool:
-        """Bot プール全体で対象ユーザーと共有中のギルドがまだ存在するか判定 (H1 A案: fetch_member で誤削除防止)"""
+    def _all_pool_bots(self) -> List[Any]:
         bots: List[Any] = []
         if self.bot_pool and hasattr(self.bot_pool, "get_all_bots"):
             bots.extend(self.bot_pool.get_all_bots() or [])
@@ -4356,7 +4357,19 @@ class VCHandlerCog(commands.Cog):
             bots.extend(raw_bots.values() if isinstance(raw_bots, dict) else raw_bots)
         if getattr(self, "bot", None) is not None and self.bot not in bots:
             bots.append(self.bot)
+        return bots
 
+    def _guild_has_any_bot(self, guild_id: int) -> bool:
+        """プール内のいずれかの Bot が、まだそのサーバーに参加しているか。"""
+        return any(
+            int(getattr(g, "id", 0) or 0) == int(guild_id)
+            for b in self._all_pool_bots()
+            for g in getattr(b, "guilds", None) or []
+        )
+
+    async def _user_has_any_shared_guild(self, user_id: int, exclude_guild_id: Optional[int] = None) -> bool:
+        """Bot プール全体で対象ユーザーと共有中のギルドがまだ存在するか判定 (H1 A案: fetch_member で誤削除防止)"""
+        bots = self._all_pool_bots()
         seen_gids: Set[int] = set()
         candidate_guilds: List[Any] = []
         for b in bots:
@@ -4421,6 +4434,13 @@ class VCHandlerCog(commands.Cog):
     @commands.Cog.listener()
     async def on_guild_remove(self, guild: discord.Guild) -> None:
         """Bot キック/サーバー退出時: 共有ギルドが 0 になったクローンユーザーを冪等に完全削除"""
+        try:
+            if hasattr(self.db, "list_custom_voices") and not self._guild_has_any_bot(guild.id):
+                await delete_guild_custom_voices(
+                    self.db, self.cache_manager, self.config.data_dir, guild.id, self.config.default_speaker or "nanami"
+                )
+        except Exception as e:
+            logger.warning(f"[CustomVoice] on_guild_remove cleanup failed for guild {getattr(guild, 'id', None)}: {e}")
         if self.bot_index != 1:
             return
         try:

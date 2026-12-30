@@ -86,6 +86,7 @@ graph TD
 - **Encryption, Watermarking & Access Control**: Reference audio and transcripts are encrypted with per-user keys (`AES-256-GCM`), and synthesized audio carries a watermark (`SilentCipher` or `AudioSeal`). Access defaults to the speaker only, with optional sharing grants, guild allowlists, and reporting tools.
 - **Laughter for "笑" and "w"**: With the Irodori-TTS engine, "笑", "w" and "www" are spoken as laughter in the owner's cloned voice, guided by laughs found during auto-collection. Turn it off at any time with `/myvoice laugh`.
 - **Speaking energy**: With the Irodori-TTS engine, the delivery follows the content of each message. Select My Voice in the WebUI to pin it to high energy, cheerful, normal, or calm.
+- **Custom Voices (off by default)**: Once the bot admin allows it, server administrators can register an audio file and offer that voice to members of the same server. A 20-180 second range of a YouTube video can also be imported. Register only voices you have permission or the right to use.
 - **WebUI Deployment & Async Synthesis**: Deploys `madpiero/ttsbot-voice-clone` to workers from the WebUI (GPU recommended; experimental CPU mode limited to 40 characters). Synthesis runs asynchronously so standard TTS queues remain unblocked.
 
 ### 3. Distributed Compute & Volunteer Workers

@@ -1226,6 +1226,54 @@
               </form>
             </div>
 
+            <!-- カスタム音声 (サーバー管理者のみ JS で表示) -->
+            <div id="custom-voices-card" class="card" style="display:none;margin-top:24px;">
+              <h3 style="margin:0 0 4px 0;font-size:16px;font-weight:700;">🎤 カスタム音声</h3>
+              <div style="font-size:12px;color:var(--text-muted);margin-bottom:14px;line-height:1.6;">
+                音声ファイルの声を、このサーバーの話者として使えるようにします。登録した声は、「話者リストに載せる」を ON にするとメンバーが選べます。
+              </div>
+              <div id="custom-voices-disabled" style="display:none;font-size:13px;color:var(--text-muted);padding:12px;border:1px solid var(--border-color);border-radius:8px;"></div>
+              <form id="custom-voice-form" style="background:rgba(255,255,255,0.03);border:1px solid var(--border-color);border-radius:8px;padding:16px;margin-bottom:16px;">
+                <label class="form-label" for="custom-voice-name">名前</label>
+                <input type="text" id="custom-voice-name" class="form-input" maxlength="30" required placeholder="例: ナレーター" style="max-width:320px;margin-bottom:12px;">
+
+                <div id="custom-voice-source" role="radiogroup" aria-label="取り込み元" style="display:flex;gap:16px;flex-wrap:wrap;margin-bottom:10px;font-size:13px;">
+                  <label style="cursor:pointer;"><input type="radio" name="custom-voice-source" value="upload" checked> 音声ファイル</label>
+                  <label style="cursor:pointer;"><input type="radio" name="custom-voice-source" value="youtube"> YouTube</label>
+                </div>
+
+                <div id="custom-voice-upload-fields" style="margin-bottom:12px;">
+                  <label class="form-label" for="custom-voice-file">音声ファイル（mp3、wav、m4a、ogg、flac など、50MB まで）</label>
+                  <input type="file" id="custom-voice-file" class="form-input" accept="audio/*,video/mp4,video/webm">
+                </div>
+                <div id="custom-voice-youtube-fields" style="display:none;margin-bottom:12px;">
+                  <label class="form-label" for="custom-voice-url">動画の URL</label>
+                  <input type="text" id="custom-voice-url" class="form-input" placeholder="https://www.youtube.com/watch?v=..." style="margin-bottom:10px;">
+                  <div style="display:flex;gap:12px;flex-wrap:wrap;">
+                    <div>
+                      <label class="form-label" for="custom-voice-start">開始</label>
+                      <input type="text" id="custom-voice-start" class="form-input" inputmode="text" placeholder="1:05" style="width:110px;">
+                    </div>
+                    <div>
+                      <label class="form-label" for="custom-voice-end">終了</label>
+                      <input type="text" id="custom-voice-end" class="form-input" inputmode="text" placeholder="1:40" style="width:110px;">
+                    </div>
+                  </div>
+                  <div id="custom-voice-range" style="font-size:12px;color:var(--text-muted);margin-top:6px;">20秒以上、180秒以内。「65」や「1:05」の形で入力します。</div>
+                </div>
+
+                <div style="font-size:12px;color:var(--text-muted);line-height:1.6;margin-bottom:12px;">
+                  話している人が1人だけで、BGM や雑音がない音声を選んでください。30秒ほどあると似やすくなります（使うのは無音を除いた先頭30秒です）。
+                </div>
+                <label style="display:flex;gap:8px;align-items:flex-start;font-size:13px;cursor:pointer;margin-bottom:12px;">
+                  <input type="checkbox" id="custom-voice-rights" required style="margin-top:3px;">
+                  <span id="custom-voice-rights-text"></span>
+                </label>
+                <button type="submit" id="custom-voice-submit" class="btn btn-primary btn-sm">登録する</button>
+              </form>
+              <div id="custom-voices-list" style="display:flex;flex-direction:column;gap:10px;"></div>
+            </div>
+
             <!-- HA Standby (Slave) 自動セットアップ案内カード (管理者・Ownerのみ表示) -->
             <div id="config-standby-card" class="card" style="margin-top:24px;border-left:4px solid #5865f2;background:rgba(88,101,242,0.03);">
               <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px;">
@@ -1949,6 +1997,23 @@
                 <div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap;">
                   <button type="button" class="btn btn-primary btn-sm" id="vc-admin-config-save-btn">設定を保存</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="vc-admin-health-test-btn">🩺 疎通テスト</button>
+                </div>
+              </div>
+
+              <!-- カスタム音声の許可 -->
+              <div class="card" id="custom-voice-admin-card" style="margin-bottom:18px;padding:18px;">
+                <h3 style="margin:0 0 4px 0;font-size:15px;">🎤 カスタム音声</h3>
+                <div style="font-size:12px;color:var(--text-muted);margin-bottom:12px;line-height:1.6;">
+                  各サーバーの管理者が、音声ファイルの声を話者として登録できるようにします。OFF にすると、登録済みの声はすぐに使えなくなり、既定の話者で読み上げます（登録内容は残ります）。
+                </div>
+                <label style="display:flex;gap:8px;align-items:center;font-size:13px;cursor:pointer;margin-bottom:8px;">
+                  <input type="checkbox" id="custom-voice-admin-enabled" disabled> カスタム音声を使えるようにする
+                </label>
+                <label style="display:flex;gap:8px;align-items:center;font-size:13px;cursor:pointer;">
+                  <input type="checkbox" id="custom-voice-admin-youtube" disabled> YouTube からの取り込みも使えるようにする
+                </label>
+                <div id="custom-voice-admin-note" style="font-size:12px;color:var(--text-muted);margin-top:8px;line-height:1.6;">
+                  YouTube の利用規約は、許可のないダウンロードを禁止しています。自分の動画や、許可を得た動画だけに使ってください。
                 </div>
               </div>
 

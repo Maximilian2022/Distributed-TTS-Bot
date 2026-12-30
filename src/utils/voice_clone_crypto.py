@@ -38,6 +38,11 @@ _KEY_LEN = 32
 _KEK_SALT = b"ttsbot-voice-clone-kek-v1"
 _KEK_INFO = b"voice-clone-kek"
 
+# カスタム音声に割り当てる仮想の所有者 ID 帯。Discord の ID は作成時刻から作られ、
+# この範囲はサービス開始前 (2015-01-01 の最初の 1 時間) に当たるため、実在ユーザーと重ならない。
+_CUSTOM_VOICE_ID_MIN = 9_000_000_000_000
+_CUSTOM_VOICE_ID_MAX = 10_000_000_000_000
+
 _RE_CLONE_OWNER = re.compile(r"^clone:([1-9][0-9]{0,20})$")
 _RE_HEX_64 = re.compile(r"^[0-9a-fA-F]{64}$")
 _RE_PURPOSE = re.compile(r"^[a-z0-9_]{1,40}$")
@@ -73,6 +78,21 @@ def make_clone_speaker_id(user_id: int) -> str:
     """正の整数 user_id から正規のクローン話者 ID を生成する。"""
     uid = _require_positive_user_id(user_id)
     return f"{CLONE_SPEAKER_PREFIX}{uid}"
+
+
+def is_custom_voice_id(owner_id: Any) -> bool:
+    """所有者 ID が、管理者登録のカスタム音声に割り当てた仮想 ID か判定する。"""
+    if isinstance(owner_id, bool):
+        return False
+    try:
+        return _CUSTOM_VOICE_ID_MIN <= int(owner_id) < _CUSTOM_VOICE_ID_MAX
+    except (TypeError, ValueError):
+        return False
+
+
+def new_custom_voice_id() -> int:
+    """推測・再利用されないよう乱数で仮想 ID を発行する。"""
+    return _CUSTOM_VOICE_ID_MIN + secrets.randbelow(_CUSTOM_VOICE_ID_MAX - _CUSTOM_VOICE_ID_MIN)
 
 
 def is_clone_owner(speaker_id: Any, user_id: Any) -> bool:

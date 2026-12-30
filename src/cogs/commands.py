@@ -22,7 +22,9 @@ from src.stt.hayamimi_client import (
 from src.utils.voice_clone_crypto import (
     VoiceCloneCrypto,
     is_clone_speaker_id,
+    is_custom_voice_id,
     make_clone_speaker_id,
+    parse_clone_owner_id,
 )
 from src.utils.voice_clone_storage import purge_user_voice_clone_all, set_laugh_enabled
 from src.tts.laugh import LAUGH_SOURCE_TYPE
@@ -595,8 +597,14 @@ class CommandsCog(commands.Cog):
     ) -> List[app_commands.Choice[str]]:
         """声質のオートコンプリート (インクリメンタル検索・最大25件)"""
         current_lower = current.lower().strip()
-        choices = []
+        choices = [
+            app_commands.Choice(name=f"{v['name']} (カスタム・合成音声)"[:100], value=make_clone_speaker_id(int(v["id"])))
+            for v in await self.db.list_usable_custom_voices(interaction.guild_id)
+            if not current_lower or current_lower in f"{v['name']} カスタム".lower()
+        ][:25]
         for voice_id, voice in self.config.voices.items():
+            if len(choices) >= 25:
+                break
             if getattr(voice, "hidden", False) or voice.provider == "edge":
                 continue
             name_full = f"{voice.name} ({voice.gender}) [{voice.provider}]"
@@ -636,16 +644,24 @@ class CommandsCog(commands.Cog):
             guild_id=guild_id
         )
 
+        custom_voices = {
+            make_clone_speaker_id(int(v["id"])): f"{v['name']} (カスタム・合成音声)"
+            for v in await self.db.list_usable_custom_voices(guild_id)
+        }
+
         # 指定話者のバリデーション
         new_speaker_id = settings["speaker_id"]
         if speaker:
-            if speaker in self.config.voices:
+            if speaker in self.config.voices or speaker in custom_voices:
                 new_speaker_id = speaker
             else:
                 # 部分一致検索でフォールバック
                 matched = next((vid for vid, v in self.config.voices.items() if speaker.lower() in v.name.lower()), None)
                 if matched:
                     new_speaker_id = matched
+
+        if is_custom_voice_id(parse_clone_owner_id(new_speaker_id)) and new_speaker_id not in custom_voices:
+            new_speaker_id = self.config.default_speaker  # 掲載終了や機能 OFF で使えなくなった声
 
         new_pitch = pitch if pitch is not None else settings["pitch"]
         new_speed = speed if speed is not None else settings["speed"]
@@ -678,7 +694,7 @@ class CommandsCog(commands.Cog):
 
         current_speaker_id = settings["speaker_id"]
         speaker_info = self.config.voices.get(current_speaker_id)
-        speaker_name = speaker_info.name if speaker_info else current_speaker_id
+        speaker_name = speaker_info.name if speaker_info else custom_voices.get(current_speaker_id, current_speaker_id)
         dashboard_url = getattr(self.config, "web_dashboard_url", "http://localhost:8088") or "http://localhost:8088"
         vol_pct = int(round(settings.get("volume", 0.8) * 100))
 

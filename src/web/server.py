@@ -67,6 +67,7 @@ from src.utils.alert_service import alert_service, SEVERITY_INFO, CATEGORY_BOT
 from src.utils.worker_log_collector import worker_log_collector
 from src.utils.model_manifest import build_all_models_summary, build_model_manifest
 from src.utils.voice_clone_policy import authorize_clone_use
+from src.web.custom_voice_api import CustomVoiceApiMixin
 from src.utils.voice_clone_composite import (
     COMPOSITE_SOURCE_TYPES,
     SINGLE_SOURCE_TYPES,
@@ -79,6 +80,8 @@ from src.utils.voice_clone_crypto import (
     VoiceCloneCrypto,
     is_clone_owner,
     is_clone_speaker_id,
+    is_custom_voice_id,
+    parse_clone_owner_id,
     make_clone_speaker_id,
     provision_local_kek,
     remove_local_kek,
@@ -150,7 +153,7 @@ def _version_is_newer(remote: str, local: str) -> bool:
         return False
 
 
-class WebServer:
+class WebServer(CustomVoiceApiMixin):
     @property
     def bot(self):
         if getattr(self, "_bot", None):
@@ -699,6 +702,7 @@ class WebServer:
         self.app.router.add_get("/api/admin/hayamimi/status", self.api_admin_hayamimi_status)
         self.app.router.add_post("/api/admin/hayamimi/deploy", self.api_admin_hayamimi_deploy)
         self.app.router.add_post("/api/admin/hayamimi/stop", self.api_admin_hayamimi_stop)
+        self._register_custom_voice_routes(self.app.router)
         self.app.router.add_post("/api/preview", self.api_preview_audio)
         self.app.router.add_get("/api/voices", self.api_get_voices)
         self.app.router.add_get("/api/guilds", self.api_get_guilds)
@@ -2024,6 +2028,7 @@ class WebServer:
         "voice_clone_collect_locks",
         "voice_clone_shares",
         "voice_clone_usage_audit",
+        "custom_voices",
     )
 
     def reload_state_files_from_disk(self) -> None:
@@ -3275,7 +3280,7 @@ class WebServer:
             if not self._get_vc_crypto().is_enabled():
                 return web.json_response({"error": "Voice clone feature is disabled"}, status=400)
             grant = await authorize_clone_use(self.db, speaker_id, uid, guild_id=guild_id)
-            if grant is None:
+            if grant is None or (grant.is_custom and not await self._is_member_of_guild(uid, guild_id)):
                 return web.json_response({"error": "Forbidden: voice clone not authorized in this guild"}, status=403)
         elif speaker_id not in self.config.voices:
             return web.json_response({"error": "Invalid speaker_id"}, status=400)
@@ -3400,6 +3405,8 @@ class WebServer:
             speaker_id = voice_data["speaker_id"] if voice_data else ""
             v_cfg = self.config.voices.get(speaker_id) if speaker_id else None
             speaker_name = v_cfg.name if v_cfg else (speaker_id or "未設定 (初期値)")
+            if is_custom_voice_id(parse_clone_owner_id(speaker_id)):
+                speaker_name = "カスタム音声"
 
             result.append({
                 "guild_id": str(g.id),
@@ -3534,7 +3541,14 @@ class WebServer:
         preview_user_id = 0
         if is_clone_speaker_id(speaker_id):
             uid = int(user.get("user_id") or 0)
-            if not is_clone_owner(speaker_id, uid):
+            voice_id = parse_clone_owner_id(speaker_id)
+            if is_custom_voice_id(voice_id):
+                guild_id = data.get("guild_id")
+                grant = await authorize_clone_use(self.db, speaker_id, uid, guild_id=guild_id)
+                if grant is None or not await self._is_member_of_guild(uid, guild_id):
+                    return web.json_response({"error": "このカスタム音声は現在使えません。"}, status=403)
+                uid = voice_id  # 確認済みなので、以降は声の ID を所有者として合成する
+            elif not is_clone_owner(speaker_id, uid):
                 return web.json_response({"error": "Forbidden: cannot preview another user's voice clone"}, status=403)
             if not self._get_vc_crypto().is_enabled():
                 return web.json_response({"error": "Voice clone feature is disabled"}, status=400)
@@ -3614,6 +3628,13 @@ class WebServer:
             except Exception as e:
                 logger.debug(f"Failed to check user voice clone status in api_get_voices: {e}")
         req_gid_raw = request.query.get("guild_id")
+        if uid > 0 and self.db:
+            try:
+                custom = await self._custom_voice_choices(uid, req_gid_raw)
+                own = 1 if voices_list and voices_list[0].get("is_clone") else 0
+                voices_list[own:own] = custom
+            except Exception as e:
+                logger.warning(f"[CustomVoice] Failed to list custom voices: {e}")
         if uid > 0 and req_gid_raw and self._get_vc_crypto().is_enabled() and self.db and hasattr(self.db, "list_shared_voice_clones_for_user"):
             try:
                 req_gid = int(req_gid_raw)
@@ -7562,6 +7583,10 @@ class WebServer:
         settings_list = await self.db.get_all_guild_user_settings_for_guild(guild.id)
         cached_members = await self.db.get_all_guild_member_caches_for_guild(guild.id)
 
+        custom_names = {
+            make_clone_speaker_id(int(v["id"])): f"{v['name']} (カスタム)" for v in await self.db.list_custom_voices(guild.id)
+        }
+
         # 外部API (Discord REST/Gateway) 通信を一切行わず、ローカルメモリキャッシュおよびDBキャッシュから即座に解決
         # これによりGatewayチャンクリクエスト・429レートリミットを100%根絶しつつ、最新情報とAVIFアバターを提供
         def resolve_user_info(st: Dict[str, Any]) -> Dict[str, Any]:
@@ -7591,7 +7616,7 @@ class WebServer:
 
             speaker_id = st.get("speaker_id", "")
             voice_info = self.config.voices.get(speaker_id)
-            speaker_name = getattr(voice_info, "name", speaker_id) if voice_info else speaker_id
+            speaker_name = getattr(voice_info, "name", speaker_id) if voice_info else custom_names.get(speaker_id, speaker_id)
             provider = getattr(voice_info, "provider", "UNKNOWN").upper() if voice_info else "UNKNOWN"
 
             avatar_url = f"/api/avatar/{uid}" if has_avatar(uid) else ""

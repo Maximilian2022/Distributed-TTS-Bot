@@ -21,6 +21,7 @@ from src.utils.voice_clone_crypto import (
     CLONE_SPEAKER_PREFIX,
     is_clone_owner,
     is_clone_speaker_id,
+    is_custom_voice_id,
     parse_clone_owner_id,
 )
 from src.stt.hayamimi_client import normalize_hayamimi_lang
@@ -1000,6 +1001,22 @@ class Database:
                     day TEXT NOT NULL,
                     count INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY (owner_user_id, grantee_user_id, guild_id, day)
+                )
+            """)
+
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS custom_voices (
+                    id INTEGER PRIMARY KEY,
+                    guild_id INTEGER NOT NULL,
+                    name TEXT NOT NULL,
+                    listed INTEGER NOT NULL DEFAULT 0,
+                    created_by INTEGER NOT NULL,
+                    source_type TEXT NOT NULL DEFAULT 'upload',
+                    source_ref TEXT NOT NULL DEFAULT '',
+                    duration_sec REAL NOT NULL DEFAULT 0.0,
+                    rights_version TEXT NOT NULL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE (guild_id, name)
                 )
             """)
 
@@ -4766,6 +4783,8 @@ class Database:
         oid, gid, rid = int(owner_id), int(guild_id), int(requester_id)
         if oid <= 0 or gid <= 0 or rid <= 0 or oid == rid:
             return False
+        if is_custom_voice_id(oid):
+            return await self.is_custom_voice_usable(oid, gid)
         pol = await self.get_guild_voice_clone_share_policy(gid)
         if not pol["allowlist_enabled"] and not pol["guild_all_enabled"]:
             return False
@@ -5120,6 +5139,7 @@ class Database:
         async with self.get_connection() as db:
             cur_s = await db.execute("DELETE FROM voice_clone_shares")
             deleted_shares = cur_s.rowcount or 0
+            await db.execute("UPDATE custom_voices SET listed = 0")
             await db.execute(
                 "UPDATE voice_clone_profiles SET share_mode = 'private', share_epoch = share_epoch + 1, updated_at = CURRENT_TIMESTAMP"
             )
@@ -5149,6 +5169,139 @@ class Database:
         for au in affected:
             self.invalidate_user_cache(user_id=au)
         return {"deleted_shares": deleted_shares, "reset_settings": reset_gu + reset_u}
+
+    # --- カスタム音声 (サーバー管理者が登録した音声ファイルの声) ---
+
+    _CUSTOM_VOICE_SELECT = """
+        SELECT c.id, c.guild_id, c.name, c.listed, c.created_by, c.source_type, c.source_ref,
+               c.duration_sec, c.rights_version, c.created_at, p.tension
+        FROM custom_voices c
+        JOIN voice_clone_profiles p ON p.user_id = c.id AND p.status = 'active' AND p.wrapped_dek != ''
+    """
+
+    async def create_custom_voice(
+        self,
+        *,
+        voice_id: int,
+        guild_id: int,
+        name: str,
+        created_by: int,
+        source_type: str,
+        source_ref: str,
+        duration_sec: float,
+        rights_version: str,
+        wrapped_dek: str,
+        reference_rel_path: str,
+        reference_sha256: str,
+        max_per_guild: int,
+    ) -> Dict[str, Any]:
+        """登録情報と合成用プロファイルを同じトランザクションで作る。件数超過・同名は ValueError。"""
+        vid, gid = int(voice_id), int(guild_id)
+        if not is_custom_voice_id(vid) or gid <= 0 or not wrapped_dek or not rights_version:
+            raise ValueError("Invalid custom voice")
+        async with self.get_connection() as db:
+            # 件数と同名の確認を INSERT と同じ文で行い、同時登録でも上限を超えないようにする
+            cur = await db.execute(
+                """
+                INSERT INTO custom_voices
+                    (id, guild_id, name, listed, created_by, source_type, source_ref, duration_sec, rights_version)
+                SELECT ?, ?, ?, 0, ?, ?, ?, ?, ?
+                WHERE (SELECT COUNT(*) FROM custom_voices WHERE guild_id = ?) < ?
+                  AND NOT EXISTS (SELECT 1 FROM custom_voices WHERE guild_id = ? AND name = ?)
+                """,
+                (vid, gid, name, int(created_by), source_type, source_ref, float(duration_sec), rights_version,
+                 gid, int(max_per_guild), gid, name),
+            )
+            if (cur.rowcount or 0) != 1:
+                raise ValueError("Custom voice limit reached or duplicate name")
+            await db.execute(
+                """
+                INSERT INTO voice_clone_profiles (
+                    user_id, status, consent_version, consented_at, auto_collect_enabled, wrapped_dek,
+                    reference_rel_path, reference_sha256, share_mode, share_consent_version
+                )
+                VALUES (?, 'active', ?, CURRENT_TIMESTAMP, 0, ?, ?, ?, 'custom', ?)
+                """,
+                (vid, rights_version, wrapped_dek, reference_rel_path, reference_sha256, rights_version),
+            )
+            await db.commit()
+        return await self.get_custom_voice(vid) or {}
+
+    async def get_custom_voice(self, voice_id: int) -> Optional[Dict[str, Any]]:
+        async with self.get_connection() as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(f"{self._CUSTOM_VOICE_SELECT} WHERE c.id = ?", (int(voice_id),)) as cur:
+                row = await cur.fetchone()
+                return dict(row) if row else None
+
+    async def list_custom_voices(self, guild_id: int, listed_only: bool = False) -> List[Dict[str, Any]]:
+        where = "WHERE c.guild_id = ?" + (" AND c.listed = 1" if listed_only else "")
+        async with self.get_connection() as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                f"{self._CUSTOM_VOICE_SELECT} {where} ORDER BY c.created_at, c.id", (int(guild_id),)
+            ) as cur:
+                return [dict(r) for r in await cur.fetchall()]
+
+    async def list_usable_custom_voices(self, guild_id: Optional[int]) -> List[Dict[str, Any]]:
+        """いまこのサーバーで選べるカスタム音声。機能が OFF なら空。"""
+        if not guild_id or (await self.get_credential("custom_voice_enabled")) != "1":
+            return []
+        return await self.list_custom_voices(int(guild_id), listed_only=True)
+
+    async def is_custom_voice_usable(self, voice_id: int, guild_id: int) -> bool:
+        """キャッシュ非経由で、機能 ON・公開中・登録サーバー内のすべてを確認する。"""
+        if (await self.get_credential("custom_voice_enabled")) != "1":
+            return False
+        async with self.get_connection() as db:
+            async with db.execute(
+                "SELECT 1 FROM custom_voices WHERE id = ? AND guild_id = ? AND listed = 1",
+                (int(voice_id), int(guild_id)),
+            ) as cur:
+                return await cur.fetchone() is not None
+
+    async def rename_custom_voice(self, voice_id: int, name: str) -> bool:
+        async with self.get_connection() as db:
+            cur = await db.execute(
+                """
+                UPDATE custom_voices SET name = ?
+                WHERE id = ? AND NOT EXISTS (
+                    SELECT 1 FROM custom_voices o
+                    WHERE o.guild_id = custom_voices.guild_id AND o.name = ? AND o.id != custom_voices.id
+                )
+                """,
+                (name, int(voice_id), name),
+            )
+            await db.commit()
+            return (cur.rowcount or 0) == 1
+
+    async def set_custom_voice_listed(self, voice_id: int, listed: bool, fallback_speaker: str = "nanami") -> int:
+        """話者リストへの掲載を切り替える。外すときは使用中の人を既定話者へ戻し、その人数を返す。"""
+        vid = int(voice_id)
+        affected: List[int] = []
+        async with self.get_connection() as db:
+            await db.execute("UPDATE custom_voices SET listed = ? WHERE id = ?", (1 if listed else 0, vid))
+            if not listed:
+                # share_epoch を進め、合成中・再生待ちの分も止める
+                await db.execute(
+                    "UPDATE voice_clone_profiles SET share_epoch = share_epoch + 1, updated_at = CURRENT_TIMESTAMP "
+                    "WHERE user_id = ?",
+                    (vid,),
+                )
+                affected = await self._reset_other_users_clone_speaker(db, vid, fallback_speaker)
+            await db.commit()
+        for uid in affected:
+            self.invalidate_user_cache(user_id=uid)
+        return len(affected)
+
+    async def delete_custom_voice_rows(self, voice_id: int) -> None:
+        vid = int(voice_id)
+        if not is_custom_voice_id(vid):
+            raise ValueError("Not a custom voice")
+        async with self.get_connection() as db:
+            await db.execute("DELETE FROM custom_voices WHERE id = ?", (vid,))
+            await db.execute("DELETE FROM voice_clone_profiles WHERE user_id = ?", (vid,))
+            await db.commit()
 
     async def upsert_voice_clone_consent(
         self,
@@ -5532,7 +5685,8 @@ class Database:
                 """
             ) as cur:
                 rows = await cur.fetchall()
-                return [int(r[0]) for r in rows if r and r[0]]
+                # カスタム音声は人ではないので、退出者の照合・削除の対象にしない
+                return [int(r[0]) for r in rows if r and r[0] and not is_custom_voice_id(r[0])]
 
     async def create_voice_clone_report(
         self,
@@ -5566,7 +5720,8 @@ class Database:
         }
         async with self.get_connection() as db:
             async with db.execute(
-                "SELECT status, COUNT(*) FROM voice_clone_profiles GROUP BY status"
+                "SELECT status, COUNT(*) FROM voice_clone_profiles "
+                "WHERE user_id NOT IN (SELECT id FROM custom_voices) GROUP BY status"
             ) as cur:
                 rows = await cur.fetchall()
             for st, cnt in rows:

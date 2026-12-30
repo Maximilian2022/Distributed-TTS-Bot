@@ -79,7 +79,7 @@ class CloneNgWordTest(unittest.IsolatedAsyncioTestCase):
 
     async def _say(self, raw, owner=True, prefix=None):
         self.spoken.clear()
-        grant = SimpleNamespace(owner_id=UID, epoch=1, share_epoch=1, is_owner=owner, guild_id=1,
+        grant = SimpleNamespace(owner_id=UID, epoch=1, share_epoch=1, is_owner=owner, is_custom=False, guild_id=1,
                                 cloud_inference_allowed=False)
         with patch("src.tts.manager.authorize_clone_use", AsyncMock(return_value=grant)):
             path = await self.m.get_audio_path(

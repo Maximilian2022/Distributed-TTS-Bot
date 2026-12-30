@@ -678,10 +678,15 @@ class TTSManager:
                 fallback_voice_id = self.config.default_speaker
                 fallback_cfg = self.config.voices.get(fallback_voice_id)
                 fb_provider = fallback_cfg.provider if fallback_cfg else self.config.tts_primary
-                desc = "共有ボイスクローン (合成音声)" if (clone_grant and not clone_grant.is_owner) else "本人限定ボイスクローン (合成音声)"
+                if clone_grant is not None and clone_grant.is_custom:
+                    clone_name, desc = "カスタム音声 (合成音声)", "管理者登録のカスタム音声 (合成音声)"
+                elif clone_grant is not None and not clone_grant.is_owner:
+                    clone_name, desc = "共有ボイス (合成音声)", "共有ボイスクローン (合成音声)"
+                else:
+                    clone_name, desc = "マイボイス (合成音声)", "本人限定ボイスクローン (合成音声)"
                 return VoiceConfig(
                     id=speaker_id,
-                    name="マイボイス (合成音声)" if not (clone_grant and not clone_grant.is_owner) else "共有ボイス (合成音声)",
+                    name=clone_name,
                     gender="custom",
                     description=desc,
                     provider=CLONE_PROVIDER,
@@ -2352,12 +2357,15 @@ class TTSManager:
                 if clone_grant is not None:
                     clone_epoch = clone_grant.epoch
                     clone_share_epoch = clone_grant.share_epoch
+                    if clone_grant.is_custom:
+                        # カスタム音声の生成結果はサーバー内で共通なので、声の ID を所有者としてキャッシュを共用する
+                        user_id = clone_grant.owner_id
         else:
             voice_cfg = self._get_voice_config(speaker_id)
 
         provider = voice_cfg.provider
         is_clone = (provider == CLONE_PROVIDER)
-        is_shared_clone = bool(is_clone and clone_grant is not None and not clone_grant.is_owner)
+        is_shared_clone = bool(is_clone and clone_grant is not None and not clone_grant.is_owner and not clone_grant.is_custom)
 
         # U1-A: 共有クローン再生は発言者名プレフィックスを既定話者で別合成し、本文のクローン音声と連結
         if is_shared_clone and clone_grant is not None:

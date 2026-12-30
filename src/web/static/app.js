@@ -368,6 +368,8 @@ async function switchGuild(guildId) {
   if (typeof loadCommonDict === "function") loadCommonDict();
   loadNgWords(currentGuildId);
   loadUserProfile(currentGuildId);
+  loadVoices();
+  loadCustomVoices();
   loadSyncSourceGuilds();
   await Promise.all([
     loadGuildRoles(currentGuildId),
@@ -549,10 +551,15 @@ async function loadUserProfile(guildId = null) {
 let currentProviderFilter = 'all';
 let currentVoiceSearchQuery = '';
 
+let voicesRequestSeq = 0;
+
 async function loadVoices() {
+  const seq = ++voicesRequestSeq;
   try {
-    const res = await fetch("/api/voices");
+    const query = currentGuildId ? `?guild_id=${encodeURIComponent(currentGuildId)}` : "";
+    const res = await fetch("/api/voices" + query);
     const data = await res.json();
+    if (seq !== voicesRequestSeq) return; // サーバー切り替え後に届いた古い応答
     availableVoices = data.voices || [];
     renderVoiceChips();
     if (currentVoiceSettings) {
@@ -756,13 +763,13 @@ function selectVoiceDetail(speakerId, scroll=false) {
     edge: { bg: '#00a4ef', label: 'Edge (無料)' },
     azure: { bg: '#0078d4', label: 'Azure Speech' }
   };
-  const pInfo = providerColors[voice.provider] || { bg: '#5865f2', label: voice.provider };
+  const pInfo = (voice.is_custom ? { bg: '#0f766e', label: 'カスタム音声 (合成音声)' } : providerColors[voice.provider]) || { bg: '#5865f2', label: voice.provider };
 
   const genderLabel = voice.gender === 'female' ? '👧 女性ボイス' : (voice.gender === 'male' ? '👦 男性ボイス' : '🤖 中性/キャラクター');
   const genderClass = voice.gender === 'female' ? 'gender-female' : (voice.gender === 'male' ? 'gender-male' : 'gender-neutral');
 
   // 規約リンクの検索
-  const termEntry = CHARACTER_TERMS_DATA.find(t => voice.name.includes(t.name.split(" ")[0]));
+  const termEntry = voice.is_clone ? null : CHARACTER_TERMS_DATA.find(t => voice.name.includes(t.name.split(" ")[0]));
   const termUrl = termEntry ? termEntry.url : null;
 
   detailContainer.innerHTML = `
@@ -856,7 +863,7 @@ function selectVoiceDetail(speakerId, scroll=false) {
       ★ この声質を保存する
     </button>
   `;
-  if (voice.is_clone && !voice.is_shared_clone) loadCloneTension(speakerId);
+  if (voice.is_clone && !voice.is_shared_clone && !voice.is_custom) loadCloneTension(speakerId);
 }
 
 // 本人のマイボイスを選択中のときだけ、テンション設定を表示する (Irodori エンジン稼働中のみ操作可)
@@ -1184,7 +1191,8 @@ async function testPreviewAudio() {
         text: text,
         speaker_id: speakerId,
         pitch: pitch,
-        speed: speed
+        speed: speed,
+        guild_id: currentGuildId
       })
     });
 
@@ -11577,6 +11585,306 @@ if (document.readyState === "loading") {
 }
 window.loadModalWorkers = loadModalWorkers;
 
+
+// --- カスタム音声 (サーバー管理者が登録した音声ファイルの声) ---
+
+const CUSTOM_VOICE_RIGHTS_TEXT = {
+  upload: "声の本人の許可、または利用権があります。登録者として自分の名前が記録されます。",
+  youtube: "声の本人と動画の権利者の許可、または利用権があります。登録者として自分の名前が記録されます。",
+};
+let customVoiceTensionOptions = [];
+let customVoicePreviewButton = null;
+
+async function customVoiceRequest(path, options = {}) {
+  const sep = path.includes("?") ? "&" : "?";
+  const res = await fetch(`/api/custom_voices${path}${sep}guild_id=${encodeURIComponent(currentGuildId || "")}`, {
+    credentials: "same-origin",
+    ...options,
+  });
+  if (res.ok) return res;
+  const body = await res.json().catch(() => ({}));
+  throw new Error(body.error || "通信に失敗しました。時間をおいて試してください。");
+}
+
+function customVoiceJson(method, body) {
+  return { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
+}
+
+async function loadCustomVoices() {
+  const card = document.getElementById("custom-voices-card");
+  if (!card) return;
+  const guildId = currentGuildId;
+  const isAdmin = Boolean(currentGuildPerms.is_admin || (window.APP_USER_DATA && window.APP_USER_DATA.is_admin));
+  if (!guildId || !isAdmin) {
+    card.style.display = "none";
+    return;
+  }
+  try {
+    const data = await (await customVoiceRequest("")).json();
+    if (guildId !== currentGuildId) return;
+    customVoiceTensionOptions = data.tension_options || [];
+    const disabled = document.getElementById("custom-voices-disabled");
+    disabled.style.display = data.enabled ? "none" : "";
+    disabled.textContent = "カスタム音声は OFF です。Bot 管理者が「システム統制 → ボイスクローン」で ON にすると使えます。";
+    document.getElementById("custom-voice-form").style.display = data.enabled ? "" : "none";
+    document.getElementById("custom-voice-source").style.display = data.youtube_enabled ? "flex" : "none";
+    if (!data.youtube_enabled) {
+      document.querySelector('input[name="custom-voice-source"][value="upload"]').checked = true;
+      updateCustomVoiceSource();
+    }
+    renderCustomVoices(data.voices || [], data.enabled);
+    card.style.display = "";
+  } catch (e) {
+    card.style.display = "none";
+    console.debug("Failed to load custom voices:", e);
+  }
+}
+
+function renderCustomVoices(voices, enabled) {
+  const list = document.getElementById("custom-voices-list");
+  if (voices.length === 0) {
+    const empty = document.createElement("div");
+    empty.style.cssText = "font-size:13px;color:var(--text-muted);";
+    empty.textContent = enabled ? "まだ登録がありません。" : "";
+    list.replaceChildren(empty);
+    return;
+  }
+  list.replaceChildren(...voices.map((v) => buildCustomVoiceRow(v, enabled)));
+}
+
+function buildCustomVoiceRow(voice, enabled) {
+  const row = document.createElement("div");
+  row.style.cssText = "display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;padding:12px 14px;border:1px solid var(--border-color);border-radius:8px;background:rgba(0,0,0,0.2);";
+
+  const info = document.createElement("div");
+  info.style.cssText = "flex:1 1 240px;min-width:0;";
+  const name = document.createElement("div");
+  name.style.cssText = "font-weight:700;font-size:14px;overflow-wrap:anywhere;";
+  name.textContent = voice.name;
+  const meta = document.createElement("div");
+  meta.style.cssText = "font-size:12px;color:var(--text-muted);margin-top:3px;overflow-wrap:anywhere;";
+  const who = voice.created_by_name || (voice.created_by === "0" ? "Bot 管理者" : `ID ${voice.created_by}`);
+  meta.textContent = `音声 ${voice.duration_sec}秒・登録者 ${who}・${voice.source_ref}`;
+  info.append(name, meta);
+
+  const actions = document.createElement("div");
+  actions.style.cssText = "display:flex;flex-wrap:wrap;gap:10px;align-items:center;";
+
+  const listedLabel = document.createElement("label");
+  listedLabel.style.cssText = "display:flex;gap:6px;align-items:center;font-size:13px;cursor:pointer;";
+  const listed = document.createElement("input");
+  listed.type = "checkbox";
+  listed.checked = voice.listed;
+  listed.disabled = !enabled;
+  listed.onchange = () => setCustomVoiceListed(voice, listed);
+  listedLabel.append(listed, "話者リストに載せる");
+
+  const tension = document.createElement("select");
+  tension.className = "form-input";
+  tension.style.cssText = "width:auto;font-size:12px;padding:5px 8px;";
+  tension.setAttribute("aria-label", `${voice.name} のテンション`);
+  customVoiceTensionOptions.forEach((o) => tension.add(new Option(`テンション: ${o.label}`, o.id)));
+  tension.value = voice.tension;
+  tension.disabled = !enabled;
+  tension.onchange = () => updateCustomVoice(voice, { tension: tension.value }, "テンションを変更しました");
+
+  const preview = document.createElement("button");
+  preview.type = "button";
+  preview.className = "btn btn-secondary btn-sm";
+  preview.textContent = "試聴";
+  preview.disabled = !enabled;
+  preview.onclick = () => previewCustomVoice(voice, preview);
+
+  const rename = document.createElement("button");
+  rename.type = "button";
+  rename.className = "btn btn-secondary btn-sm";
+  rename.textContent = "名前を変更";
+  rename.onclick = () => {
+    const next = prompt("新しい名前（30文字まで）", voice.name);
+    if (next !== null && next.trim() && next.trim() !== voice.name) {
+      updateCustomVoice(voice, { name: next }, "名前を変更しました");
+    }
+  };
+
+  const remove = document.createElement("button");
+  remove.type = "button";
+  remove.className = "btn btn-danger btn-sm";
+  remove.textContent = "削除";
+  remove.onclick = () => deleteCustomVoice(voice);
+
+  actions.append(listedLabel, tension, preview, rename, remove);
+  row.append(info, actions);
+  return row;
+}
+
+async function updateCustomVoice(voice, changes, message) {
+  try {
+    const data = await (await customVoiceRequest(`/${voice.id}`, customVoiceJson("PUT", changes))).json();
+    const suffix = data.reset_users ? `（使っていた${data.reset_users}人は既定の話者に戻りました）` : "";
+    showToast(message + suffix, "success");
+  } catch (e) {
+    showToast(e.message, "error");
+  }
+  await Promise.all([loadCustomVoices(), loadVoices(), loadUserProfile(currentGuildId)]);
+}
+
+function setCustomVoiceListed(voice, checkbox) {
+  const on = checkbox.checked;
+  if (!on && !confirm(`「${voice.name}」を話者リストから外しますか？\n使っている人は既定の話者に戻ります。`)) {
+    checkbox.checked = true;
+    return;
+  }
+  updateCustomVoice(voice, { listed: on }, on ? `「${voice.name}」を話者リストに載せました` : `「${voice.name}」を話者リストから外しました`);
+}
+
+async function deleteCustomVoice(voice) {
+  if (!confirm(`「${voice.name}」を削除しますか？\n元の音声と生成済みの音声も消えます。使っている人は既定の話者に戻ります。元に戻せません。`)) return;
+  try {
+    await customVoiceRequest(`/${voice.id}`, { method: "DELETE" });
+    showToast(`「${voice.name}」を削除しました`, "success");
+  } catch (e) {
+    showToast(e.message, "error");
+  }
+  await Promise.all([loadCustomVoices(), loadVoices(), loadUserProfile(currentGuildId)]);
+}
+
+async function previewCustomVoice(voice, button) {
+  if (customVoicePreviewButton) return;
+  customVoicePreviewButton = button;
+  button.disabled = true;
+  button.textContent = "生成中...";
+  try {
+    const res = await customVoiceRequest(`/${voice.id}/preview`, { method: "POST" });
+    if (res.headers.get("X-TTS-Fallback") === "1") {
+      showToast("合成エンジンが使えないため、既定の話者の声で再生しています", "error");
+    }
+    const url = URL.createObjectURL(await res.blob());
+    previewAudio.onended = () => URL.revokeObjectURL(url);
+    previewAudio.src = url;
+    previewAudio.volume = 0.8;
+    await previewAudio.play();
+  } catch (e) {
+    showToast(e.message, "error");
+  } finally {
+    customVoicePreviewButton = null;
+    button.disabled = false;
+    button.textContent = "試聴";
+  }
+}
+
+function customVoiceSource() {
+  return document.querySelector('input[name="custom-voice-source"]:checked')?.value || "upload";
+}
+
+function updateCustomVoiceSource() {
+  const source = customVoiceSource();
+  document.getElementById("custom-voice-upload-fields").style.display = source === "upload" ? "" : "none";
+  document.getElementById("custom-voice-youtube-fields").style.display = source === "youtube" ? "" : "none";
+  document.getElementById("custom-voice-rights-text").textContent = CUSTOM_VOICE_RIGHTS_TEXT[source];
+  document.getElementById("custom-voice-rights").checked = false;
+}
+
+async function submitCustomVoice(event) {
+  event.preventDefault();
+  const form = document.getElementById("custom-voice-form");
+  const button = document.getElementById("custom-voice-submit");
+  const name = document.getElementById("custom-voice-name").value.trim();
+  const rights = document.getElementById("custom-voice-rights").checked;
+  let path = "";
+  let options;
+  if (customVoiceSource() === "youtube") {
+    path = "/youtube";
+    options = customVoiceJson("POST", {
+      name,
+      rights_confirmed: rights,
+      url: document.getElementById("custom-voice-url").value.trim(),
+      start: document.getElementById("custom-voice-start").value.trim(),
+      end: document.getElementById("custom-voice-end").value.trim(),
+    });
+  } else {
+    const file = document.getElementById("custom-voice-file").files[0];
+    if (!file) {
+      showToast("音声ファイルを選んでください", "error");
+      return;
+    }
+    if (file.size > 50 * 1024 * 1024) {
+      showToast("ファイルは50MB以内にしてください", "error");
+      return;
+    }
+    const body = new FormData(); // サーバーは名前と確認を先に検証するため、ファイルは最後に入れる
+    body.append("name", name);
+    body.append("rights_confirmed", rights ? "1" : "0");
+    body.append("file", file);
+    options = { method: "POST", body };
+  }
+  button.disabled = true;
+  button.textContent = "登録中...";
+  try {
+    const data = await (await customVoiceRequest(path, options)).json();
+    form.reset();
+    updateCustomVoiceSource();
+    showToast(
+      data.short
+        ? `「${name}」を登録しました。声の部分が${data.voice.duration_sec}秒と短めなので、似にくいかもしれません`
+        : `「${name}」を登録しました。試聴してから話者リストに載せてください`,
+      "success"
+    );
+    await loadCustomVoices();
+  } catch (e) {
+    showToast(e.message, "error");
+  } finally {
+    button.disabled = false;
+    button.textContent = "登録する";
+  }
+}
+
+async function loadCustomVoiceAdminConfig(changes = null) {
+  const enabled = document.getElementById("custom-voice-admin-enabled");
+  const youtube = document.getElementById("custom-voice-admin-youtube");
+  if (!enabled || !youtube || !(window.APP_USER_DATA && window.APP_USER_DATA.is_admin)) return;
+  try {
+    const res = await fetch("/api/admin/custom_voice/config", {
+      credentials: "same-origin",
+      ...(changes ? customVoiceJson("POST", changes) : {}),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "設定を変更できませんでした");
+    enabled.checked = data.enabled;
+    enabled.disabled = false;
+    youtube.checked = data.youtube_enabled && data.youtube_available;
+    youtube.disabled = !data.enabled || !data.youtube_available;
+    if (changes) {
+      showToast("カスタム音声の設定を保存しました", "success");
+      loadCustomVoices();
+      loadVoices();
+    }
+  } catch (e) {
+    if (changes) {
+      showToast(e.message, "error");
+      loadCustomVoiceAdminConfig();
+    }
+  }
+}
+
+function initCustomVoiceUI() {
+  const form = document.getElementById("custom-voice-form");
+  if (!form || form.dataset.bound) return;
+  form.dataset.bound = "1";
+  form.addEventListener("submit", submitCustomVoice);
+  document.querySelectorAll('input[name="custom-voice-source"]').forEach((el) => {
+    el.addEventListener("change", updateCustomVoiceSource);
+  });
+  updateCustomVoiceSource();
+  document.getElementById("custom-voice-admin-enabled").onchange = (e) => loadCustomVoiceAdminConfig({ enabled: e.target.checked });
+  document.getElementById("custom-voice-admin-youtube").onchange = (e) => loadCustomVoiceAdminConfig({ youtube_enabled: e.target.checked });
+  loadCustomVoiceAdminConfig();
+}
+
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", initCustomVoiceUI);
+} else {
+  initCustomVoiceUI();
+}
 
 // ============================================================
 // 本人限定マイボイスクローン & 管理者通報管理 (DOM APIのみ・XSSゼロ)

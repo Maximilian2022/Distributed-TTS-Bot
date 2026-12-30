@@ -7,6 +7,7 @@
   - owner の `active` + `wrapped_dek` + `share_consent_version` 必須
   - `guild_allowlist`: ギルド `voice_clone_allowlist_enabled=True`（既定 ON・管理者禁止可）
   - `guild_all`: ギルド `voice_clone_guild_all_enabled=True`（既定 OFF・管理者許可必須）
+- 管理者登録のカスタム音声は、登録したサーバーの中で、公開中かつ機能 ON のときだけ許可。
 """
 
 from __future__ import annotations
@@ -14,7 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Optional
 
-from src.utils.voice_clone_crypto import is_clone_speaker_id, parse_clone_owner_id
+from src.utils.voice_clone_crypto import is_clone_speaker_id, is_custom_voice_id, parse_clone_owner_id
 
 
 @dataclass(frozen=True)
@@ -26,6 +27,7 @@ class CloneGrant:
     share_epoch: int
     is_owner: bool
     cloud_inference_allowed: bool
+    is_custom: bool = False
 
 
 async def authorize_clone_use(
@@ -126,4 +128,5 @@ async def authorize_clone_use(
         share_epoch=cur_share_epoch,
         is_owner=False,
         cloud_inference_allowed=cloud_ok,
+        is_custom=is_custom_voice_id(owner_id),
     )
