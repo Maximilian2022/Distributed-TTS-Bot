@@ -28,7 +28,7 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v7
         with:
-          fetch-depth: 2
+          fetch-depth: 0  # 複数コミットをまとめて push しても、push 前との差分を取れるようにする
 
       - name: Detect changes under worker/voice_clone_engine
         id: detect
@@ -44,12 +44,20 @@ jobs:
             echo "irodori_changed=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if git diff --name-only "$BEFORE" "${{ github.sha }}" | grep -Eq '^worker/voice_clone_engine/(Dockerfile|requirements\.txt|server\.py|VERSION|\.dockerignore)$'; then
+          # 差分を取れないときは、未公開のまま見落とさないようジョブを失敗させる
+          CHANGED=$(git diff --name-only "$BEFORE" "${{ github.sha }}")
+          # 現在の VERSION のイメージが Docker Hub に無ければ、差分が無くてもビルドする
+          tag_missing() {
+            ! docker manifest inspect "madpiero/ttsbot-voice-clone:$1" >/dev/null 2>&1
+          }
+          CU124_VER=$(tr -d '[:space:]' < worker/voice_clone_engine/VERSION)
+          IRODORI_VER=$(tr -d '[:space:]' < worker/voice_clone_engine/VERSION_IRODORI)
+          if tag_missing "cu124-v${CU124_VER}" || echo "$CHANGED" | grep -Eq '^worker/voice_clone_engine/(Dockerfile|requirements\.txt|server\.py|VERSION|\.dockerignore)$'; then
             echo "voice_clone_changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "voice_clone_changed=false" >> "$GITHUB_OUTPUT"
           fi
-          if git diff --name-only "$BEFORE" "${{ github.sha }}" | grep -Eq '^worker/voice_clone_engine/(Dockerfile\.irodori|irodori_backend\.py|server\.py|VERSION_IRODORI|\.dockerignore)$'; then
+          if tag_missing "irodori-cu128-v${IRODORI_VER}" || echo "$CHANGED" | grep -Eq '^worker/voice_clone_engine/(Dockerfile\.irodori|irodori_backend\.py|server\.py|VERSION_IRODORI|\.dockerignore)$'; then
             echo "irodori_changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "irodori_changed=false" >> "$GITHUB_OUTPUT"
@@ -184,6 +192,7 @@ jobs:
     needs: [changes, voice-clone-image, voice-clone-irodori-image]
     if: >-
       always()
+      && needs.changes.result == 'success'
       && (needs.voice-clone-image.result == 'success' || needs.voice-clone-image.result == 'skipped')
       && (needs.voice-clone-irodori-image.result == 'success' || needs.voice-clone-irodori-image.result == 'skipped')
     runs-on: ubuntu-latest

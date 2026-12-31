@@ -61,6 +61,10 @@ class TestPhase1And3a(unittest.TestCase):
         self.assertIn("docker manifest inspect", wf)
         self.assertIn("type=registry,ref=madpiero/ttsbot-voice-clone:buildcache", wf)
         self.assertIn("needs: [changes, voice-clone-image, voice-clone-irodori-image]", wf)
+        # 複数コミットの push でも差分を取れ、未公開のイメージは差分が無くてもビルドされること
+        detect = wf[wf.index("  changes:\n"):wf.index("  voice-clone-image:\n")]
+        self.assertIn("fetch-depth: 0", detect)
+        self.assertIn('tag_missing "irodori-cu128-v${IRODORI_VER}"', detect)
 
     def test_phase3a_node_secret_derivation_and_isolation(self):
         s1 = derive_voice_clone_node_secret("master-key-xyz", "node_a")
