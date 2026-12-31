@@ -40,7 +40,9 @@ try:
     from src.utils.system_info import get_host_system_info
 except ImportError:
     get_host_system_info = lambda: {}
+from src.config import load_cache_limits
 from src.utils import runtime_image
+from src.utils.disk_guard import min_free_reserve_bytes
 
 logging.basicConfig(
     level=logging.INFO,
@@ -1106,12 +1108,14 @@ class HAWatchdog:
         """
         Slave Standby 待機中であってもディスク空き容量枯渇を自律的に防止する LRU クリーンアップ。
         ホストディスク空き容量 (shutil.disk_usage) を常時監視し、安全マージンを下回る場合や
-        設定上限 (Cloud: 10GB / Local: 20GB) を超過した場合に古い .wav を削除する。
+        config.yaml の設定上限を超過した場合に古い .wav を削除する。
+        自前のエンジンで作り直せる Local を先に減らし、API の利用枠を使う Cloud は最後にする。
         """
         total_deleted = 0
         cloud_dir, local_dir = self._get_cache_dirs()
-        target_dirs = [("Cloud", cloud_dir, 10 * 1024**3, int(8.5 * 1024**3)),
-                       ("Local", local_dir, 20 * 1024**3, int(17 * 1024**3))]
+        limits = load_cache_limits()
+        target_dirs = [("Local", local_dir, limits.voicevox_cache_max_size_bytes, limits.voicevox_cache_target_size_bytes),
+                       ("Cloud", cloud_dir, limits.cache_max_size_bytes, limits.cache_target_size_bytes)]
 
         check_path = self.db_path.parent if self.db_path.parent.exists() else Path("/")
         try:
@@ -1122,7 +1126,7 @@ class HAWatchdog:
             disk_total, disk_free = 0, 0
 
         # 緊急時: 少なくとも1.5GBまたは総容量の8%の空きを強制確保
-        min_reserve = max(1536 * 1024 * 1024, int(disk_total * 0.08)) if emergency else max(3 * 1024**3, int(disk_total * 0.10))
+        min_reserve = max(1536 * 1024 * 1024, int(disk_total * 0.08)) if emergency else min_free_reserve_bytes(disk_total)
 
         for label, d_path, cfg_max, cfg_target in target_dirs:
             if not d_path.exists():

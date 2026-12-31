@@ -129,7 +129,7 @@ class TestHayamimiLocalDeployer(unittest.IsolatedAsyncioTestCase):
 class TestHayamimiAgentAndServerAPI(unittest.IsolatedAsyncioTestCase):
     def test_agent_version_synced_to_3_15_21(self):
         agent_mod = _load_agent_module()
-        self.assertEqual(AGENT_VERSION, "3.15.21")
+        self.assertEqual(AGENT_VERSION, "3.15.22")
         self.assertEqual(agent_mod.AGENT_VERSION, AGENT_VERSION)
         self.assertEqual(HAYAMIMI_MIN_AGENT_VERSION, "3.15.21")
         self.assertEqual(agent_mod.DockerAPI.get_compose_project_name(object(), "hayamimi_engine/docker-compose.yml"), "ttsbot-hayamimi")

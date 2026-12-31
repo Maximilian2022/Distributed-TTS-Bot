@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Optional, List, Tuple, Dict, Any, Union
 from src.utils.text_cleaner import TextCleaner
 from src.utils.async_task import safe_create_task
+from src.utils.disk_guard import calculate_effective_cache_limits, is_disk_tight
 from src.utils.security import sanitize_filename, validate_safe_path
 from src.utils.voice_clone_crypto import (
     CLONE_PROVIDER,
@@ -76,41 +77,6 @@ def detect_effective_ram_bytes() -> int:
         return min(host_total, cgroup_limit)
     return cgroup_limit or host_total or (4 * 1024 * 1024 * 1024)
 
-
-def calculate_effective_cache_limits(
-    directory: Union[str, Path],
-    configured_max_bytes: int,
-    configured_target_bytes: int,
-    current_cache_size_bytes: int = 0
-) -> Tuple[int, int]:
-    """
-    対象ディレクトリのディスク空き容量 (shutil.disk_usage) に基づき、
-    OSやDBを圧迫しない実効キャッシュ上限 (effective_max_bytes, effective_target_bytes) を動的算出。
-    """
-    target_path = Path(directory)
-    check_path = target_path if target_path.exists() else target_path.parent
-    try:
-        usage = shutil.disk_usage(check_path)
-        disk_total = usage.total
-        disk_free = usage.free
-        if disk_total <= 0:
-            return configured_max_bytes, configured_target_bytes
-
-        # 最低限残すべき空き容量安全マージン (通常: max(3GB, 総容量の10%)、小容量ディスクでは総容量の15%)
-        if disk_total <= 20 * (1024 ** 3):
-            min_free_reserve = max(512 * (1024 ** 2), int(disk_total * 0.15))
-        else:
-            min_free_reserve = max(3 * (1024 ** 3), int(disk_total * 0.10))
-
-        # キャッシュが使用可能な実質上限 = 現在のキャッシュ使用量 + (現在の空き容量 - 安全マージン)
-        max_usable_for_dir = max(64 * (1024 ** 2), current_cache_size_bytes + disk_free - min_free_reserve)
-        effective_max = min(configured_max_bytes, max_usable_for_dir)
-        ratio = (configured_target_bytes / float(configured_max_bytes)) if configured_max_bytes > 0 else 0.85
-        ratio = max(0.5, min(0.95, ratio))
-        effective_target = min(configured_target_bytes, int(effective_max * ratio))
-        return effective_max, effective_target
-    except Exception:
-        return configured_max_bytes, configured_target_bytes
 
 def _format_utc_to_jst(dt_raw: Any) -> str:
     """UTCタイムスタンプ文字列をJST (+9時間) に変換して 'YYYY-MM-DD HH:MM:SS' を返す"""
@@ -691,11 +657,26 @@ class CacheManager:
     async def enforce_capacity_limit(self, provider: Optional[str] = None) -> None:
         """
         キャッシュディレクトリの総容量をチェックし、超過時は st_mtime が古い順に削除。
+
+        ディスクの空きが足りないときは、自前のエンジンで作り直せる音声 (ローカル → ボイスクローン) から減らし、
+        作り直すと API の利用枠を使うクラウドの音声は最後にする。各段階で空き容量を測り直すため、
+        先の段階で足りればクラウドの音声は消えない。
         """
         async with self._lock:
             p = str(provider).lower() if provider else ""
+            is_clone = p in self.CLONE_PROVIDERS
+            is_local = p in self.LOCAL_PROVIDERS or p.startswith("vv_")
+            is_cloud = p in ("azure", "google", "edge")
+            clean_all = not (is_clone or is_local or is_cloud)
+            if is_cloud and await asyncio.to_thread(is_disk_tight, self.cache_dir):
+                clean_all = True
+
             all_deleted_keys: List[str] = []
-            if p in self.CLONE_PROVIDERS:
+            if is_local or clean_all:
+                all_deleted_keys.extend(await asyncio.to_thread(
+                    self._cleanup_dir, self.voicevox_cache_dir, self.voicevox_max_size_bytes, self.voicevox_target_size_bytes, "VOICEVOX"
+                ))
+            if is_clone or clean_all:
                 await asyncio.to_thread(
                     self._cleanup_dir_recursive,
                     self.clone_cache_dir,
@@ -703,29 +684,10 @@ class CacheManager:
                     self.clone_target_size_bytes,
                     "VoiceClone",
                 )
-            elif p in self.LOCAL_PROVIDERS or p.startswith("vv_"):
-                res = await asyncio.to_thread(self._cleanup_dir, self.voicevox_cache_dir, self.voicevox_max_size_bytes, self.voicevox_target_size_bytes, "VOICEVOX")
-                if res:
-                    all_deleted_keys.extend(res)
-            elif p in ("azure", "google", "edge"):
-                res = await asyncio.to_thread(self._cleanup_dir, self.cache_dir, self.max_size_bytes, self.target_size_bytes, "Cloud")
-                if res:
-                    all_deleted_keys.extend(res)
-            else:
-                # 全ディレクトリをクリーンアップ
-                res1 = await asyncio.to_thread(self._cleanup_dir, self.cache_dir, self.max_size_bytes, self.target_size_bytes, "Cloud")
-                res2 = await asyncio.to_thread(self._cleanup_dir, self.voicevox_cache_dir, self.voicevox_max_size_bytes, self.voicevox_target_size_bytes, "VOICEVOX")
-                await asyncio.to_thread(
-                    self._cleanup_dir_recursive,
-                    self.clone_cache_dir,
-                    self.clone_max_size_bytes,
-                    self.clone_target_size_bytes,
-                    "VoiceClone",
-                )
-                if res1:
-                    all_deleted_keys.extend(res1)
-                if res2:
-                    all_deleted_keys.extend(res2)
+            if is_cloud or clean_all:
+                all_deleted_keys.extend(await asyncio.to_thread(
+                    self._cleanup_dir, self.cache_dir, self.max_size_bytes, self.target_size_bytes, "Cloud"
+                ))
 
             # L1 メモリキャッシュ無効化は OrderedDict 競合を防ぐため必ずメインイベントループ側で実施
             for del_key in all_deleted_keys:

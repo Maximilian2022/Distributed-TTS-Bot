@@ -266,7 +266,7 @@ AUTO_UPDATE_CHECK_INTERVAL = int(os.getenv("AUTO_UPDATE_CHECK_INTERVAL", "60"))
 try:
     from src.version import AGENT_VERSION
 except ImportError:
-    AGENT_VERSION = "3.15.21"
+    AGENT_VERSION = "3.15.22"
 
 VOICE_CLONE_CONTAINER_NAME = "ttsworker-voice-clone"
 VOICE_CLONE_PORT = 50041
@@ -2239,6 +2239,10 @@ def get_container_status(container_name: str) -> str:
     return out.strip().lower()
 
 
+# モデル転送用の一時 tar の名前。起動時の掃除で、ほかのプログラムのファイルと区別するために使う
+MODEL_TAR_PREFIX = "ttsbot-model-"
+
+
 class WorkerAgent:
     def __init__(self):
         self.node_id = NODE_ID
@@ -2883,7 +2887,7 @@ hosts allow = *
                     headers = {"X-Worker-Token": WORKER_TOKEN} if WORKER_TOKEN else {}
 
                     import tempfile
-                    with tempfile.NamedTemporaryFile(suffix=".tar", delete=False) as tf:
+                    with tempfile.NamedTemporaryFile(prefix=MODEL_TAR_PREFIX, suffix=".tar", delete=False) as tf:
                         tmp_tar_path = Path(tf.name)
 
                     try:
@@ -5721,7 +5725,7 @@ async def handle_model_download(request: web.Request) -> web.StreamResponse:
                         pass
         else:
             import tempfile
-            with tempfile.NamedTemporaryFile(suffix=".tar", delete=False) as tf:
+            with tempfile.NamedTemporaryFile(prefix=MODEL_TAR_PREFIX, suffix=".tar", delete=False) as tf:
                 tmp_tar = Path(tf.name)
             try:
                 with tarfile.open(tmp_tar, "w") as tar:
@@ -5762,7 +5766,23 @@ async def agent_auth_middleware(request: web.Request, handler):
     return await handler(request)
 
 
+def cleanup_stale_model_tars() -> int:
+    """前回の起動時に、モデル転送の途中で終了して残った一時 tar (数 GB になることがある) を削除する"""
+    import tempfile
+    removed = 0
+    for path in Path(tempfile.gettempdir()).glob(f"{MODEL_TAR_PREFIX}*.tar"):
+        try:
+            size = path.stat().st_size
+            path.unlink()
+            removed += 1
+            logger.info(f"🧹 [ModelSync] 前回の転送で残った一時ファイルを削除しました: {path.name} ({size / 1024 / 1024:.1f} MB)")
+        except OSError as e:
+            logger.warning(f"⚠️ [ModelSync] 一時ファイルを削除できませんでした: {path.name} ({e})")
+    return removed
+
+
 async def main():
+    cleanup_stale_model_tars()
     agent = WorkerAgent()
     agent.start_rsync_daemon()
 

@@ -349,6 +349,30 @@ def normalize_prosody_kana_mode(value: Any) -> str:
     return v if v in PROSODY_KANA_MODES else "fallback"
 
 
+def _apply_cache_limits(cfg: AppConfig, storage_raw: Dict[str, Any]) -> None:
+    for key in (
+        "cache_max_size_bytes",
+        "cache_target_size_bytes",
+        "voicevox_cache_max_size_bytes",
+        "voicevox_cache_target_size_bytes",
+    ):
+        setattr(cfg, key, int(storage_raw.get(key, getattr(cfg, key))))
+
+
+def load_cache_limits(config_path: str = "config.yaml") -> AppConfig:
+    """
+    キャッシュ容量の設定だけを読む。待機中の Watchdog 用で、load_config と違い
+    環境変数・秘密値・ディレクトリには触れない。読めないときは既定値を返す。
+    """
+    cfg = AppConfig()
+    try:
+        with open(config_path, "r", encoding="utf-8") as f:
+            _apply_cache_limits(cfg, (yaml.safe_load(f) or {}).get("storage") or {})
+    except Exception:
+        return AppConfig()
+    return cfg
+
+
 def load_config(config_path: str = "config.yaml") -> AppConfig:
     cfg = AppConfig()
 
@@ -392,11 +416,8 @@ def load_config(config_path: str = "config.yaml") -> AppConfig:
         cfg.db_path = storage_raw.get("db_path", cfg.db_path)
         cfg.log_file = storage_raw.get("log_file", cfg.log_file)
         cfg.web_log_file = storage_raw.get("web_log_file", cfg.web_log_file)
-        cfg.cache_max_size_bytes = int(storage_raw.get("cache_max_size_bytes", cfg.cache_max_size_bytes))
-        cfg.cache_target_size_bytes = int(storage_raw.get("cache_target_size_bytes", cfg.cache_target_size_bytes))
+        _apply_cache_limits(cfg, storage_raw)
         cfg.voicevox_cache_dir = storage_raw.get("voicevox_cache_dir", cfg.voicevox_cache_dir)
-        cfg.voicevox_cache_max_size_bytes = int(storage_raw.get("voicevox_cache_max_size_bytes", cfg.voicevox_cache_max_size_bytes))
-        cfg.voicevox_cache_target_size_bytes = int(storage_raw.get("voicevox_cache_target_size_bytes", cfg.voicevox_cache_target_size_bytes))
         cfg.cache_cleanup_interval_seconds = int(storage_raw.get("cache_cleanup_interval_seconds", cfg.cache_cleanup_interval_seconds))
 
         tts_raw = raw.get("tts", {})
