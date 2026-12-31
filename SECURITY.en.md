@@ -57,5 +57,8 @@ To help us triage and resolve the issue quickly, please include:
 When deploying Distributed-TTS-Bot in production or exposing it to the Internet:
 - **Strong Admin Password**: Never run with the default `ADMIN_PASSWORD`.
 - **Enforce TLS/HTTPS**: Use Cloudflare Tunnel or reverse proxies to encrypt WebUI and WebSocket traffic.
-- **Worker Shared Secret**: Always set `TTSBOT_WORKER_SHARED_SECRET` in `.env` to prevent unauthorized worker nodes from joining the cluster.
+- **Worker Shared Secret**: Set `WORKER_SHARED_SECRET` in `.env` to a value that is hard to guess. If it is not set, one is generated on first start. Reissue the token in the WebUI if you suspect it has leaked.
 - **Keep WAN Boundaries Intact**: Maintain strict firewall rules and keep internal administrative endpoints restricted.
+- **Voice-Clone Key**: Keep a copy of the master key (`VOICE_CLONE_DATA_KEY` in `.env`, or `data/voice_clone/.master.kek`) separate from the voice data. Registered voices cannot be recovered without it, and a leaked key defeats the encryption.
+- **Webhook Tokens**: Do not place external webhook tokens in public locations. Reissue them in the WebUI if they leak.
+- **Docker Socket**: The bot and worker containers use the Docker socket for updates and for starting or stopping containers. Run them on a trusted host, and grant WebUI administrator access only to those who need it.

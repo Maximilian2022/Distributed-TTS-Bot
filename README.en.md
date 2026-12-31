@@ -11,7 +11,7 @@
 
 **Self-hosted Discord TTS Bot with distributed compute, voice cloning, and real-time speech-to-text**
 
-[English Documentation](README.en.md) | [日本語ドキュメント (Japanese)](README.md) | [Technical Manual (MANUAL.md)](MANUAL.md)
+[English Documentation](README.en.md) | [日本語ドキュメント (Japanese)](README.md) | [Technical Manual (MANUAL.md, Japanese)](MANUAL.md)
 
 </div>
 
@@ -83,9 +83,10 @@ graph TD
 ### 2. Personal Voice Cloning (Irodori-TTS / Chatterbox)
 - **Consent-Based Sample Collection**: Supports opt-in automatic VC speech collection as well as explicit scripted recording via `/myvoice enroll`. Collection can be toggled or fully revoked and purged at any time.
 - **Lexical-Overlap-Guarded Merging**: When Hayamimi Live captions are available, diverse audio clips (2–4 segments / 8–15s) are merged while filtering lexically redundant utterances. Up to 3 composite candidates are retained for comparison, switching, or manual merging in the WebUI.
-- **Encryption, Watermarking & Access Control**: Reference audio and transcripts are encrypted with per-user keys (`AES-256-GCM`), and synthesized audio carries a watermark (`SilentCipher` or `AudioSeal`). Access defaults to the speaker only, with optional sharing grants, guild allowlists, and reporting tools.
+- **Encryption, Watermarking & Access Control**: Reference audio and transcripts are encrypted with per-user keys (`AES-256-GCM`), and synthesized audio carries a watermark (`SilentCipher` or `AudioSeal`). Access defaults to the speaker only.
+- **Sharing**: Only people chosen by the owner can use the voice. "Everyone in the server" becomes available after a server administrator allows it (off by default). Shared voices are listed under the owner's name, and the sender's name is read in the default voice before each message. Reporting tools are also provided.
 - **Laughter for "笑" and "w"**: With the Irodori-TTS engine, "笑", "w" and "www" are spoken as laughter in the owner's cloned voice, guided by laughs found during auto-collection. Turn it off at any time with `/myvoice laugh`.
-- **Speaking energy**: With the Irodori-TTS engine, the delivery follows the content of each message. Select My Voice in the WebUI to pin it to high energy, cheerful, normal, or calm.
+- **Speaking energy**: With the Irodori-TTS engine, the delivery is adjusted using words and symbols in each message. Select My Voice in the WebUI to pin it to high energy, cheerful, normal, or calm.
 - **Custom Voices (off by default)**: Once the bot admin allows it, server administrators can register an audio file and offer that voice to members of the same server. A 20-180 second range of a YouTube video can also be imported. Register only voices you have permission or the right to use.
 - **WebUI Deployment & Async Synthesis**: Deploys `madpiero/ttsbot-voice-clone` to workers from the WebUI (GPU recommended; experimental CPU mode limited to 40 characters). Synthesis runs asynchronously so standard TTS queues remain unblocked.
 
@@ -122,10 +123,12 @@ graph TD
 
 ### 9. Multi-Bot Pool & Auto-Join
 - **Concurrent Multi-VC Scaling**: Dynamically assigns up to 10 bot slots under a single management instance for simultaneous playback across multiple voice channels.
+- **External Webhooks**: External scripts can send text over HTTP to be read in a chosen voice channel ([specification, in Japanese](MANUAL.md#312-外部-webhook)).
 - **Channel Automation**: Supports paired text/voice channel auto-join, join/leave announcements, and idle disconnect timeouts.
 
 ### 10. High-Availability (HA) & Monitoring
 - **Master / Standby Slave Architecture**: Continuously checks primary health and promotes a standby node automatically upon failure.
+- **Not Synchronized**: Voice-clone and custom-voice data is not copied to standby nodes. While a standby is active, those messages are read in the default voice.
 - **Split-Brain Mitigation**: Uses maintenance signals (`data/.ha_updating`) and autonomous step-down (`HTTP 410 Gone`) to suppress duplicate active primaries.
 - **Alerting & Logs**: Sends operational alerts via Discord DM (`/alert_test`) and aggregates worker logs.
 
@@ -135,7 +138,7 @@ graph TD
   - **My Voice Settings**: Speaker, speed, pitch, volume, and personal voice-clone controls
   - **Dictionaries & NG Rules**: Personal/guild dictionaries, NG words, and ignore prefixes
   - **Volunteer Participation**: Worker tokens and setup one-liners
-  - **Server Management**: Auto-join, emergency alerts, member voice overview, and webhooks
+  - **Server Management**: Auto-join, voice sharing, custom voices, cancel words, emergency alerts, member voice overview, and webhooks
   - **System Control**: Bot & node management (workers / Modal), monitoring & logs, API & integration settings (including Hayamimi Live setup), and voice-clone administration
 
 ---
@@ -207,7 +210,7 @@ curl -sSL "https://<YOUR_DOMAIN>/update.sh" | sudo bash
 - **Pre-Pulling**: Pulls the latest image from Docker Hub before touching the running container to shorten switchover downtime.
 - **HA Failover Guard**: Writes a maintenance signal (`data/.ha_updating`) so standby nodes delay failover during updates.
 - **Worker Auto-Update**: Notifies connected volunteer workers via WebSocket after the master updates.
-- **Automatic Database Backup**: Copies SQLite databases and config files from `data/` into `data_backup/` before applying updates.
+- **Automatic Database Backup**: Copies SQLite databases and config files from `data/` into `data_backup/` before applying updates. Voice-clone data (`data/voice_clone/`) is not included, so keep a separate copy.
 
 ```bash
 ./update.sh --build       # Build locally from Dockerfile (uses prebuilt madpiero/ttsbot-mecari by default)
@@ -221,16 +224,16 @@ curl -sSL "https://<YOUR_DOMAIN>/update.sh" | sudo bash
 
 ## 🖥️ Connecting Worker Nodes
 
-Setup one-liners for adding worker nodes can be copied from the **Bot & Node Management** tab in the WebUI.
+Setup one-liners for adding worker nodes can be copied from the **Bot & Node Management** tab in the WebUI. They include your token, so use them exactly as shown there; the commands below only illustrate the format.
 
 ### 1. Dedicated Cluster Worker (Docker)
 ```powershell
 # Windows (Docker Desktop / Administrator PowerShell)
-irm "https://<YOUR_DOMAIN>/setup-worker.ps1" | iex
+$env:TTSBOT_WORKER_SECRET="<YOUR_TOKEN>"; irm "https://<YOUR_DOMAIN>/setup-worker.ps1" | iex
 ```
 ```bash
 # Linux (Debian / Ubuntu / Docker)
-curl -sSL "https://<YOUR_DOMAIN>/setup-worker.sh" | sudo bash
+curl -sSL "https://<YOUR_DOMAIN>/setup-worker.sh" | sudo bash -s -- --secret "<YOUR_TOKEN>"
 ```
 
 ### 2. Volunteer Worker (Personal PC / No Port Forwarding)

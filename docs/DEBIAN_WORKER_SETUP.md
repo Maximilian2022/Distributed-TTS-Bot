@@ -1,83 +1,86 @@
-# Debian / Linux コンピュートノード (ワーカー) セットアップ手順書
+# Debian / Linux Worker セットアップ手順
 
-本手順書は、共用サーバー等の Debian / Linux マシンを **音声合成専用のコンピュートワーカー（Compute Node）** として参加させ、Master サーバーと自動連携させるためのセットアップガイドです。
+Debian / Ubuntu などの Linux マシンを、音声合成用の Worker として Master に接続する手順です。設定ファイルの作成と話者モデルの同期は、セットアップスクリプトが行います。
 
-現在、セットアップは**ワンライナーで完全自動化**されており、手動でのファイル転送（scp）やモデル同期（rsync）、設定ファイル編集は一切不要です。
-
----
-
-## 💡 共用マシンへの配慮・リソース制御仕様
-Debian マシンが他の用途と共用であることを考慮し、自動生成される設定で以下のリソースガードが標準適用されています：
-* **CPU 使用上限**: 最大 2 コア分（`cpus: "2.0"`）に制限（他プロセスを邪魔しません）
-* **メモリ上限**: 各コンテナ最大 2〜3 GB に厳格制限（メモリ圧迫を防止）
-* **推論スレッド**: 2 スレッドに抑制（`OMP_NUM_THREADS=2`）
-* **同時処理制限**: Master 側から 1 ノードあたり同時に 1 リクエストしか流さない直列制御
+個人の PC をポート開放なしで接続する場合は、[ボランティア Worker](../worker/README.md) を使ってください。
 
 ---
 
-## ステップ 1: Debian 側での Docker 準備 (初回のみ)
+## 必要なもの
+- Debian / Ubuntu など、`apt` を使うディストリビューション
+- Master の WebUI に入れる管理者権限（接続用トークンの取得に使います）
+- GPU を使う場合は、NVIDIA ドライバーと NVIDIA Container Toolkit
 
-Debian サーバーに SSH 接続し、Docker がインストールされていない場合は導入します。
+Docker と必要なパッケージ（`curl`・`git`・`rsync`・`tar`）がない場合は、セットアップスクリプトがインストールします。
+
+---
+
+## 手順
+
+### 1. セットアップコマンドを取得する
+Master の WebUI で「システム統制 → Bot & ノード管理」を開き、Linux 用のコマンドをコピーします。コマンドには接続用のトークンが含まれます。
 
 ```bash
-# パッケージ更新
-sudo apt update && sudo apt install -y curl
-
-# Docker のインストール (公式スクリプト)
-curl -fsSL https://get.docker.com | sh
-sudo usermod -aG docker $USER
+# 形式の例（実際は WebUI に表示されたものを使ってください）
+curl -sSL "https://<YOUR_DOMAIN>/setup-worker.sh" | sudo bash -s -- --secret "<YOUR_TOKEN>"
 ```
 
----
+LAN 内で直接つなぐ場合の URL は `http://<MASTER_IP>:8088` です。
 
-## ステップ 2: ワンライナーで自動セットアップ
+### 2. Worker にするマシンで実行する
+スクリプトは次の処理を行います。
 
-Debian 上で以下のコマンドを 1 行実行するだけで、すべてのセットアップが完了します。
-（`<MASTER_HOST>:<PORT>` には Master サーバーの IP またはドメインを指定してください）
+1. 作業フォルダ `~/ttsbot-worker` の作成（`sudo` で実行した場合は root のホーム）
+2. CPU・メモリ・GPU の検出と、それに合わせた設定ファイルの作成
+3. Worker Agent（`ttsworker-agent`）の起動と、Master への登録
+4. 話者モデルの同期（同期済みのモデルは省略）
+5. VOICEVOX・SHAREVOX・COEIROINK のコンテナの準備と起動
 
+初回はイメージとモデルの取得があるため、回線の速度に応じて時間がかかります。
+
+### 3. 接続を確認する
 ```bash
-# LAN 内直接接続の例:
-curl -sSL http://<MASTER_HOST>:8080/setup-worker.sh | bash
-
-# ドメイン経由の例:
-curl -sSL https://<YOUR_TTSBOT_DOMAIN>/setup-worker.sh | bash
-```
-
-### スクリプトが自動で行う処理
-1. 作業ディレクトリ `~/ttsbot-worker` の作成
-2. リソース制限付き `docker-compose.worker.yml` の自動生成
-3. Worker Agent (`ttsworker-agent`) コンテナの起動
-4. Master からの話者モデル自動同期（すでに同期済みのモデルは **0秒でスキップ**）
-5. 各種 TTS エンジンコンテナ（VOICEVOX, SHAREVOX, COEIROINK）の自動ビルド・起動
-6. Master への自動登録（Auto-Discovery）
-
-> **※ 状態の確認**:
-> Debian 上で `docker ps` を実行し、`ttsworker-agent`, `ttsworker-voicevox`, `ttsworker-sharevox`, `ttsworker-coeiroink` の 4 コンテナが起動していれば完了です。
-> Master 側の WebUI「ℹ️ システム状況」タブにも即座にノードが表示されます。
-
----
-
-## ステップ 3: 動作確認と状態監視
-
-ワーカーは Master サーバーへ自律的に接続・登録を行い、定期的なハートビート通信を行います。Master 側からワーカーマシンへのインバウンド接続（SSH等）は不要であり、安全に監視・運用が可能です。
-
-### 1. ワーカー側での確認 (ローカル)
-Debian 上でコンテナの状態や稼働ログを確認します：
-```bash
-# コンテナの稼働状況
 docker ps
-
-# ワーカーエージェントのログ確認 (リアルタイム)
 docker logs --tail 50 -f ttsworker-agent
 ```
 
-### 2. Master WebUI での確認
-Master サーバーの Web ダッシュボード（「ℹ️ システム状況」タブ）にアクセスすると、自動登録されたワーカーのスペック、対応エンジン、応答遅延がリアルタイムに表示されます。
+`ttsworker-agent`・`ttsworker-voicevox`・`ttsworker-sharevox`・`ttsworker-coeiroink` が表示され、WebUI の「Bot & ノード管理」にノードが現れれば完了です。
 
-### 3. (管理者向け) CLI 診断ツール
-Master サーバー上から HTTP API 経由でノードの死活・ログを一括確認できます：
-```bash
-./scripts/check_workers.sh
-```
+エンジンのコンテナは、15 分間使われないと停止し、次のリクエストで起動します。停止していても異常ではありません。待機時間は WebUI のノード設定で変更できます。
 
+---
 
+## リソースの割り当て
+ほかの用途と共用することを想定し、マシンの性能に応じて上限を設定します。
+
+| 項目 | 割り当て |
+| :--- | :--- |
+| CPU（GPU なしの場合） | 全コアの半分まで |
+| メモリ | 全体の半分を 3 つのエンジンで分ける（VOICEVOX 35%・SHAREVOX 30%・COEIROINK 35%） |
+| 推論スレッド | 割り当てたコア数と同じ |
+| Worker Agent | CPU 0.5 コアまで |
+
+GPU がある場合は、GPU 版のエンジンを使います。COEIROINK は、GPU の世代とドライバーに応じて 2.15.1（CUDA 12.8）または 2025.4.1（CUDA 11.8）を選びます。
+
+---
+
+## ポート
+Master と同じ LAN にある場合、Master から次のポートへ接続します。ファイアウォールで制限しているときは、LAN 内からの接続を許可してください。
+
+| ポート | 用途 |
+| :--- | :--- |
+| 50030 | Worker Agent |
+| 50021 / 50025 / 50031 | VOICEVOX / SHAREVOX / COEIROINK |
+| 50041 | ボイスクローンエンジン（追加した場合） |
+| 8833 | Hayamimi Live（追加した場合） |
+
+---
+
+## 更新とログ
+- Worker Agent は Master の更新に合わせて自動で更新されます。
+- 各 Worker のログは、WebUI の「システム監視 & ログ」で確認できます。
+- Master 上のコマンドで確認する場合は、対象を `IP:ポート:名前` の形式で指定します。
+
+  ```bash
+  ./scripts/check_workers.sh "192.168.1.50:50030:Debian Worker"
+  ```

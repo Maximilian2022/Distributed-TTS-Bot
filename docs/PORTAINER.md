@@ -1,157 +1,68 @@
-# Portainer による TTSBot デプロイ・運用ガイド
+# Portainer によるデプロイ・運用ガイド
 
-本ガイドでは、Docker 管理 GUI ツール **Portainer** を使用して、TTSBot (Master / Slave) をソースコードのビルド不要で簡単にデプロイ・運用する手順を解説します。
-
-Docker Hub に自動ビルド・Push される公式イメージ (`madpiero/ttsbot:latest`) を利用するため、`git clone` やホスト上のファイル配置を行わずに Portainer の Web 画面上だけで完結できます。
+Docker 管理ツール [Portainer](https://www.portainer.io/) を使って、Distributed-TTS-Bot の Master を起動・更新する手順です。Docker Hub の公開イメージ（`madpiero/ttsbot:latest`）を使うため、`git clone` やビルドは必要ありません。
 
 ---
 
-## 🚀 1. Master (主系) サーバーのデプロイ手順
+## 1. Master のデプロイ
 
-### ステップ 1: 新規 Stack の作成
-1. Portainer のダッシュボードにログインします。
-2. 左メニューから **Stacks** を選択し、右上の **+ Add stack** をクリックします。
-3. **Name** に `ttsbot` と入力します。
+### ステップ 1: Stack を作成する
+1. Portainer の左メニューから **Stacks** を開き、**+ Add stack** をクリックします。
+2. **Name** に `ttsbot` と入力します。
+3. **Web editor** に、リポジトリの [portainer-stack.yml](../portainer-stack.yml) の内容を貼り付けます。
 
-### ステップ 2: Stack 定義の入力
-**Web editor** タブを選択し、リポジトリの [portainer-stack.yml](file:///root/ttsbot/portainer-stack.yml) の内容をそのまま貼り付けます：
+### ステップ 2: 環境変数を設定する
+**Environment variables** で、次の項目を追加します。
 
-```yaml
-version: '3.8'
-
-services:
-  app:
-    image: madpiero/ttsbot:latest
-    container_name: ttsbot-app
-    restart: unless-stopped
-    ports:
-      - "${HOST_WEB_PORT:-8088}:8080"
-    environment:
-      - WEB_PORT=8080
-      - DISCORD_BOT_TOKEN=${DISCORD_BOT_TOKEN:-}
-      - TTSBOT_HA_SECRET=${TTSBOT_HA_SECRET:-}
-      - CLOUDFLARE_TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN:-}
-    volumes:
-      - ttsbot_data:/app/data
-      - ttsbot_logs:/app/logs
-    healthcheck:
-      test: ["CMD-SHELL", "python -c 'import urllib.request, os, sys; p = os.getenv(\"WEB_PORT\", \"8080\"); sys.exit(0 if urllib.request.urlopen(f\"http://127.0.0.1:{p}/health\", timeout=3).status == 200 else 1)' 2>/dev/null || exit 1"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 30s
-
-volumes:
-  ttsbot_data:
-    name: ttsbot_data
-  ttsbot_logs:
-    name: ttsbot_logs
-```
-
-### ステップ 3: 環境変数の設定 (任意)
-エディタ下部の **Environment variables** で **+ Add an environment variable** をクリックし、必要に応じて設定します：
-
-| 名前 | 設定例 / 説明 | 必須 |
+| 名前 | 内容 | 必要性 |
 | :--- | :--- | :--- |
-| `DISCORD_BOT_TOKEN` | `MTE...` (Discord Bot トークン) | 推奨 (Webダッシュボードからも後から設定可) |
-| `TTSBOT_HA_SECRET` | 任意のランダム文字列 (HA 同期用暗号化キー) | HA 冗長化を行う場合は必須 |
-| `CLOUDFLARE_TUNNEL_TOKEN` | Cloudflare Zero Trust のトンネルトークン | 外部公開・トンネル使用時 |
-| `HOST_WEB_PORT` | `8088` (ホスト側のアクセスポート) | 任意 (既定値: 8088) |
+| `ADMIN_PASSWORD` | WebUI の管理者パスワード | 必須（未設定では管理者パスワードでログインできません） |
+| `DISCORD_TOKEN` | Discord Bot のトークン | 任意（WebUI から後で登録できます） |
+| `WEB_BASE_URL` | 外部公開 URL（例: `https://ttsbot.example.com`） | LAN 外から使う場合 |
+| `DISCORD_CLIENT_ID` / `DISCORD_CLIENT_SECRET` / `DISCORD_REDIRECT_URI` | Discord ログインの設定 | メンバーに WebUI を使ってもらう場合（`DISCORD_REDIRECT_URI` を省略すると、`WEB_BASE_URL` に `/callback` を付けた URL になります） |
+| `CLOUDFLARE_TUNNEL_TOKEN` | Cloudflare Tunnel のトークン | 外部公開に使う場合 |
+| `TTSBOT_HA_SECRET` | HA の共有鍵（推測されにくい文字列） | 冗長化する場合 |
+| `HOST_WEB_PORT` | ホスト側のポート（既定 `8088`） | 任意 |
 
-### ステップ 4: デプロイ実行
-最下部の **Deploy the stack** ボタンをクリックします。
-自動的に Docker Hub からイメージがダウンロードされ、数秒でコンテナが起動します。
+> 以前のテンプレートでは Bot トークンの変数名が `DISCORD_BOT_TOKEN` で、設定しても Bot に反映されませんでした。現在のテンプレートでは `DISCORD_TOKEN` を使います。すでに `DISCORD_BOT_TOKEN` を設定している場合は、そのままでも反映されます。
 
-起動後、ブラウザで `http://<サーバーのIPアドレス>:8088` にアクセスすると、TTSBot 管理ダッシュボードが表示されます。
+Cloudflare Tunnel を使わない場合は、Stack 定義から `tunnel` サービスを削除してください。トークンがないと起動に失敗し、再起動を繰り返します。
 
----
-
-## 🛡️ 2. Slave (待機系 / Standby) サーバーのデプロイ手順
-
-Master の障害時に自動昇格する Slave ノードを Portainer 上に作成する場合の手順です。
-
-### Stack 定義 (Slave 用)
-Slave 用の Stack では、監視と自動フェイルオーバーを司る `standby-watchdog` を起動します：
-
-```yaml
-version: '3.8'
-
-services:
-  standby-watchdog:
-    image: madpiero/ttsbot:latest
-    container_name: ttsbot-slave-watchdog
-    restart: unless-stopped
-    command: ["python", "-m", "src.ha_watchdog"]
-    environment:
-      - TTSBOT_HA_ROLE=slave
-      - TTSBOT_MASTER_URL=${TTSBOT_MASTER_URL}
-      - TTSBOT_HA_SECRET=${TTSBOT_HA_SECRET}
-      - TTSBOT_HA_PRIORITY=${TTSBOT_HA_PRIORITY:-1}
-      - TTSBOT_CHECK_INTERVAL=5
-      - TTSBOT_SYNC_INTERVAL=60
-      - HOST_WEB_PORT=8088
-      - WEB_PORT=8080
-      - CLOUDFLARE_TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN:-}
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
-      - ttsbot_slave_data:/app/data
-      - ttsbot_slave_logs:/app/logs
-
-  # フェイルオーバー昇格時に Watchdog が自動起動する本体コンテナ
-  app:
-    image: madpiero/ttsbot:latest
-    container_name: ttsbot-app
-    restart: unless-stopped
-    ports:
-      - "${HOST_WEB_PORT:-8088}:8080"
-    environment:
-      - WEB_PORT=8080
-      - DISCORD_BOT_TOKEN=${DISCORD_BOT_TOKEN:-}
-      - TTSBOT_HA_SECRET=${TTSBOT_HA_SECRET:-}
-      - CLOUDFLARE_TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN:-}
-    volumes:
-      - ttsbot_slave_data:/app/data
-      - ttsbot_slave_logs:/app/logs
-    profiles:
-      - active
-
-volumes:
-  ttsbot_slave_data:
-    name: ttsbot_slave_data
-  ttsbot_slave_logs:
-    name: ttsbot_slave_logs
-```
-
-### 必須環境変数 (Slave)
-- `TTSBOT_MASTER_URL`: Master サーバーのベースURL (例: `https://ttsbot.example.com`)
-- `TTSBOT_HA_SECRET`: Master 側と同じ共有シークレットキー
-- `TTSBOT_HA_PRIORITY`: 優先度 (`1`: 最優先 約30秒昇格, `2`: 第2待機 約3分昇格, `3`: 第3待機 約5分昇格)
-
-> [!NOTE]
-> Slave は通常時、常駐軽量プロセス (`standby-watchdog`) のみが待機し、Master と設定・辞書データを定期暗号化同期します。Master 停止を検知すると、自動的に Docker ソケットを通じて TTSBot 本体コンテナを昇格・起動させます。
+### ステップ 3: 起動する
+**Deploy the stack** をクリックします。イメージの取得が終わるとコンテナが起動します。ブラウザで `http://<サーバーの IP アドレス>:8088` を開き、`ADMIN_PASSWORD` でログインしてください。
 
 ---
 
-## 🔄 3. バージョンアップ・更新手順 (ワンクリック)
+## 2. Slave（待機系）について
+Slave は、WebUI の「システム統制 → Bot & ノード管理」に表示されるコマンドで追加してください。Portainer の Stack だけで Slave を作る方法は、次の理由で推奨していません。
 
-GitHub の `main` ブランチに更新が入ると、GitHub Actions によって自動的に最新イメージ (`madpiero/ttsbot:latest`) が Docker Hub に公開されます。
+- Master に障害が起きたときに起動する本体のコンテナを、あらかじめ停止状態で作成しておく必要があります。セットアップスクリプトはこの準備も行います。
+- 同期したコードとイメージの自動更新は、作業フォルダに Compose ファイルがある構成を前提としています。
 
-Portainer で最新版へ更新する手順は以下の通りです：
+作成後のコンテナは、Portainer の **Containers** で状態やログを確認できます。`ttsbot-slave-watchdog` が稼働し、`ttsbot-app` が停止しているのが、待機中の正常な状態です。
 
-1. Portainer 左メニューの **Stacks** を開き、`ttsbot` をクリックします。
-2. **Editor** タブを開きます。
-3. **Update the stack** ボタンをクリックします。
-4. ポップアップ画面で **Re-pull image and redeploy** のスイッチを **ON** にします。
-5. **Update** をクリックします。
-
-> [!TIP]
-> 名前付きボリューム (`ttsbot_data`) に設定ファイルや単語辞書、セッション情報が永続化されているため、コンテナを再作成してもデータが消えることはありません。
+昇格までの時間は Priority で変わります。目安は、1 番目が約 90 秒、2 番目が約 3 分、3 番目が約 5 分です。詳しくは [MANUAL.md の 3.6](../MANUAL.md#36-高可用性-ha-冗長化仕様) を参照してください。
 
 ---
 
-## 💾 4. データの永続化とバックアップ
+## 3. 更新
+1. **Stacks** から `ttsbot` を開き、**Editor** タブを選びます。
+2. **Update the stack** をクリックします。
+3. **Re-pull image and redeploy** を ON にして、**Update** をクリックします。
 
-- **設定・辞書データ**: 名前付きボリューム `ttsbot_data` (`/app/data`)
-- **動作ログ**: 名前付きボリューム `ttsbot_logs` (`/app/logs`)
+コンテナを作り直すため、Bot の再接続が終わるまで読み上げが止まります。`update.sh` と異なり、更新前の自動バックアップと Slave への更新中の通知は行われません。Slave がある構成では、更新による停止が長引くと Slave が昇格することがあります。
 
-Portainer 左メニューの **Volumes** から `ttsbot_data` を確認・バックアップすることが可能です。
+テンプレートの内容が変わることもあります。更新のときは、[portainer-stack.yml](../portainer-stack.yml) との差も確認してください。
+
+---
+
+## 4. データの保存とバックアップ
+
+| ボリューム | 内容 | バックアップ |
+| :--- | :--- | :--- |
+| `ttsbot_data` | データベース・設定・ボイスクローンの音声と鍵 | 必要 |
+| `ttsbot_logs` | ログ | 任意 |
+| `tts_cache` / `voicevox_cache` | 生成済み音声のキャッシュ | 不要 |
+| `coeiroink_models` | COEIROINK の話者モデル | 再取得できない場合は必要 |
+
+実際のボリューム名には、`ttsbot_ttsbot_data` のように Stack 名が付きます。コンテナを作り直しても、ボリュームのデータは残ります。Stack を削除するときに、ボリュームの削除を選ばないよう注意してください。

@@ -37,12 +37,21 @@ See the [LICENSE](LICENSE) file for the full license text.
 - **janome**: Apache License 2.0
 - **SudachiPy & sudachidict_core**: Apache License 2.0
 - **google-cloud-texttospeech**: Apache License 2.0
-- **azure-cognitiveservices-speech**: MIT License
+- **azure-cognitiveservices-speech**: Proprietary (Microsoft Software License Terms for the Speech SDK)
+- **cryptography**: Apache License 2.0 or BSD 3-Clause License
+- **PyNaCl**: Apache License 2.0
+- **davey**: MIT License
+- **numpy**: BSD 3-Clause License (bundled components under 0BSD, MIT, and CC0-1.0)
+- **modal**: Apache License 2.0
+- **e2k** (optional): The Unlicense
+- **yt-dlp** (optional; used only for importing custom voices from YouTube): The Unlicense
 
 ### 5. Voice Clone Engine Images / ボイスクローンエンジン用イメージ
 Used only in the optional voice clone engine containers. Model weights are downloaded at runtime and are not redistributed in this repository.
 - **Irodori-TTS / Irodori-TTS-v5-Small-MF**: MIT License
 - **Chatterbox Multilingual**: MIT License
+- **SilentCipher** (watermark for Irodori-TTS output): MIT License
+- **AudioSeal** (watermark for Chatterbox output): MIT License
 
 ---
 

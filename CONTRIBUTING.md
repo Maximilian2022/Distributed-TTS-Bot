@@ -2,7 +2,7 @@
 
 [日本語版](CONTRIBUTING.md) | [English Version](CONTRIBUTING.en.md)
 
-**Distributed-TTS-Bot** への貢献をご検討いただき、ありがとうございます！  
+**Distributed-TTS-Bot** への貢献をご検討いただき、ありがとうございます。  
 バグ報告、新機能の提案、ドキュメントの改善、コードのプルリクエストなど、皆様からの貢献を心より歓迎します。
 
 ---
@@ -28,7 +28,7 @@
 
 ### 2. 機能改善・提案 (Suggesting Enhancements)
 
-超低遅延化、音声合成エンジンの追加、WebUI の操作性向上、信頼性の強化など、あらゆる提案を歓迎します。
+遅延の短縮、音声合成エンジンの追加、WebUI の操作性向上、信頼性の強化など、あらゆる提案を歓迎します。
 - GitHub Issues に機能リクエストを起票し、機能の目的やユースケースをご説明ください。
 - 大規模な機能追加や破壊的変更を伴う場合は、Pull Request を作成する前に Issue でディスカッションを行うことを推奨します。
 
@@ -59,9 +59,10 @@
    - 既存のコメントや Docstring を尊重し、可読性の高いコードを心がけてください。
    - 非同期処理（`asyncio`）のイベントループをブロックしないよう注意してください（重い CPU 処理やファイル I/O は別スレッドへ逃がす等）。
 5. **動作確認・テスト**:
-   - 構文エラーがないことを検証:
+   - テストを実行（リポジトリの直下で実行します。CI でも同じテストを実行します）:
      ```bash
-     docker compose exec app python -m py_compile src/main.py
+     docker run --rm -v "$PWD":/src:ro madpiero/ttsbot:latest \
+       sh -c "cp -r /src /tmp/w && cd /tmp/w && python -m unittest discover tests"
      ```
    - WebUI および Discord Bot が正常に動作することを確認してください。
 6. **コミットメッセージ (Conventional Commits 推奨)**:
@@ -81,10 +82,12 @@
 
 ## コーディング規約・注意事項
 
-- **Python 3.10+ / asyncio**: 本プロジェクトは最新の非同期 Python アーキテクチャで構築されています。ブロッキング I/O を避け、非同期パターンを維持してください。
+- **Python 3.15 / asyncio**: 本体は Python 3.15 と `asyncio` で動作します。ブロッキング I/O を避け、非同期パターンを維持してください。
 - **BOM なし UTF-8**: スクリプト（.py, .ps1, .sh）やドキュメントはすべて UTF-8（BOM なし）で保存してください。
+- **ドキュメント**: 仕様を変えたときは、[README.md](README.md)・[README.en.md](README.en.md)・[MANUAL.md](MANUAL.md) の該当箇所も更新してください。
+- **配信用ファイルの同期**: `docker-compose.yml`・`docker-compose.slave.yml`・`portainer-stack.yml`・`update.sh` は `src/web/static/` に、`worker/` のボランティア用ファイルは `src/web/static/volunteer/` に同じ内容の写しがあります。両方を更新してください。
 - **機密情報のコミット禁止**: Discord Token や暗号化キー、API キーを絶対にコード内にハードコードしないでください。環境変数（`.env`）から取得してください。
-- **音声レイテンシへの配慮**: 本 Bot は 0.x 秒単位のリアルタイム読み上げを最優先設計としています。合成や再生パイプラインに不要なバッファ遅延を生じさせないよう配慮をお願いします。
+- **音声レイテンシへの配慮**: 本 Bot は、発言から読み上げまでの待ち時間を短くすることを重視しています。合成や再生パイプラインに不要なバッファ遅延を生じさせないよう配慮をお願いします。
 
 ---
 

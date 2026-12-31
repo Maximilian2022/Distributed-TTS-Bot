@@ -6,9 +6,12 @@
 # 2. または "Repository" を選択し、本リポジトリ URL を指定して即座にデプロイできます。
 #
 # 【主要な環境変数の指定 (Portainer の Environment variables 欄)】
-# - DISCORD_BOT_TOKEN: Discord Bot Token (Master運用時 / 必須)
+# - ADMIN_PASSWORD: WebUI の管理者パスワード (最初のログインに必要)
+# - DISCORD_TOKEN: Discord Bot Token (WebUI から後で登録することも可能)
 # - DISCORD_CLIENT_ID: Discord OAuth Client ID (WebUIログイン用 / 任意)
 # - DISCORD_CLIENT_SECRET: Discord OAuth Client Secret (WebUIログイン用 / 任意)
+# - WEB_BASE_URL: 外部公開 URL (任意。例: https://ttsbot.example.com)
+# - DISCORD_REDIRECT_URI: Discord OAuth のリダイレクト先 (任意。未設定なら WEB_BASE_URL に /callback を付けた URL)
 # - TTSBOT_HA_ROLE: "master" または "slave" (デフォルト: master)
 # - TTSBOT_MASTER_URL: 接続先Master URL (Slave運用時のみ必須)
 # - TTSBOT_HA_SECRET: HA共有シークレットキー (自動認証・DB暗号化同期用)
@@ -29,9 +32,13 @@ services:
       - PYTHONUNBUFFERED=1
       - TZ=Asia/Tokyo
       - WEB_PORT=8080
-      - DISCORD_BOT_TOKEN=${DISCORD_BOT_TOKEN:-}
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
+      - WEB_BASE_URL=${WEB_BASE_URL:-http://localhost:8088}
+      # DISCORD_BOT_TOKEN は以前のテンプレートの変数名 (設定済みの環境のために引き続き受け付ける)
+      - DISCORD_TOKEN=${DISCORD_TOKEN:-${DISCORD_BOT_TOKEN:-}}
       - DISCORD_CLIENT_ID=${DISCORD_CLIENT_ID:-}
       - DISCORD_CLIENT_SECRET=${DISCORD_CLIENT_SECRET:-}
+      - DISCORD_REDIRECT_URI=${DISCORD_REDIRECT_URI:-${WEB_BASE_URL:-http://localhost:8088}/callback}
       - TTSBOT_HA_ROLE=${TTSBOT_HA_ROLE:-master}
       - TTSBOT_MASTER_URL=${TTSBOT_MASTER_URL:-}
       - TTSBOT_HA_SECRET=${TTSBOT_HA_SECRET:-}

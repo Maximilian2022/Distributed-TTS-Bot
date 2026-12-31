@@ -3201,58 +3201,121 @@
               <h3 style="margin-top:0;font-size:16px;margin-bottom:14px;">📖 Botの使い方 & スラッシュコマンド一覧</h3>
               <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(300px, 1fr));gap:12px;">
                 <div style="background:var(--bg-card-hover);padding:12px 14px;border-radius:8px;">
-                  <div style="font-weight:700;color:var(--primary);font-family:monospace;font-size:14px;">/join</div>
+                  <div style="font-weight:700;color:var(--primary);font-family:monospace;font-size:14px;overflow-wrap:anywhere;">/join</div>
                   <div style="font-size:12px;color:var(--text-muted);margin-top:4px;">
-                    コマンドを実行したユーザーが現在接続しているボイスチャンネルにBotを接続させます。
+                    参加中のボイスチャンネルに Bot を呼び、実行したチャンネルを読み上げます。
                   </div>
                 </div>
 
                 <div style="background:var(--bg-card-hover);padding:12px 14px;border-radius:8px;">
-                  <div style="font-weight:700;color:var(--primary);font-family:monospace;font-size:14px;">/leave</div>
+                  <div style="font-weight:700;color:var(--primary);font-family:monospace;font-size:14px;overflow-wrap:anywhere;">/leave</div>
                   <div style="font-size:12px;color:var(--text-muted);margin-top:4px;">
-                    現在接続しているボイスチャンネルからBotを切断します。
+                    ボイスチャンネルから Bot を切断します。
                   </div>
                 </div>
 
                 <div style="background:var(--bg-card-hover);padding:12px 14px;border-radius:8px;">
-                  <div style="font-weight:700;color:var(--primary);font-family:monospace;font-size:14px;">/skip</div>
+                  <div style="font-weight:700;color:var(--primary);font-family:monospace;font-size:14px;overflow-wrap:anywhere;">/skip</div>
                   <div style="font-size:12px;color:var(--text-muted);margin-top:4px;">
-                    現在再生中の音声および待機中の読み上げキューを直ちにスキップします。
+                    再生中の音声を 1 件止めます。再生中のものがなければ、順番待ちの先頭を 1 件取り消します。
                   </div>
                 </div>
 
                 <div style="background:var(--bg-card-hover);padding:12px 14px;border-radius:8px;">
-                  <div style="font-weight:700;color:var(--primary);font-family:monospace;font-size:14px;">/voice</div>
+                  <div style="font-weight:700;color:var(--primary);font-family:monospace;font-size:14px;overflow-wrap:anywhere;">；： とだけ投稿</div>
                   <div style="font-size:12px;color:var(--text-muted);margin-top:4px;">
-                    あなたの現在の個人音声設定を確認し、簡易ドロップダウンから声質を変更できます。
+                    自分の再生中・順番待ちの読み上げを取り消します。ワードは「サーバー管理 → ボット設定」で変更できます。
                   </div>
                 </div>
 
                 <div style="background:var(--bg-card-hover);padding:12px 14px;border-radius:8px;">
-                  <div style="font-weight:700;color:var(--primary);font-family:monospace;font-size:14px;">/dict add &lt;単語&gt; &lt;読み&gt;</div>
+                  <div style="font-weight:700;color:var(--primary);font-family:monospace;font-size:14px;overflow-wrap:anywhere;">/voice</div>
                   <div style="font-size:12px;color:var(--text-muted);margin-top:4px;">
-                    サーバー専用の単語辞書に単語と読み仮名を登録します（即座にキャッシュが更新されます）。
+                    自分の声質（話者）・速度・ピッチ・音量を確認、変更します。
                   </div>
                 </div>
 
                 <div style="background:var(--bg-card-hover);padding:12px 14px;border-radius:8px;">
-                  <div style="font-weight:700;color:var(--primary);font-family:monospace;font-size:14px;">/dict delete &lt;単語&gt;</div>
+                  <div style="font-weight:700;color:var(--primary);font-family:monospace;font-size:14px;overflow-wrap:anywhere;">/volume</div>
                   <div style="font-size:12px;color:var(--text-muted);margin-top:4px;">
-                    サーバー専用の単語辞書から指定した単語を削除します。
+                    自分の読み上げ音量を 0〜200% で設定します（既定 80%）。
                   </div>
                 </div>
 
                 <div style="background:var(--bg-card-hover);padding:12px 14px;border-radius:8px;">
-                  <div style="font-weight:700;color:var(--primary);font-family:monospace;font-size:14px;">/dict list</div>
+                  <div style="font-weight:700;color:var(--primary);font-family:monospace;font-size:14px;overflow-wrap:anywhere;">/myvoice consent | status | enroll | candidates | activate</div>
                   <div style="font-size:12px;color:var(--text-muted);margin-top:4px;">
-                    現在サーバーに登録されている単語辞書の一覧を表示します。
+                    自分の声で読み上げる「マイボイス」の同意・状態確認・録音・候補の選択・有効化を行います。
                   </div>
                 </div>
 
                 <div style="background:var(--bg-card-hover);padding:12px 14px;border-radius:8px;">
-                  <div style="font-weight:700;color:var(--primary);font-family:monospace;font-size:14px;">/info</div>
+                  <div style="font-weight:700;color:var(--primary);font-family:monospace;font-size:14px;overflow-wrap:anywhere;">/myvoice autocollect | laugh | delete | report</div>
                   <div style="font-size:12px;color:var(--text-muted);margin-top:4px;">
-                    Botの動作情報、搭載TTSエンジン、利用規約およびクレジット表記ルールを表。
+                    自動収集と笑い声の切り替え、全データの削除、不適切な利用の通報を行います。
+                  </div>
+                </div>
+
+                <div style="background:var(--bg-card-hover);padding:12px 14px;border-radius:8px;">
+                  <div style="font-weight:700;color:var(--primary);font-family:monospace;font-size:14px;overflow-wrap:anywhere;">/userdict add | delete | list</div>
+                  <div style="font-size:12px;color:var(--text-muted);margin-top:4px;">
+                    自分の投稿と名前に優先して使う、個人の辞書を管理します。
+                  </div>
+                </div>
+
+                <div style="background:var(--bg-card-hover);padding:12px 14px;border-radius:8px;">
+                  <div style="font-weight:700;color:var(--primary);font-family:monospace;font-size:14px;overflow-wrap:anywhere;">/dict add | delete | list</div>
+                  <div style="font-size:12px;color:var(--text-muted);margin-top:4px;">
+                    サーバーの辞書を管理します（変更は管理者または指定ロール）。
+                  </div>
+                </div>
+
+                <div style="background:var(--bg-card-hover);padding:12px 14px;border-radius:8px;">
+                  <div style="font-weight:700;color:var(--primary);font-family:monospace;font-size:14px;overflow-wrap:anywhere;">/ng add | delete | list | preset</div>
+                  <div style="font-size:12px;color:var(--text-muted);margin-top:4px;">
+                    ピー音に置き換える NG ワードを管理します（変更は管理者または指定ロール）。
+                  </div>
+                </div>
+
+                <div style="background:var(--bg-card-hover);padding:12px 14px;border-radius:8px;">
+                  <div style="font-weight:700;color:var(--primary);font-family:monospace;font-size:14px;overflow-wrap:anywhere;">/ignore list | add | delete | set | reset</div>
+                  <div style="font-size:12px;color:var(--text-muted);margin-top:4px;">
+                    読み上げを除外する開始文字（既定 ;）を管理します。
+                  </div>
+                </div>
+
+                <div style="background:var(--bg-card-hover);padding:12px 14px;border-radius:8px;">
+                  <div style="font-weight:700;color:var(--primary);font-family:monospace;font-size:14px;overflow-wrap:anywhere;">/stt start | stop | status</div>
+                  <div style="font-size:12px;color:var(--text-muted);margin-top:4px;">
+                    ボイスチャンネルの音声を文字起こし・翻訳します。
+                  </div>
+                </div>
+
+                <div style="background:var(--bg-card-hover);padding:12px 14px;border-radius:8px;">
+                  <div style="font-weight:700;color:var(--primary);font-family:monospace;font-size:14px;overflow-wrap:anywhere;">/translate status | set</div>
+                  <div style="font-size:12px;color:var(--text-muted);margin-top:4px;">
+                    読み上げチャンネルの投稿を翻訳し、返信として投稿します。
+                  </div>
+                </div>
+
+                <div style="background:var(--bg-card-hover);padding:12px 14px;border-radius:8px;">
+                  <div style="font-weight:700;color:var(--primary);font-family:monospace;font-size:14px;overflow-wrap:anywhere;">/disaster status | test | set</div>
+                  <div style="font-size:12px;color:var(--text-muted);margin-top:4px;">
+                    地震・津波・気象警報の速報を設定します。
+                  </div>
+                </div>
+
+                <div style="background:var(--bg-card-hover);padding:12px 14px;border-radius:8px;">
+                  <div style="font-weight:700;color:var(--primary);font-family:monospace;font-size:14px;overflow-wrap:anywhere;">/info</div>
+                  <div style="font-size:12px;color:var(--text-muted);margin-top:4px;">
+                    搭載エンジンと、利用規約・クレジット表記を表示します。
+                  </div>
+                </div>
+
+                <div style="background:var(--bg-card-hover);padding:12px 14px;border-radius:8px;">
+                  <div style="font-weight:700;color:var(--primary);font-family:monospace;font-size:14px;overflow-wrap:anywhere;">/help</div>
+                  <div style="font-size:12px;color:var(--text-muted);margin-top:4px;">
+                    コマンドの一覧を表示します。
                   </div>
                 </div>
               </div>

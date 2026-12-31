@@ -58,9 +58,10 @@ We are always looking for ways to improve latency, voice engine support, UI/UX, 
    - Follow clean code practices and preserve existing comments/docstrings.
    - Keep asynchronous code non-blocking (avoid long synchronous operations on the event loop).
 5. **Test Your Changes**:
-   - Verify that your changes compile and pass tests:
+   - Run the tests from the repository root (CI runs the same suite):
      ```bash
-     docker compose exec app python -m py_compile src/main.py
+     docker run --rm -v "$PWD":/src:ro madpiero/ttsbot:latest \
+       sh -c "cp -r /src /tmp/w && cd /tmp/w && python -m unittest discover tests"
      ```
    - Verify WebUI and Discord bot functionality.
 6. **Commit with Conventional Commits**:
@@ -80,8 +81,10 @@ We are always looking for ways to improve latency, voice engine support, UI/UX, 
 
 ## Coding Guidelines
 
-- **Python 3.10+ & Asyncio**: This project is built on modern Python `asyncio`. Always prefer async non-blocking patterns.
+- **Python 3.15 & Asyncio**: The bot runs on Python 3.15 and `asyncio`. Always prefer async non-blocking patterns.
 - **Zero-BOM UTF-8**: Ensure all source files and scripts (.py, .ps1, .sh) are saved as UTF-8 without BOM.
+- **Documentation**: When behavior changes, update the relevant parts of [README.md](README.md), [README.en.md](README.en.md), and [MANUAL.md](MANUAL.md).
+- **Served Copies**: `docker-compose.yml`, `docker-compose.slave.yml`, `portainer-stack.yml`, and `update.sh` have identical copies in `src/web/static/`, and the volunteer files in `worker/` have copies in `src/web/static/volunteer/`. Update both.
 - **No Hardcoded Secrets**: Never commit real Discord tokens, encryption secrets, or API keys. Always use `.env` and environment variables.
 - **Audio Latency Consideration**: Audio chunking and streaming are optimized for sub-second playback. Avoid introducing buffering delays or CPU-bound tasks in the main thread.
 

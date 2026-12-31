@@ -1,6 +1,6 @@
 [settings]
-# TTSBot サーバーの WebUI / API URL (例: ws://192.168.11.244:8088 または wss://tts.example.com)
-server_url = ws://192.168.11.244:8088
+# TTSBot サーバーの WebUI / API URL (例: ws://192.168.1.10:8088 または wss://tts.example.com)
+server_url = ws://192.168.1.10:8088
 
 # 対象とする Discord ユーザー ID (自分の発話のみ入力させたい場合は自分のIDを入力。空欄または0で全員対象)
 target_user_id = 0

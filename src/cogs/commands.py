@@ -1129,22 +1129,23 @@ class CommandsCog(commands.Cog):
         embed = discord.Embed(
             title="ℹ️ Distributed TTS Discord Bot 情報 & 利用規約・クレジット",
             description=(
-                "本Botは複数の高度な音声合成エンジンを統合した超低遅延読み上げBotです。\n"
+                "本Botは、複数の音声合成エンジンに対応した読み上げBotです。\n"
                 "生成された音声をご利用・配信・公開される際は、各エンジンの**利用規約およびクレジット表記**を必ず遵守してください。"
             ),
             color=discord.Color.blue()
         )
 
         embed.add_field(
-            name="🎙️ 搭載音声合成エンジン (全7系統)",
+            name="🎙️ 対応している音声合成エンジン",
             value=(
-                "• **VOICEVOX**: 33キャラクター / 99スタイル (ローカルCPU)\n"
-                "• **SHAREVOX**: 9キャラクター / 14スタイル (ローカルCPU)\n"
-                "• **COEIROINK**: 公認14キャラ(78スタイル) + MYCOEIROINK(あみたろ・松嘩りすく) (ローカルCPU)\n"
-                "• **OpenJTalk**: 名工大メイ・たくみ・標準男声・ゆっくり風 (完全ローカル・超低遅延)\n"
-                "• **Microsoft Edge TTS**: 高品位ニューラル音声 (完全無料)\n"
-                "• **Azure AI Speech**: 東日本リージョン高精度ニューラル音声\n"
-                "• **Google Cloud TTS**: 東京リージョン高精度音声 (Neural2/WaveNet/Standard)"
+                "• **VOICEVOX**: 33キャラクター / 99スタイル (ローカル / Worker)\n"
+                "• **SHAREVOX**: 9キャラクター / 14スタイル (ローカル / Worker)\n"
+                "• **COEIROINK**: 公認14キャラ(78スタイル) + MYCOEIROINK(あみたろ・松嘩りすく) (ローカル / Worker)\n"
+                "• **OpenJTalk**: 名工大メイ・たくみ・標準男声・ゆっくり風 (ローカル)\n"
+                "• **Microsoft Edge TTS**: ニューラル音声 (API キー不要)\n"
+                "• **Azure AI Speech**: 東日本リージョンのニューラル音声\n"
+                "• **Google Cloud TTS**: 東京リージョン (Neural2/WaveNet/Standard)\n"
+                "• **マイボイス / カスタム音声**: 登録した声による合成音声 (Irodori-TTS / Chatterbox)"
             ),
             inline=False
         )
@@ -1180,7 +1181,7 @@ class CommandsCog(commands.Cog):
             inline=False
         )
 
-        embed.set_footer(text="超低遅延インメモリ連結・スマート排他制御・多層フォールバック稼働中")
+        embed.set_footer(text="マイボイス・カスタム音声の出力には電子透かしが入ります")
         view = WebDashboardButtonView(self.bot)
         await interaction.response.send_message(embed=embed, view=view)
 
@@ -1190,7 +1191,7 @@ class CommandsCog(commands.Cog):
         embed = discord.Embed(
             title="📖 Distributed-TTS-Bot コマンド & 使い方ガイド",
             description=(
-                "超低遅延読み上げ (TTS) ＆ 早耳 Live リアルタイム音声認識・翻訳 (STT) 対応 Bot です。\n"
+                "テキストの読み上げ (TTS) と、早耳 Live による音声認識・翻訳 (STT) に対応した Bot です。\n"
                 f"🌐 **[Webダッシュボード]({dashboard_url})** では全話者の試聴・辞書管理・詳細設定が行えます。"
             ),
             color=discord.Color.blurple(),
@@ -1200,7 +1201,7 @@ class CommandsCog(commands.Cog):
             value=(
                 "• `/join` — 参加中のVCへBotを呼び出し、このチャンネルを読み上げます\n"
                 "• `/leave` — VCからBotを退出させます\n"
-                "• `/skip` — 現在再生中・準備中の読み上げを即座にスキップします\n"
+                "• `/skip` — 再生中の読み上げを 1 件止めます\n"
                 "• `；：` とだけ投稿 — 自分の再生中・順番待ちの読み上げを取り消します（ワードは Web で変更可）"
             ),
             inline=False,
@@ -1208,12 +1209,22 @@ class CommandsCog(commands.Cog):
         embed.add_field(
             name="🎙️ 声質・辞書・モデレーション",
             value=(
-                "• `/voice` — 声色（話者）・速度・ピッチを変更します\n"
+                "• `/voice` — 声色（話者）・速度・ピッチ・音量を変更します\n"
+                "• `/volume` — 自分の読み上げ音量を設定します\n"
                 "• `/userdict add|delete|list` — **あなた個人の専用単語辞書**を管理します\n"
                 "• `/dict add|delete|list` — サーバー共有の単語辞書（変更は管理者/指定ロール）\n"
                 "• `/ng add|delete|list|preset` — NGワードのピー音置換設定（変更は管理者/指定ロール）\n"
                 "• `/ignore list|add|delete|set|reset` — 読み上げスキップ開始文字（既定 `;`）の設定\n"
                 "• 💡 発言に **❌ リアクション** を付けると AI が誤読箇所を推論しワンクリック登録を提案します"
+            ),
+            inline=False,
+        )
+        embed.add_field(
+            name="🧬 マイボイス（自分の声での読み上げ）",
+            value=(
+                "• `/myvoice consent|status|delete` — 同意・状態の確認・全データの削除\n"
+                "• `/myvoice enroll|autocollect|candidates|activate` — 録音・自動収集・候補の確認・有効化\n"
+                "• `/myvoice laugh|report` — 笑い声の切り替え・不適切な利用の通報"
             ),
             inline=False,
         )
