@@ -2427,7 +2427,7 @@
                 <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px;">
                   <div>
                     <h3 style="margin:0;font-size:15px;">🚀 ② 推論エンジン自動デプロイ（GPU Worker 管理）</h3>
-                    <div style="font-size:12px;color:var(--text-muted);margin-top:4px;">選択した Worker へ <code>ttsworker-voice-clone</code>（通常は Irodori-TTS、VRAM が 6GB 未満などの対応外 GPU では Chatterbox を自動選択）を自動ビルド・起動し、接続URLも自動反映します。</div>
+                    <div style="font-size:12px;color:var(--text-muted);margin-top:4px;">選択した Worker へ <code>ttsworker-voice-clone</code>（通常は Irodori-TTS、VRAM が 6GB 未満などの対応外 GPU では Chatterbox を自動選択）を自動ビルド・起動します。起動したエンジンは自動で登録されるため、接続先の設定は不要です。</div>
                   </div>
                   <button type="button" class="btn btn-secondary btn-sm" id="vc-admin-overview-refresh-btn">🔄 状態更新</button>
                 </div>
@@ -2449,31 +2449,40 @@
                   <span style="color:var(--text-muted);">CPU混在モードでは、GPU のある Worker は GPU で、GPU のない Worker は CPU（実験・40字以内の文のみ担当）で動かします。</span>
                 </div>
                 <div id="vc-admin-workers-list" style="display:flex;flex-direction:column;gap:10px;"></div>
-                <div id="vc-admin-pool-status" style="margin-top:12px;"></div>
                 <div id="vc-admin-deploy-log-box" style="margin-top:12px;display:none;background:#0f1117;border:1px solid var(--border-color);border-radius:8px;padding:10px;font-family:monospace;font-size:11px;max-height:220px;overflow-y:auto;white-space:pre-wrap;color:#cbd5e1;"></div>
               </div>
 
-              <!-- 3. 接続・動作設定 -->
+              <!-- 3. エンジンの状態と動作設定 -->
               <div class="card" id="vc-admin-config-card" style="margin-bottom:18px;padding:18px;">
-                <h3 style="margin:0 0 8px 0;font-size:15px;">⚙️ ③ 推論エンジン接続・動作設定</h3>
-                <div id="vc-admin-health-line" style="font-size:12px;color:var(--text-muted);margin-bottom:10px;">疎通状態: 未確認</div>
-                <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;">
-                  <div>
-                    <label class="form-label" style="font-size:12px;" for="vc-admin-engine-url-input">推論エンジン URL</label>
-                    <input type="text" id="vc-admin-engine-url-input" class="form-input" placeholder="http://192.168.11.200:50041" />
-                  </div>
-                  <div>
-                    <label class="form-label" style="font-size:12px;" for="vc-admin-timeout-input">合成タイムアウト（秒）</label>
-                    <input type="number" id="vc-admin-timeout-input" class="form-input" min="10" max="180" step="1" value="60" />
-                  </div>
-                  <div>
-                    <label class="form-label" style="font-size:12px;" for="vc-admin-selector-url-input">任意 CPU セレクター URL（空で内蔵選別器）</label>
-                    <input type="text" id="vc-admin-selector-url-input" class="form-input" placeholder="http://192.168.11.200:50042" />
-                  </div>
+                <h3 style="margin:0 0 8px 0;font-size:15px;">⚙️ ③ エンジンの状態と動作設定</h3>
+                <div style="font-size:12px;color:var(--text-muted);margin-bottom:10px;line-height:1.6;">文ごとに、登録中のエンジンから 1 台を選んで合成します。GPU のエンジンを優先し、CPU のエンジンはほかが使えないときに 40 文字以内の文だけを担当します。</div>
+                <div id="vc-admin-pool-status" style="margin-bottom:14px;"></div>
+                <div style="max-width:240px;">
+                  <label class="form-label" style="font-size:12px;" for="vc-admin-timeout-input">合成タイムアウト（秒・全エンジン共通）</label>
+                  <input type="number" id="vc-admin-timeout-input" class="form-input" min="10" max="180" step="1" value="60" />
                 </div>
+                <details id="vc-admin-manual-engine" style="margin-top:14px;font-size:12px;">
+                  <summary style="cursor:pointer;color:var(--text-muted);">自分で用意したエンジンを使う場合</summary>
+                  <div style="margin:10px 0;color:var(--text-muted);line-height:1.6;">
+                    ② からデプロイしたエンジンは自動で登録されるため、通常は空欄のままで構いません。別に起動したエンジンを使うときだけ入力してください。
+                  </div>
+                  <div id="vc-admin-url-unused-note" hidden style="margin-bottom:10px;color:#f1c40f;line-height:1.6;">
+                    入力されている推論エンジン URL は、自動で登録された Worker と同じものです。この欄の設定は使われていないため、空欄にしても動作は変わりません。
+                  </div>
+                  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;">
+                    <div>
+                      <label class="form-label" style="font-size:12px;" for="vc-admin-engine-url-input">推論エンジン URL</label>
+                      <input type="text" id="vc-admin-engine-url-input" class="form-input" placeholder="http://192.168.1.50:50041" />
+                    </div>
+                    <div>
+                      <label class="form-label" style="font-size:12px;" for="vc-admin-selector-url-input">CPU セレクター URL（空欄で内蔵の選別器を使用）</label>
+                      <input type="text" id="vc-admin-selector-url-input" class="form-input" placeholder="http://192.168.1.50:50042" />
+                    </div>
+                  </div>
+                </details>
                 <div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap;">
                   <button type="button" class="btn btn-primary btn-sm" id="vc-admin-config-save-btn">設定を保存</button>
-                  <button type="button" class="btn btn-secondary btn-sm" id="vc-admin-health-test-btn">🩺 疎通テスト</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="vc-admin-health-test-btn">🩺 全エンジンの疎通テスト</button>
                 </div>
               </div>
 

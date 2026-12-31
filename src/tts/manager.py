@@ -42,7 +42,7 @@ from .coeiroink_tts import CoeiroinkTTSClient, build_coeiroink_warmup_payload
 from .edge_tts import EdgeTTSClient
 from .openjtalk_tts import OpenJTalkTTSClient
 from .laugh import CURRENT_LAUGH_PLAN
-from .voice_clone_client import VoiceCloneClient
+from .voice_clone_client import CURRENT_CLONE_ENGINE, VoiceCloneClient
 from .node_pool import (
     TTSNodePool,
     background_synthesis,
@@ -63,6 +63,22 @@ _RE_SENTENCE_PUNCT_END = re.compile(r"[、。！？…,.\!\?]$")
 _CTX_WORKER_LABELS: contextvars.ContextVar[Optional[Dict[str, str]]] = contextvars.ContextVar(
     "tts_worker_labels", default=None
 )
+
+# 発言ごとの合成結果の受け取り口。同時に進むほかの合成の結果と混ざらないよう、呼び出し側が用意した辞書へ書き込む
+_CTX_SYNTHESIS_META: contextvars.ContextVar[Optional[Dict[str, Any]]] = contextvars.ContextVar(
+    "tts_synthesis_meta", default=None
+)
+
+
+async def get_audio_with_meta(tts_manager: Any, **kwargs: Any) -> Tuple[Any, Dict[str, Any]]:
+    """`get_audio_path` を呼び、(音声ファイル, この呼び出し自身の合成結果) を返す。"""
+    meta: Dict[str, Any] = {}
+    token = _CTX_SYNTHESIS_META.set(meta)
+    try:
+        path = await tts_manager.get_audio_path(**kwargs)
+    finally:
+        _CTX_SYNTHESIS_META.reset(token)
+    return path, meta or getattr(tts_manager, "last_synthesis_meta", None) or {}
 
 
 class _InflightLocal:
@@ -725,8 +741,30 @@ class TTSManager:
             provider="azure"
         )
 
+    @property
+    def last_synthesis_meta(self) -> Dict[str, Any]:
+        """直近の合成結果。同時に合成が進む場面では `get_audio_with_meta` を使うこと。"""
+        return self.__dict__.get("_last_synthesis_meta", {})
+
+    @last_synthesis_meta.setter
+    def last_synthesis_meta(self, value: Dict[str, Any]) -> None:
+        self.__dict__["_last_synthesis_meta"] = value
+        own = _CTX_SYNTHESIS_META.get()
+        if own is not None:
+            own.clear()
+            own.update(value)
+
+    def _clone_worker_label(self) -> str:
+        """この発言のボイスクローンを合成したマシン名"""
+        own = CURRENT_CLONE_ENGINE.get()
+        if own and own.get("label"):
+            return own["label"]
+        return getattr(getattr(self, "voice_clone_client", None), "last_worker_label", "VoiceClone")
+
     def _get_worker_label_for_provider(self, provider: str) -> str:
         """プロバイダーごとの直近処理ワーカー名を取得 (並列タスクローカル値を最優先)"""
+        if provider == CLONE_PROVIDER:
+            return self._clone_worker_label()
         ctx_map = _CTX_WORKER_LABELS.get()
         if ctx_map and provider in ctx_map and ctx_map[provider]:
             return ctx_map[provider]
@@ -738,7 +776,6 @@ class TTSManager:
             "azure": self.azure_client,
             "google": self.google_client,
             "openjtalk": self.openjtalk_client,
-            CLONE_PROVIDER: getattr(self, "voice_clone_client", None),
         }
         client = client_map.get(provider)
         if client:
@@ -1474,6 +1511,8 @@ class TTSManager:
             vc_client = getattr(self, "voice_clone_client", None)
             if vc_client is not None and vc_client.is_available() and self.db is not None:
                 t_vc_start = time.time()
+                if CURRENT_CLONE_ENGINE.get() is None:
+                    CURRENT_CLONE_ENGINE.set({})
                 try:
                     data_dir = getattr(self.config, "data_dir", str(Path(self.config.db_path).parent))
                     effective_owner = clone_grant.owner_id if clone_grant is not None else user_id
@@ -1491,7 +1530,7 @@ class TTSManager:
                     if wav_bytes and _is_valid_wav(wav_bytes):
                         dur_ms = (time.time() - t_vc_start) * 1000.0
                         cur_ctx = dict(_CTX_WORKER_LABELS.get() or {})
-                        cur_ctx[CLONE_PROVIDER] = getattr(vc_client, "last_worker_label", "VoiceClone")
+                        cur_ctx[CLONE_PROVIDER] = self._clone_worker_label()
                         _CTX_WORKER_LABELS.set(cur_ctx)
                         self._store_chunk_meta(
                             text=text,
@@ -2337,6 +2376,7 @@ class TTSManager:
         """
         clone_grant: Optional[CloneGrant] = None
         if is_clone_speaker_id(speaker_id):
+            CURRENT_CLONE_ENGINE.set({})
             if self.db is not None:
                 clone_grant = await authorize_clone_use(
                     self.db,
@@ -2445,7 +2485,7 @@ class TTSManager:
             combined_wav = self.concatenate_wavs([prefix_wav, body_wav], pause_durations_ms=[120])
             used_fb = (used_prov != CLONE_PROVIDER)
             self.last_synthesis_meta = {
-                "worker": getattr(getattr(self, "voice_clone_client", None), "last_worker_label", "VoiceClone (共有)"),
+                "worker": self._get_worker_label_for_provider(used_prov),
                 "is_cached": False,
                 "is_fallback": used_fb,
                 "provider": used_prov,
@@ -2841,7 +2881,8 @@ class TTSManager:
             return cached_file
         try:
             with background_synthesis():
-                res_path = await self.get_audio_path(
+                res_path, meta = await get_audio_with_meta(
+                    self,
                     user_id=self.PREVIEW_USER_ID,
                     speaker_id=speaker_id,
                     pitch=self.PREVIEW_PITCH,
@@ -2849,7 +2890,6 @@ class TTSManager:
                     text=self.PREVIEW_SAMPLE_TEXT,
                     speculative_timeout=999.0
                 )
-            meta = getattr(self, "last_synthesis_meta", {})
             req_prov = getattr(voice_cfg, "provider", "")
             if meta.get("is_fallback") or (req_prov and meta.get("provider") and meta.get("provider") != req_prov):
                 logger.warning(
@@ -2924,7 +2964,8 @@ class TTSManager:
                             fail_cnt += 1
                             continue
 
-                await self.get_audio_path(
+                _path, meta = await get_audio_with_meta(
+                    self,
                     user_id=self.PREVIEW_USER_ID,
                     speaker_id=spk_id,
                     pitch=self.PREVIEW_PITCH,
@@ -2932,7 +2973,6 @@ class TTSManager:
                     text=self.PREVIEW_SAMPLE_TEXT,
                     speculative_timeout=999.0
                 )
-                meta = getattr(self, "last_synthesis_meta", {}) or {}
                 if meta.get("is_fallback") or (meta.get("provider") and meta.get("provider") != prov):
                     logger.warning(f"Preview generation for {spk_id} ({prov}) fell back to {meta.get('provider')}. Counting as failed.")
                     fail_cnt += 1

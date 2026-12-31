@@ -5,16 +5,18 @@ import re
 import sys
 import json
 import time
+import wave
 import logging
-from dataclasses import dataclass, asdict
-from typing import Optional, Callable, Dict, List, Set, Any, Tuple, Sequence
+from pathlib import Path
+from dataclasses import asdict, dataclass, fields
+from typing import Any, Callable, ClassVar, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 import discord
 from discord.ext import commands
 
 from src.config import AppConfig
 from src.database import Database
 from src.cache_manager import CacheManager
-from src.tts.manager import TTSManager
+from src.tts.manager import TTSManager, get_audio_with_meta
 from src.tts.base import NothingToSpeakError
 from src.utils.skip_words import is_skip_word
 from src.utils.text_cleaner import TextCleaner
@@ -28,8 +30,8 @@ from src.utils.gemini_tutor import GeminiTutorClient
 from src.utils.avatar_manager import cache_member_info_and_avatar
 from src.utils.alert_service import alert_service, CATEGORY_BOT, SEVERITY_ERROR
 from src.utils.custom_voice import delete_guild_custom_voices
-from src.utils.voice_clone_crypto import VoiceCloneCrypto, is_clone_speaker_id
-from src.utils.voice_clone_policy import authorize_clone_use
+from src.utils.voice_clone_crypto import CLONE_PROVIDER, VoiceCloneCrypto, is_clone_speaker_id
+from src.utils.voice_clone_policy import CloneGrant, authorize_clone_use
 from src.utils.voice_clone_storage import purge_user_voice_clone_all
 from src.stt.voice_clone_collector import VoiceCloneCollector
 from src.tts.emotion import CURRENT_MOOD, resolve_mood
@@ -299,27 +301,74 @@ class QueueItem:
     laugh_level: int = 0
     laugh_has_w: bool = False
     clone_raw_text: str = ""  # テンション自動判定用の投稿原文 (整形で「！」や絵文字が失われるため)
+    # ボイスクローンの合成結果 (レイテンシ計測用。永続化対象外)
+    clone_meta: Optional[Dict[str, Any]] = None
+    clone_synth_ms: float = 0.0
+    clone_speaker_name: str = ""
+    clone_failed: bool = False  # 合成に失敗し、既定の話者で読み上げるか
+
+    _TRANSIENT_KEYS: ClassVar[FrozenSet[str]] = frozenset({
+        "synth_task",
+        "chunks",
+        "pre_synthesized_audio_path",
+        "clone_profile_epoch",
+        "clone_share_epoch",
+        "clone_meta",
+        "clone_synth_ms",
+        "clone_speaker_name",
+        "clone_failed",
+    })
 
     def to_dict(self) -> Dict[str, Any]:
         d = asdict(self)
-        d.pop("synth_task", None)
-        d.pop("chunks", None)
-        d.pop("pre_synthesized_audio_path", None)
-        d.pop("clone_profile_epoch", None)
-        d.pop("clone_share_epoch", None)
+        for key in self._TRANSIENT_KEYS:
+            d.pop(key, None)
         return d
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "QueueItem":
-        valid_keys = set(cls.__annotations__.keys()) - {
-            "synth_task",
-            "chunks",
-            "pre_synthesized_audio_path",
-            "clone_profile_epoch",
-            "clone_share_epoch",
-        }
+        valid_keys = {f.name for f in fields(cls)} - cls._TRANSIENT_KEYS
         filtered = {k: v for k, v in data.items() if k in valid_keys}
         return cls(**filtered)
+
+
+def _expected_provider(item: QueueItem, voice_cfg: Any) -> Optional[str]:
+    """本来使うはずだった音声プロバイダー"""
+    if item.clone_failed or is_clone_speaker_id(item.speaker_id):
+        return CLONE_PROVIDER
+    return getattr(voice_cfg, "provider", None)
+
+
+def _clone_latency_fields(item: QueueItem, meta: Dict[str, Any], t_turn: float, t_ready: float) -> Dict[str, Any]:
+    """合成済みのボイスクローンを再生したときの、合成時間・音声の長さ・合成待ちの内訳"""
+    try:
+        with wave.open(str(item.pre_synthesized_audio_path), "rb") as wf:
+            duration_ms = round(wf.getnframes() * 1000.0 / wf.getframerate(), 1)
+    except Exception:
+        duration_ms = 0.0
+    cached = bool(meta.get("is_cached"))
+    synth_ms = 0.0 if cached else round(item.clone_synth_ms, 1)
+    waited_ms = min(synth_ms, max(0.0, (t_ready - t_turn) * 1000.0))
+    return {
+        "chunks": [{
+            "chunk_index": 0,
+            "text": item.text,
+            "char_count": len(item.text),
+            "role": "body",
+            "provider": meta.get("provider", CLONE_PROVIDER),
+            "worker": meta.get("worker", "VoiceClone"),
+            "is_cached": cached,
+            "is_fallback": bool(meta.get("is_fallback")),
+            "synth_ms": synth_ms,
+            "synthesis_ms": synth_ms,
+            "duration_ms": duration_ms,
+        }],
+        "total_audio_duration_ms": duration_ms,
+        "initial_synth_ms": round(waited_ms, 1),
+        # 前の人の読み上げ中に済んだ合成の割合
+        "masking_ratio": round((1.0 - waited_ms / synth_ms) * 100.0, 1) if synth_ms > 0 else 100.0,
+    }
+
 
 CONSERVATIVE_PLAY_SEC_PER_CHAR = 0.12  # 未投入パーツの再生長見積り (Azure 実測下限。COEIROINK は 0.14〜0.21)
 MIN_LOCAL_TRY_SEC = 0.3                # 投機締切の下限 (合成開始からの最低試行時間)
@@ -506,6 +555,8 @@ class GuildVCState:
         self.pending_clone_tasks: Set[asyncio.Task] = set()
         # 本人がキャンセルした時刻。これ以前に受信した投稿は、翻訳や合成の途中でも読み上げない
         self.cancelled_at: Dict[int, float] = {}
+        # 直前の読み上げが終わった時刻。前の人を待った時間と、合成を待った時間を分けるために使う
+        self.last_finished_at: float = 0.0
 
     def is_cancelled(self, item: QueueItem) -> bool:
         return 0 < item.received_at <= self.cancelled_at.get(item.user_id, 0.0)
@@ -1614,7 +1665,8 @@ class VCHandlerCog(commands.Cog):
     async def _prefetch_audio(self, item: QueueItem):
         """メッセージがキューに入った瞬間にバックグラウンドでTTS合成を開始し、推論時間を再生と並行して隠蔽 (フォールバック用)"""
         t_start = time.time()
-        audio_path = await self.tts_manager.get_audio_path(
+        audio_path, meta = await get_audio_with_meta(
+            self.tts_manager,
             user_id=item.user_id,
             speaker_id=item.speaker_id,
             pitch=item.pitch,
@@ -1625,7 +1677,6 @@ class VCHandlerCog(commands.Cog):
             guild_id=item.guild_id,
         )
         t_end = time.time()
-        meta = getattr(self.tts_manager, "last_synthesis_meta", {}) or {}
         return audio_path, t_start, t_end, meta
 
     def _notify_user_speech(self) -> None:
@@ -1726,13 +1777,14 @@ class VCHandlerCog(commands.Cog):
                                     f"(guild={guild.id}, user={item.user_id}, epoch={item.clone_profile_epoch}, share_epoch={item.clone_share_epoch})"
                                 )
                                 continue
-                            t_synth_start = time.time()
                             audio_path = item.pre_synthesized_audio_path
-                            t_synth_end = t_synth_start
-                            meta = {"worker": "VoiceClone", "is_cached": False, "is_fallback": False, "provider": "voice_clone"}
+                            t_synth_end = t_dequeued
+                            t_synth_start = t_synth_end - item.clone_synth_ms / 1000.0
+                            meta = item.clone_meta or {"worker": "VoiceClone", "provider": CLONE_PROVIDER}
                         else:
                             t_synth_start = time.time()
-                            audio_path = await self.tts_manager.get_audio_path(
+                            audio_path, meta = await get_audio_with_meta(
+                                self.tts_manager,
                                 user_id=item.user_id,
                                 speaker_id=item.speaker_id,
                                 pitch=item.pitch,
@@ -1743,7 +1795,6 @@ class VCHandlerCog(commands.Cog):
                                 guild_id=guild.id,
                             )
                             t_synth_end = time.time()
-                            meta = getattr(self.tts_manager, "last_synthesis_meta", {}) or {}
 
                         if state.is_cancelled(item):
                             continue
@@ -1768,10 +1819,16 @@ class VCHandlerCog(commands.Cog):
 
                         # レイテンシ計測ログの記録
                         try:
-                            if not meta:
-                                meta = getattr(self.tts_manager, "last_synthesis_meta", {}) or {}
                             voice_cfg = self.config.voices.get(item.speaker_id)
-                            spk_name = voice_cfg.name if voice_cfg else item.speaker_id
+                            spk_name = voice_cfg.name if voice_cfg else (item.clone_speaker_name or item.speaker_id)
+                            clone_timing: Dict[str, Any] = {}
+                            # この発言の番が来た時刻。クローンは合成後にキューへ入るため、合成待ちを順番待ちに含めない
+                            t_turn = t_dequeued
+                            if item.pre_synthesized_audio_path and is_clone_speaker_id(item.speaker_id):
+                                t_turn = min(t_dequeued, max(item.queued_at or t_dequeued, state.last_finished_at))
+                                clone_timing = await asyncio.to_thread(
+                                    _clone_latency_fields, item, meta, t_turn, t_dequeued
+                                )
                             t_recv = getattr(item, "received_at", t_dequeued)
                             latency_tracker.record(
                                 user_name=item.user_name,
@@ -1782,21 +1839,23 @@ class VCHandlerCog(commands.Cog):
                                 t_discord_created=getattr(item, "discord_created_at", 0.0),
                                 t_received=t_recv,
                                 t_queued=getattr(item, "queued_at", 0.0),
-                                t_dequeued=t_dequeued,
+                                t_dequeued=t_turn,
                                 t_synth_start=t_synth_start,
                                 t_synth_end=t_synth_end,
                                 t_play_start=t_play_start,
                                 is_cached=meta.get("is_cached", False),
-                                is_fallback=meta.get("is_fallback", False),
-                                turn_ttfs_ms=max(0.0, (t_play_start - t_dequeued) * 1000.0),
+                                is_fallback=meta.get("is_fallback", False) or item.clone_failed,
+                                turn_ttfs_ms=max(0.0, (t_play_start - t_turn) * 1000.0),
                                 e2e_ttfs_ms=max(0.0, (t_play_start - t_recv) * 1000.0),
                                 incident_context={
                                     "guild_id": guild.id,
                                     "guild_name": guild.name,
                                     "speaker_id": item.speaker_id,
-                                    "expected_provider": getattr(voice_cfg, "provider", None),
+                                    "expected_provider": _expected_provider(item, voice_cfg),
+                                    "clone_failed_ms": item.clone_synth_ms if item.clone_failed else 0.0,
                                     "full_text": item.text,
                                 },
+                                **clone_timing,
                             )
                         except Exception as lat_err:
                             logger.warning(f"Failed to record fallback playback latency: {lat_err}")
@@ -1812,6 +1871,7 @@ class VCHandlerCog(commands.Cog):
                 finally:
                     state.is_playing = False
                     state.current_item = None
+                    state.last_finished_at = time.time()
                     state.queue.task_done()
                     self._notify_user_speech_done()
 
@@ -2490,7 +2550,7 @@ class VCHandlerCog(commands.Cog):
 
                 # 全チャンクがキャッシュヒットしていた時のみ全体キャッシュ判定とする (名前のキャッシュで本文推論が隠蔽されないよう防止)
                 is_all_cached = all(c.get("is_cached", False) for c in chunks_meta) if chunks_meta else False
-                has_any_fallback = any(c.get("is_fallback", False) for c in chunks_meta) if chunks_meta else False
+                has_any_fallback = item.clone_failed or any(c.get("is_fallback", False) for c in chunks_meta)
 
                 t_recv = getattr(item, "received_at", t_dequeued)
                 turn_ttfs = max(0.0, (t_play_start - t_dequeued) * 1000.0)
@@ -2536,7 +2596,8 @@ class VCHandlerCog(commands.Cog):
                         "guild_id": guild.id,
                         "guild_name": guild.name,
                         "speaker_id": item.speaker_id,
-                        "expected_provider": getattr(voice_cfg, "provider", None),
+                        "expected_provider": _expected_provider(item, voice_cfg),
+                        "clone_failed_ms": item.clone_synth_ms if item.clone_failed else 0.0,
                         "full_text": item.text,
                     },
                 )
@@ -4063,6 +4124,19 @@ class VCHandlerCog(commands.Cog):
 
     # --- ボイスクローン退出・キック時即時削除リスナー ---
 
+    async def _clone_speaker_name(self, guild: discord.Guild, grant: CloneGrant) -> str:
+        """レイテンシモニターに表示する、マイボイス・共有ボイス・カスタム音声の名前"""
+        try:
+            if grant.is_custom:
+                return str((await self.db.get_custom_voice(grant.owner_id) or {}).get("name") or "カスタム音声")
+            if grant.is_owner:
+                return "マイボイス"
+            owner = guild.get_member(grant.owner_id)
+            return f"{owner.display_name}さんの声" if owner else "共有マイボイス"
+        except Exception as e:
+            logger.debug(f"[VoiceClone] Speaker name lookup failed: {e}")
+            return "ボイスクローン"
+
     async def _dispatch_voice_clone_item(
         self,
         guild: discord.Guild,
@@ -4113,12 +4187,22 @@ class VCHandlerCog(commands.Cog):
                     name=f"vc_shared_notice_{guild.id}",
                 )
 
+        item.clone_speaker_name = await self._clone_speaker_name(guild, grant)
         guild_epoch = state.queue_epoch
         base_timeout = float(getattr(self.config, "voice_clone_timeout_seconds", 60.0) or 60.0)
         timeout_sec = (max(base_timeout, 120.0) if grant.cloud_inference_allowed else max(base_timeout, 60.0)) + 5.0
 
+        def _use_fallback_speaker() -> None:
+            item.speaker_id = fallback_spk
+            item.pre_synthesized_audio_path = None
+            item.clone_profile_epoch = None
+            item.clone_share_epoch = None
+            item.clone_failed = True
+            item.queued_at = time.time()  # 失敗した合成にかかった時間を順番待ちに含めない
+
         async def _synth_and_enqueue() -> None:
             cur_task = asyncio.current_task()
+            t_synth = time.time()
             if item.laugh_level > 0:
                 try:
                     # この合成タスク内だけで有効 (他の発言には影響しない)
@@ -4140,8 +4224,9 @@ class VCHandlerCog(commands.Cog):
             except Exception as e:
                 logger.warning(f"[VoiceClone] Tension setting skipped: {e}")
             try:
-                audio_path = await asyncio.wait_for(
-                    self.tts_manager.get_audio_path(
+                audio_path, meta = await asyncio.wait_for(
+                    get_audio_with_meta(
+                        self.tts_manager,
                         user_id=item.user_id,
                         speaker_id=item.speaker_id,
                         pitch=item.pitch,
@@ -4155,11 +4240,11 @@ class VCHandlerCog(commands.Cog):
                     ),
                     timeout=timeout_sec,
                 )
+                item.clone_synth_ms = (time.time() - t_synth) * 1000.0
                 # キュー世代変化 (/clear・切断) を検知したら投入せず破棄
                 if state.queue_epoch != guild_epoch:
                     logger.debug(f"[VoiceClone] Discarding stale clone item after queue clear/disconnect (guild={guild.id})")
                     return
-                meta = getattr(self.tts_manager, "last_synthesis_meta", {}) or {}
                 if not meta.get("is_fallback"):
                     # 3時点検証 #2: キュー投入直前に同意撤回・共有 OFF・epoch を再確認
                     still_grant = await authorize_clone_use(
@@ -4176,21 +4261,17 @@ class VCHandlerCog(commands.Cog):
                     item.pre_synthesized_audio_path = str(audio_path)
                     item.clone_profile_epoch = prof_epoch
                     item.clone_share_epoch = prof_share_epoch
+                    item.clone_meta = dict(meta)
                 else:
-                    item.speaker_id = fallback_spk
-                    item.pre_synthesized_audio_path = None
-                    item.clone_profile_epoch = None
-                    item.clone_share_epoch = None
+                    _use_fallback_speaker()
             except asyncio.CancelledError:
                 raise
             except (asyncio.TimeoutError, PermissionError, Exception) as err:
                 if state.queue_epoch != guild_epoch:
                     return
                 logger.warning(f"[VoiceClone] Async synth failed/timed out ({err}); falling back to '{fallback_spk}'.")
-                item.speaker_id = fallback_spk
-                item.pre_synthesized_audio_path = None
-                item.clone_profile_epoch = None
-                item.clone_share_epoch = None
+                item.clone_synth_ms = (time.time() - t_synth) * 1000.0
+                _use_fallback_speaker()
             finally:
                 if cur_task is not None:
                     state.pending_clone_tasks.discard(cur_task)

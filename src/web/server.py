@@ -56,7 +56,7 @@ from src.database import (
     CLUSTER_WORKER_TOKEN_PREFIX, STANDBY_HA_TOKEN_PREFIX
 )
 from src.cache_manager import CacheManager
-from src.tts.manager import TTSManager
+from src.tts.manager import TTSManager, get_audio_with_meta
 from src.tts.coeiroink_models import CoeiroinkModelManager
 from src.tts.mycoeiroink import MyCoeiroinkManager
 from src.version import BUILD_VERSION, BUILD_DATE, AGENT_VERSION, sync_agent_py_version
@@ -3572,7 +3572,8 @@ class WebServer(CustomVoiceApiMixin):
                 mood_token = CURRENT_MOOD.set(resolve_mood(await self.db.get_voice_clone_profile(preview_user_id), text))
             # プレビュー用音声の取得 (通常は共有ID=0、クローンは本人IDで厳格分離)
             with background_synthesis():
-                audio_path = await self.tts_manager.get_audio_path(
+                audio_path, meta = await get_audio_with_meta(
+                    self.tts_manager,
                     user_id=preview_user_id,
                     speaker_id=speaker_id,
                     pitch=str(pitch),
@@ -3582,7 +3583,6 @@ class WebServer(CustomVoiceApiMixin):
             with open(audio_path, "rb") as f:
                 content = f.read()
 
-            meta = getattr(self.tts_manager, "last_synthesis_meta", None) or {}
             return web.Response(
                 body=content,
                 content_type="audio/wav",
@@ -3908,7 +3908,14 @@ class WebServer(CustomVoiceApiMixin):
             "reason_counts": {},
             "recent_events": [],
         }
-        engine_configured = bool(str(getattr(self.config, "voice_clone_engine_url", "") or "").strip())
+        vc_client = getattr(getattr(self, "tts_manager", None), "voice_clone_client", None)
+        engine_count = vc_client.running_engine_count() if vc_client is not None else 0
+        engine_diag = {
+            "key": "engine",
+            "label": "推論エンジン",
+            "ok": engine_count > 0,
+            "detail": f"稼働中 {engine_count} 台" if engine_count > 0 else "稼働中のエンジンなし",
+        }
 
         if uid <= 0 or not enabled:
             return web.json_response(
@@ -3947,7 +3954,7 @@ class WebServer(CustomVoiceApiMixin):
                     },
                     "diagnostics": [
                         {"key": "crypto", "label": "サーバー暗号鍵", "ok": enabled, "detail": "有効" if enabled else "未設定"},
-                        {"key": "engine", "label": "推論エンジン", "ok": engine_configured, "detail": "設定済み" if engine_configured else "未設定"},
+                        engine_diag,
                     ],
                     "recent_events": [],
                 },
@@ -4001,15 +4008,15 @@ class WebServer(CustomVoiceApiMixin):
             next_action = "候補が揃いました。試聴して「マイボイスを有効化」を押すと利用できます。"
         elif status == "active":
             stage, stage_index = "active", 4
-            if engine_configured:
+            if engine_count > 0:
                 lamp, lamp_text = "green", "利用可能（継続収集中）" if auto_collect else "利用可能"
                 if auto_collect:
                     next_action = "運用中も高品質な発話を裏で継続収集し、自動結合候補を保持します。試聴してワンクリックで入れ替えできます。"
                 else:
                     next_action = "「★ このサーバーのデフォルト声に設定」から読み上げ声として使えます。"
             else:
-                lamp, lamp_text = "red", "推論エンジン未設定"
-                next_action = "管理者が推論エンジン URL を設定すると読み上げに利用できます。"
+                lamp, lamp_text = "red", "稼働中の推論エンジンなし"
+                next_action = "推論エンジンが動いていないため、既定の話者で読み上げます。管理者がエンジンを起動すると使えるようになります。"
         else:
             stage, stage_index = status, 0
             lamp, lamp_text = "gray", status
@@ -4026,7 +4033,7 @@ class WebServer(CustomVoiceApiMixin):
             {"key": "in_vc", "label": "Botと同じVC", "ok": agg["in_same_vc_with_bot"], "detail": "同席中" if agg["in_same_vc_with_bot"] else "未入室"},
             {"key": "receiving", "label": "音声受信", "ok": recent_pkt, "detail": "受信中" if recent_pkt else ("待機中" if agg["listening"] else "停止中")},
             {"key": "promotion", "label": "昇格条件", "ok": (sample_count >= PROMOTION_MIN_SAMPLES and total_dur >= PROMOTION_MIN_TOTAL_SEC and best_q >= PROMOTION_MIN_BEST_QUALITY), "detail": f"{sample_count}/{PROMOTION_MIN_SAMPLES}件・{total_dur:.1f}/{PROMOTION_MIN_TOTAL_SEC:.1f}秒・品質{best_q:.2f}"},
-            {"key": "engine", "label": "推論エンジン", "ok": engine_configured, "detail": "設定済み" if engine_configured else "未設定"},
+            engine_diag,
         ]
 
         return web.json_response(
@@ -4867,17 +4874,31 @@ class WebServer(CustomVoiceApiMixin):
         timeout_sec = float(getattr(self.config, "voice_clone_timeout_seconds", 60.0) or 60.0)
         secret_configured = bool(str(getattr(self.config, "voice_clone_engine_secret", "") or "").strip())
 
-        async def _check_engine_health() -> Dict[str, Any]:
-            if not engine_url:
-                return {"available": False, "status": "unconfigured"}
+        vc_client = getattr(getattr(self, "tts_manager", None), "voice_clone_client", None)
+        pool = vc_client.get_pool_status() if vc_client is not None else []
+
+        async def _check_engine_health(eng: Dict[str, Any]) -> Dict[str, Any]:
+            if not eng["running"]:
+                return {"available": False, "status": "stopped"}
+            if eng["kind"] == "modal":
+                return {"available": None, "status": "on_demand"}  # 確認するだけでも起動して料金がかかるため、問い合わせない
             try:
                 async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=3.0)) as sess:
-                    async with sess.get(f"{engine_url.rstrip('/')}/health") as hresp:
+                    async with sess.get(f"{eng['url']}/health", allow_redirects=False) as hresp:
                         if hresp.status == 200:
-                            return {"available": True, **(await hresp.json())}
+                            body = await hresp.json()
+                            return {
+                                "available": True,
+                                "status": "ok",
+                                **{k: body.get(k) for k in ("device", "model_loaded", "engine_model")},
+                            }
                         return {"available": False, "status": f"http_{hresp.status}"}
-            except Exception as e:
-                return {"available": False, "status": "unreachable", "error": str(e)[:120]}
+            except Exception:
+                return {"available": False, "status": "unreachable"}
+
+        async def _check_all_engines() -> None:
+            for eng, health in zip(pool, await asyncio.gather(*(_check_engine_health(e) for e in pool))):
+                eng["health"] = health
 
         async def _fetch_all_workers() -> List[Dict[str, Any]]:
             seen_ips: set = set()
@@ -4905,8 +4926,8 @@ class WebServer(CustomVoiceApiMixin):
                 return await self.db.list_voice_clone_reports(limit=50)
             return []
 
-        health, workers, stats, reports = await asyncio.gather(
-            _check_engine_health(),
+        _, workers, stats, reports = await asyncio.gather(
+            _check_all_engines(),
             _fetch_all_workers(),
             _fetch_stats(),
             _fetch_reports(),
@@ -4923,16 +4944,12 @@ class WebServer(CustomVoiceApiMixin):
                 "selector_url": selector_url,
                 "timeout_seconds": timeout_sec,
                 "secret_configured": secret_configured,
-                "health": health,
+                "url_unused": vc_client.is_manual_url_unused() if vc_client is not None else False,
             },
             "workers": workers,
             "stats": stats,
             "collector": self._aggregate_admin_vc_collectors(),
-            "pool": (
-                self.tts_manager.voice_clone_client.get_pool_status()
-                if (getattr(self, "tts_manager", None) and getattr(self.tts_manager, "voice_clone_client", None))
-                else []
-            ),
+            "pool": pool,
             "reports": reports,
             "min_agent_version": self._VC_MIN_AGENT_VERSION,
         }, headers={"Cache-Control": "no-store"})
@@ -4972,8 +4989,12 @@ class WebServer(CustomVoiceApiMixin):
         except Exception:
             return web.json_response({"error": "Invalid JSON body"}, status=400)
 
-        engine_url = str(data.get("engine_url") or "").strip().rstrip("/")
-        selector_url = str(data.get("selector_url") or "").strip().rstrip("/")
+        # 送られてこなかった項目は、いまの値のままにする
+        def _current(key: str) -> Any:
+            return getattr(self.config, f"voice_clone_{key}", "")
+
+        engine_url = str(data.get("engine_url", _current("engine_url")) or "").strip().rstrip("/")
+        selector_url = str(data.get("selector_url", _current("selector_url")) or "").strip().rstrip("/")
         for label, url_val in (("engine_url", engine_url), ("selector_url", selector_url)):
             if url_val:
                 parsed = urlparse(url_val)
@@ -4983,7 +5004,7 @@ class WebServer(CustomVoiceApiMixin):
                     return web.json_response({"error": f"Disallowed host in {label} (SSRF guard)"}, status=400)
 
         try:
-            timeout_sec = max(10.0, min(180.0, float(data.get("timeout_seconds", 60.0))))
+            timeout_sec = max(10.0, min(180.0, float(data.get("timeout_seconds", _current("timeout_seconds") or 60.0))))
         except (TypeError, ValueError):
             return web.json_response({"error": "Invalid timeout_seconds"}, status=400)
 
@@ -5105,26 +5126,11 @@ class WebServer(CustomVoiceApiMixin):
         except Exception as e:
             return web.json_response({"success": False, "error": f"Worker通信失敗: {e}"}, status=502)
 
-        auto_url = f"http://{ip}:{self._VC_ENGINE_PORT}"
-        cur_url = str(getattr(self.config, "voice_clone_engine_url", "") or "").strip().rstrip("/")
-        url_configured = False
-        url_switch_pending = False
-        if data.get("auto_configure_url", True):
-            if not cur_url or cur_url == auto_url:
-                await self.db.set_credential("voice_clone_engine_url", auto_url, is_secret=False)
-                self.config.voice_clone_engine_url = auto_url
-                url_configured = True
-            else:
-                url_switch_pending = True
-
+        # 起動したエンジンは Worker の定期連絡で自動的に登録されるため、接続先 URL の設定は不要
         return web.json_response({
             "success": True,
             "node_id": worker.get("node_id"),
             "ip": ip,
-            "engine_url": auto_url if url_configured else cur_url,
-            "target_engine_url": auto_url,
-            "url_configured": url_configured,
-            "url_switch_pending": url_switch_pending,
             "key_generated": key_generated,
             "vram_fraction": vram_fraction,
             "compute_mode": compute_mode,
@@ -6823,7 +6829,8 @@ class WebServer(CustomVoiceApiMixin):
                             audio_path, t_synth_start, t_synth_end, meta = await item.synth_task
                         else:
                             t_synth_start = time.time()
-                            audio_path = await self.tts_manager.get_audio_path(
+                            audio_path, meta = await get_audio_with_meta(
+                                self.tts_manager,
                                 user_id=item.user_id,
                                 speaker_id=item.speaker_id,
                                 pitch=item.pitch,
@@ -6832,7 +6839,6 @@ class WebServer(CustomVoiceApiMixin):
                                 author_prefix=item.author_prefix
                             )
                             t_synth_end = time.time()
-                            meta = getattr(self.tts_manager, "last_synthesis_meta", {}) or {}
 
                         duration = 1.8
                         if audio_path and os.path.exists(audio_path):
@@ -8536,7 +8542,9 @@ class WebServer(CustomVoiceApiMixin):
                         compute_mode=vc_compute_mode,
                         active=int(hb_vc.get("active") or 0),
                         waiting=int(hb_vc.get("waiting") or 0),
-                        label=f"VoiceClone ({node_id[:8]})",
+                        label=node_pool.format_machine_name(
+                            str(hb_worker.get("node_name") or node_id), hb_worker.get("specs") or {}
+                        ),
                         image_tag=str(hb_vc.get("image_tag") or ""),
                         image_digest=str(hb_vc.get("image_digest") or ""),
                     )

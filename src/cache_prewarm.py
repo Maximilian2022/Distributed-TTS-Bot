@@ -6,6 +6,7 @@ import logging
 from datetime import datetime, timezone, timedelta
 from typing import Optional, List, Dict, Any, Tuple
 from src.cache_manager import CacheManager
+from src.tts.manager import get_audio_with_meta
 from src.tts.node_pool import background_synthesis, pool_has_ready_node
 from src.utils.voice_clone_crypto import CLONE_PROVIDER, is_clone_speaker_id
 
@@ -353,7 +354,8 @@ class IntelligentPrewarmService:
                     try:
                         spk_name = self.get_speaker_display_name(spk)
                         logger.info(f"🌱 [Speculative Prewarm] Generating: '{phrase}' (speaker={spk_name} [{spk}], provider={prov})")
-                        await self.tts.get_audio_path(
+                        _path, meta = await get_audio_with_meta(
+                            self.tts,
                             user_id=0,
                             speaker_id=spk,
                             pitch="0",
@@ -363,7 +365,6 @@ class IntelligentPrewarmService:
                         )
 
                         # フォールバック発生チェック (本来のローカル話者でなくEdge-TTS等に化けた場合はスキップ扱い)
-                        meta = getattr(self.tts, "last_synthesis_meta", {})
                         if meta.get("is_fallback") or (meta.get("provider") and meta.get("provider") != prov):
                             logger.warning(
                                 f"⚠️ [Speculative Prewarm] Fallback detected for '{phrase}' "

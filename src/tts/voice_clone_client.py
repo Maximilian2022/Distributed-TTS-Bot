@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextvars
 import hashlib
 import logging
 import re
@@ -51,6 +52,12 @@ _RE_TAG_BRACKETS = re.compile(r"[\[\]<>]")
 _LAUGH_MARK = "\ue100"  # 笑い声の位置を示す内部用の私用領域文字
 _ENGINE_MAX_TEXT_LEN = 300
 _ENGINE_MODEL_TTL_SEC = 300.0
+_MANUAL_NODE_ID = "manual_default"
+
+# 発言ごとに、合成を担当したマシン名を受け取る辞書 (同時に進むほかの発言と混ざらないようにする)
+CURRENT_CLONE_ENGINE: contextvars.ContextVar[Optional[Dict[str, str]]] = contextvars.ContextVar(
+    "voice_clone_engine", default=None
+)
 
 
 def _strip_trailing_laugh_w(text: str) -> str:
@@ -248,7 +255,7 @@ class VoiceCloneEngine:
 
     def is_stale(self) -> bool:
         """定期連絡で登録された Worker からの連絡が途絶えているか。"""
-        if self.kind == "modal" or self.node_id == "manual_default" or self.last_heartbeat <= 0:
+        if self.kind == "modal" or self.node_id == _MANUAL_NODE_ID or self.last_heartbeat <= 0:
             return False
         return time.time() - self.last_heartbeat > _HEARTBEAT_STALE_SEC
 
@@ -308,8 +315,11 @@ class VoiceCloneEngine:
             "active": self.active + min(1, self.pending),
             "waiting": self.waiting + max(0, self.pending - 1),
             "ewma_ms": round(self.ewma_ms, 1),
+            "measured": self.last_sample_at > 0,
             "fail_count": self.fail_count,
             "in_backoff": now < self.backoff_until,
+            "stale": self.is_stale(),
+            "manual": self.node_id == _MANUAL_NODE_ID,
             "image_tag": self.image_tag,
             "image_digest": self.image_digest,
             "gpu_type": self.gpu_type if self.kind == "modal" else "",
@@ -425,6 +435,13 @@ class VoiceCloneEnginePool:
     def unregister_modal_engine(self, worker_id: str) -> None:
         self._engines.pop(f"modal_vc_{str(worker_id or '').strip()}", None)
 
+    def is_manual_redundant(self) -> bool:
+        """URL 欄のエンジンが、定期連絡で自動登録された Worker と同じものか (その場合は自動登録側だけを使う)。"""
+        manual = self._engines.get(_MANUAL_NODE_ID)
+        return manual is not None and any(
+            e.url == manual.url and e.kind != "modal" for e in self._engines.values() if e is not manual
+        )
+
     def pick_candidates(
         self,
         norm_text_len: int,
@@ -434,22 +451,18 @@ class VoiceCloneEnginePool:
     ) -> List[VoiceCloneEngine]:
         now = time.monotonic()
         if not pool_enabled:
-            manual = self._engines.get("manual_default")
+            manual = self._engines.get(_MANUAL_NODE_ID)
             return [manual] if (manual and manual.url and manual.secret) else []
 
-        real_lan_urls = {
-            e.url
-            for e in self._engines.values()
-            if e.node_id != "manual_default" and e.kind in ("lan_gpu", "lan_cpu") and e.url
-        }
+        manual_redundant = self.is_manual_redundant()
         lan_gpus = [
             e
             for e in self._engines.values()
             if e.kind == "lan_gpu"
             and e.is_selectable(now)
-            and not (e.node_id == "manual_default" and e.url in real_lan_urls)
+            and not (e.node_id == _MANUAL_NODE_ID and manual_redundant)
         ]
-        lan_gpus.sort(key=lambda e: (1 if e.node_id == "manual_default" else 0, e.expected_ms(), e.node_id))
+        lan_gpus.sort(key=lambda e: (1 if e.node_id == _MANUAL_NODE_ID else 0, e.expected_ms(), e.node_id))
 
         candidates: List[VoiceCloneEngine] = list(lan_gpus)
         if allow_cloud:
@@ -485,16 +498,16 @@ class VoiceCloneClient:
         secret = self.engine_secret
         if url and secret:
             self.pool.sync_lan_engine(
-                node_id="manual_default",
+                node_id=_MANUAL_NODE_ID,
                 url=url,
                 secret=secret,
                 running=True,
                 healthy=True,
                 compute_mode="gpu",
-                label="VoiceClone (Primary)",
+                label="手動で設定したエンジン",
             )
         else:
-            self.pool.unregister_engine("manual_default")
+            self.pool.unregister_engine(_MANUAL_NODE_ID)
 
     @property
     def engine_url(self) -> str:
@@ -537,8 +550,21 @@ class VoiceCloneClient:
         self.pool.unregister_modal_engine(worker_id)
 
     def get_pool_status(self) -> List[Dict[str, Any]]:
+        """実際に使うエンジンの一覧。"""
         self._sync_manual_default()
-        return self.pool.get_status()
+        if not bool(getattr(self.config, "voice_clone_pool_enabled", True)):
+            return [e for e in self.pool.get_status() if e["manual"]]
+        hide_manual = self.pool.is_manual_redundant()
+        return [e for e in self.pool.get_status() if not (hide_manual and e["manual"])]
+
+    def running_engine_count(self) -> int:
+        """稼働中のエンジンの台数。停止中のものと、連絡が途絶えたものは数えない。"""
+        return sum(1 for e in self.get_pool_status() if e["running"] and not e["stale"])
+
+    def is_manual_url_unused(self) -> bool:
+        """URL 欄に値があっても、自動登録された Worker と同じため使われていないか。"""
+        self._sync_manual_default()
+        return bool(getattr(self.config, "voice_clone_pool_enabled", True)) and self.pool.is_manual_redundant()
 
     def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -703,8 +729,11 @@ class VoiceCloneClient:
             # 笑い声を加えた参照音声は Irodori だけに使う (Chatterbox では声質が崩れるため)
             return laugh_payload if laugh_ref and await self._is_irodori(eng) else payload
 
-        wav_bytes, eng, wm_tag = await self._synthesize_on_best(candidates, _payload_for)
-        self.last_worker_label = f"{eng.label} ({wm_tag})" if wm_tag else eng.label
+        wav_bytes, eng, _wm_tag = await self._synthesize_on_best(candidates, _payload_for)
+        self.last_worker_label = eng.label
+        own = CURRENT_CLONE_ENGINE.get()
+        if own is not None:
+            own["label"] = eng.label
 
         ok, reason = validate_wav_bytes(wav_bytes)
         if not ok:

@@ -395,6 +395,45 @@ def pool_has_ready_node(
     return False
 
 
+def format_machine_name(host: str, specs: Dict[str, Any]) -> str:
+    """画面表示用のマシン名（簡潔なホスト名とGPU/CPU情報）"""
+    clean = host
+    for prefix in ("worker_", "worker-"):
+        if clean.lower().startswith(prefix):
+            clean = clean[len(prefix):]
+    for suffix in ("_voicevox", "_sharevox", "_coeiroink"):
+        if clean.lower().endswith(suffix):
+            clean = clean[:-len(suffix)]
+    # specs にホスト名が明示されている場合は最優先 (HOST_HOSTNAME 連携)
+    explicit_host = specs.get("host_hostname") or specs.get("hostname") or specs.get("machine_name")
+    if explicit_host:
+        clean = str(explicit_host).strip()
+
+    if clean == "local_master":
+        return "Master (CPU)"
+
+    # コンテナID (12文字Hex) の場合は specs または GPU / OS 名から動的解決
+    if _HEX12_RE.match(clean):
+        if explicit_host:
+            clean = explicit_host
+        else:
+            gpu_name = str(specs.get("gpu_name", "")).strip()
+            os_name = str(specs.get("os", "")).strip()
+            if gpu_name:
+                clean_gpu = gpu_name.replace("NVIDIA GeForce ", "").replace("NVIDIA ", "")
+                clean = f"Worker ({clean_gpu})"
+            elif os_name:
+                clean = f"Worker ({os_name})"
+            else:
+                clean = f"Worker ({clean[:6]})"
+
+    if specs.get("gpu"):
+        gpu_name = specs.get("gpu_name", "GPU")
+        gpu_name = gpu_name.replace("NVIDIA GeForce ", "").replace("NVIDIA ", "")
+        return f"{clean} ({gpu_name})"
+    return f"{clean} (CPU)"
+
+
 class TTSNode:
     """単一の TTS エンジンノード（コンピュートワーカー）を管理"""
 
@@ -509,42 +548,7 @@ class TTSNode:
     @property
     def machine_name(self) -> str:
         """マシン名（簡潔なホスト名とGPU/CPU情報）"""
-        host = self.hostname or self.id
-        clean = host
-        for prefix in ("worker_", "worker-"):
-            if clean.lower().startswith(prefix):
-                clean = clean[len(prefix):]
-        for suffix in ("_voicevox", "_sharevox", "_coeiroink"):
-            if clean.lower().endswith(suffix):
-                clean = clean[:-len(suffix)]
-        # specs にホスト名が明示されている場合は最優先 (HOST_HOSTNAME 連携)
-        explicit_host = self.specs.get("host_hostname") or self.specs.get("hostname") or self.specs.get("machine_name")
-        if explicit_host:
-            clean = str(explicit_host).strip()
-
-        if clean == "local_master":
-            return "Master (CPU)"
-
-        # コンテナID (12文字Hex) の場合は specs または GPU / OS 名から動的解決
-        if _HEX12_RE.match(clean):
-            if explicit_host:
-                clean = explicit_host
-            else:
-                gpu_name = str(self.specs.get("gpu_name", "")).strip()
-                os_name = str(self.specs.get("os", "")).strip()
-                if gpu_name:
-                    clean_gpu = gpu_name.replace("NVIDIA GeForce ", "").replace("NVIDIA ", "")
-                    clean = f"Worker ({clean_gpu})"
-                elif os_name:
-                    clean = f"Worker ({os_name})"
-                else:
-                    clean = f"Worker ({clean[:6]})"
-
-        if self.specs.get("gpu"):
-            gpu_name = self.specs.get("gpu_name", "GPU")
-            gpu_name = gpu_name.replace("NVIDIA GeForce ", "").replace("NVIDIA ", "")
-            return f"{clean} ({gpu_name})"
-        return f"{clean} (CPU)"
+        return format_machine_name(self.hostname or self.id, self.specs)
 
     @property
     def engine_name(self) -> str:

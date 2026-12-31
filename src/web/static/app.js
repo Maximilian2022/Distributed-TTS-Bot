@@ -5324,6 +5324,7 @@ function formatSmartWorker(rawLabel, provider) {
     const parts = str.split(" / ");
     return { machine: parts[0].trim(), engine: parts[1].trim() };
   }
+  if (provider === "voice_clone") return { machine: str, engine: "VOICE_CLONE" };
   let machine = str || "Primary Node";
   if (str.includes("127.0.0.1") || str.toLowerCase().includes("master") || str.toLowerCase().includes("local")) {
     machine = "Primary Node";
@@ -8620,6 +8621,7 @@ async function loadLatencyIncidents() {
         let bg = "rgba(255,255,255,0.06)";
         let color = "var(--text-light)";
         if (c === "SPECULATIVE_FALLBACK") { label = "⚡ 投機フォールバック (ローカル遅延)"; color = "#50e6ff"; bg = "rgba(0,176,244,0.15)"; }
+        else if (c === "VOICE_CLONE_FAILED") { label = "🎙️ ボイスクローンの合成失敗"; color = "#e67e22"; bg = "rgba(230,126,34,0.15)"; }
         else if (c === "QUEUE_CONGESTION") { label = "⏳ 連投順番待ち (正常)"; color = "var(--text-muted)"; }
         else if (c === "TEXT_SPLIT_OVERHEAD") { label = "📖 形態素・文分割遅延"; color = "#e67e22"; bg = "rgba(230,126,34,0.15)"; }
         else if (c.startsWith("CLOUD_API_LATENCY_CHUNK_")) { label = `☁️ クラウドAPI遅延 (#${c.split('_').pop()})`; color = "#3498db"; bg = "rgba(52,152,219,0.15)"; }
@@ -12509,6 +12511,31 @@ if (document.readyState === "loading") {
     }
   }
 
+  function vcEngineState(p) {
+    const h = p.health || {};
+    if (!p.running) return { text: "停止中", bg: "rgba(149,165,166,0.22)", color: "#95a5a6" };
+    if (p.budget_paused) return { text: "予算上限で停止中", bg: "rgba(241,196,15,0.18)", color: "#f1c40f" };
+    if (p.kind === "modal") return { text: "使うときに起動", bg: "rgba(52,152,219,0.20)", color: "#5dade2" };
+    if (p.stale) return { text: "Worker から連絡なし", bg: "rgba(231,76,60,0.2)", color: "#e74c3c" };
+    if (!h.available) return { text: "応答なし", bg: "rgba(231,76,60,0.2)", color: "#e74c3c" };
+    if (p.in_backoff) return { text: "失敗のため休止中", bg: "rgba(241,196,15,0.18)", color: "#f1c40f" };
+    if (h.model_loaded === false) return { text: "稼働中（モデル未読み込み）", bg: "rgba(241,196,15,0.18)", color: "#f1c40f" };
+    return { text: "稼働中", bg: "rgba(46,204,113,0.18)", color: "#2ecc71" };
+  }
+
+  function vcEngineDetails(p) {
+    const h = p.health || {};
+    const models = { irodori: "Irodori-TTS", chatterbox: "Chatterbox" };
+    const kinds = { lan_gpu: "GPU", lan_cpu: "CPU（40 文字以内）", modal: "Modal " + String(p.gpu_type || "") };
+    const parts = [kinds[p.kind] || String(p.kind)];
+    if (!p.running) return parts;
+    if (h.engine_model) parts.push(models[h.engine_model] || String(h.engine_model));
+    if (p.measured) parts.push("合成 平均 " + (Number(p.ewma_ms || 0) / 1000).toFixed(2) + " 秒");
+    parts.push("処理中 " + String(p.active || 0) + " 件" + (p.waiting ? "・待ち " + String(p.waiting) + " 件" : ""));
+    if (p.image_tag) parts.push(String(p.image_tag).split(":").pop());
+    return parts;
+  }
+
   function renderAdminPoolStatus(pool) {
     const box = document.getElementById("vc-admin-pool-status");
     if (!box) return;
@@ -12530,7 +12557,7 @@ if (document.readyState === "loading") {
     head.style.gap = "8px";
     const t = document.createElement("span");
     t.style.fontWeight = "600";
-    t.textContent = "🌐 分散推論プール（登録エンジン " + String((pool || []).length) + " 台）";
+    t.textContent = "登録中のエンジン（" + String((pool || []).length) + " 台）";
     head.appendChild(t);
     head.appendChild(makeBtn("🚨 全共有を緊急停止", "btn btn-danger btn-sm", async () => {
       const r = await fetch("/api/admin/voice_clone/emergency_stop_sharing", { method: "POST", credentials: "same-origin" });
@@ -12545,19 +12572,25 @@ if (document.readyState === "loading") {
       const empty = document.createElement("div");
       empty.style.fontSize = "11px";
       empty.style.color = "var(--text-muted)";
-      empty.textContent = "プールに登録済みの推論エンジンはまだありません。";
+      empty.textContent = "登録中のエンジンはありません。② の「デプロイ」で起動すると、自動で登録されます。";
       wrap.appendChild(empty);
     } else {
       pool.forEach((p) => {
+        const st = vcEngineState(p);
         const line = document.createElement("div");
-        line.style.fontSize = "11px";
-        line.style.color = p.healthy ? "#7ef2ad" : "var(--text-muted)";
-        line.textContent =
-          "[" + String(p.kind) + "] " + String(p.label || p.node_id) +
-          " | " + (p.running ? "稼働中" : "停止") +
-          " | active=" + String(p.active || 0) +
-          " | EWMA=" + String(Math.round(p.ewma_ms || 0)) + "ms" +
-          (p.image_tag ? " | " + String(p.image_tag) : "");
+        line.style.display = "flex";
+        line.style.flexWrap = "wrap";
+        line.style.alignItems = "center";
+        line.style.gap = "4px 10px";
+        line.appendChild(makeBadge(st.text, st.bg, st.color));
+        const name = document.createElement("strong");
+        name.textContent = String(p.label || p.node_id);
+        line.appendChild(name);
+        const meta = document.createElement("span");
+        meta.style.fontSize = "11px";
+        meta.style.color = "var(--text-muted)";
+        meta.textContent = vcEngineDetails(p).join(" ・ ");
+        line.appendChild(meta);
         wrap.appendChild(line);
       });
     }
@@ -13132,7 +13165,6 @@ if (document.readyState === "loading") {
     const statsGrid = document.getElementById("vc-admin-stats-grid");
     const workersList = document.getElementById("vc-admin-workers-list");
     const logBox = document.getElementById("vc-admin-deploy-log-box");
-    const healthLine = document.getElementById("vc-admin-health-line");
     const urlInput = document.getElementById("vc-admin-engine-url-input");
     const toInput = document.getElementById("vc-admin-timeout-input");
     const selInput = document.getElementById("vc-admin-selector-url-input");
@@ -13360,7 +13392,6 @@ if (document.readyState === "loading") {
                   node_id: w.node_id,
                   ip: w.ip,
                   auto_setup_key: true,
-                  auto_configure_url: true,
                   deploy_mode: deployModeEl ? deployModeEl.value : "pull",
                   compute_mode: selectedComputeMode,
                 };
@@ -13378,11 +13409,7 @@ if (document.readyState === "loading") {
                   const modeNote = (res.compute_mode || effComputeMode) === "cpu"
                     ? " (CPU実行)"
                     : (res.vram_fraction ? " (VRAM上限 " + Math.round(Number(res.vram_fraction) * 100) + "%)" : "");
-                  if (res.url_switch_pending) {
-                    showToast(String(w.node_name) + " へのデプロイを開始しました" + modeNote + "。既存URLを維持中のため完了後に切替できます", "success");
-                  } else {
-                    showToast(String(w.node_name) + " への自動デプロイを開始しました" + modeNote + "（URL自動反映済み）", "success");
-                  }
+                  showToast(String(w.node_name) + " へのデプロイを開始しました" + modeNote + "。起動すると自動で登録されます", "success");
                   vcForcePollCount = 3;
                   if (typeof loadMyVoiceClone === "function") loadMyVoiceClone();
                 } else {
@@ -13393,25 +13420,6 @@ if (document.readyState === "loading") {
               }));
             }
             if (vc.running) {
-              const curEngUrl = String((data.engine && data.engine.url) || "").replace(/\/+$/, "");
-              const thisEngUrl = "http://" + String(w.ip) + ":50041";
-              if (curEngUrl && curEngUrl !== thisEngUrl) {
-                btns.appendChild(makeBtn("🔗 接続先を切替", "btn btn-secondary btn-sm", async () => {
-                  const r = await fetch("/api/admin/voice_clone/config", {
-                    method: "POST",
-                    credentials: "same-origin",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({
-                      engine_url: thisEngUrl,
-                      timeout_seconds: toInput ? Number(toInput.value || 60) : 60,
-                      selector_url: selInput ? selInput.value.trim() : "",
-                    }),
-                  });
-                  if (r.ok) showToast("接続先を " + String(w.node_name) + " へ切り替えました", "success");
-                  else showToast("接続先の切り替えに失敗しました", "error");
-                  loadAdminVoiceCloneOverview();
-                }));
-              }
               btns.appendChild(makeBtn("🛑 停止", "btn btn-danger btn-sm", async () => {
                 const r = await fetch("/api/admin/voice_clone/stop", {
                   method: "POST",
@@ -13447,12 +13455,8 @@ if (document.readyState === "loading") {
       if (urlInput && document.activeElement !== urlInput) urlInput.value = eng.url || "";
       if (toInput && document.activeElement !== toInput) toInput.value = String(eng.timeout_seconds || 60);
       if (selInput && document.activeElement !== selInput) selInput.value = eng.selector_url || "";
-      if (healthLine) {
-        const h = eng.health || {};
-        healthLine.textContent = h.available
-          ? "疎通状態: 正常 (device=" + String(h.device || "-") + ", loaded=" + String(Boolean(h.model_loaded)) + ")"
-          : "疎通状態: " + String(h.status || "未設定");
-      }
+      const unusedNote = document.getElementById("vc-admin-url-unused-note");
+      if (unusedNote) unusedNote.hidden = !eng.url_unused;
 
       // 3.5 コレクタ稼働サマリー & 分散プール
       renderAdminCollectorSummary(data.collector || null);
@@ -13470,11 +13474,22 @@ if (document.readyState === "loading") {
       } else {
         stopAdminVoiceClonePolling();
       }
+      return data.pool || [];
     } catch (_e) {
       // ignore non-admin
     } finally {
       vcOverviewInFlight = false;
     }
+  }
+
+  async function testAllVoiceCloneEngines() {
+    const pool = await loadAdminVoiceCloneOverview();
+    if (!pool) return;
+    // 停止中のものと、使うときだけ起動するクラウドは対象に含めない
+    const targets = pool.filter((p) => p.running && p.kind !== "modal");
+    const ok = targets.filter((p) => p.health && p.health.available).length;
+    if (targets.length === 0) showToast("稼働中の推論エンジンがありません", "error");
+    else showToast("稼働中の " + targets.length + " 台のうち " + ok + " 台が応答しました", ok === targets.length ? "success" : "error");
   }
 
   async function saveAdminVoiceCloneConfig() {
@@ -13544,7 +13559,7 @@ if (document.readyState === "loading") {
     bindClick("admin-vc-reports-refresh-btn", loadAdminVoiceCloneOverview);
     bindClick("vc-admin-overview-refresh-btn", loadAdminVoiceCloneOverview);
     bindClick("vc-admin-config-save-btn", saveAdminVoiceCloneConfig);
-    bindClick("vc-admin-health-test-btn", loadAdminVoiceCloneOverview);
+    bindClick("vc-admin-health-test-btn", testAllVoiceCloneEngines);
     const cloudToggle = document.getElementById("vc-admin-cloud-toggle");
     if (cloudToggle && !cloudToggle.dataset.vcBound) {
       cloudToggle.dataset.vcBound = "1";

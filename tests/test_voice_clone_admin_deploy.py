@@ -153,19 +153,19 @@ class TestVoiceCloneAdminDeploy(unittest.IsolatedAsyncioTestCase):
             sk = json.loads((await ws.api_admin_voice_clone_setup_key(_req({"action": "generate"}))).body)
             self.assertTrue(sk["enabled"])
             self.assertEqual(sk["key_source"], "local_file")
-            # 削除後、自動デプロイで自動鍵生成＆URL 自動反映されること
+            # 削除後、自動デプロイで自動鍵生成され、URL 欄は変更しないこと (エンジンは定期連絡で自動登録される)
             remove_local_kek(self.data_dir)
 
             fake_sess = _FakeSession(
                 post_resp=_FakeResp(202, {"success": True, "state": "downloading", "port": 50041})
             )
+            url_before = self.config.voice_clone_engine_url
             with patch("src.web.server.aiohttp.ClientSession", return_value=fake_sess):
                 dep_resp = await ws.api_admin_voice_clone_deploy(_req({"node_id": "worker_gpu1"}))
             self.assertEqual(dep_resp.status, 202)
             dep_body = json.loads(dep_resp.body)
             self.assertTrue(dep_body["key_generated"])
-            self.assertEqual(dep_body["engine_url"], "http://192.168.11.200:50041")
-            self.assertEqual(self.config.voice_clone_engine_url, "http://192.168.11.200:50041")
+            self.assertEqual(self.config.voice_clone_engine_url, url_before)
             self.assertTrue(VoiceCloneCrypto(data_dir=self.data_dir).is_enabled())
 
             # 3. 旧 Agent 404 は needs_agent_update=True を返す
@@ -577,19 +577,17 @@ class TestVoiceCloneAdminDeploy(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(len(gen_sec) >= 32)
         self.assertNotEqual(gen_sec, "cluster-token-should-not-leak")
 
-        # 5. #6 (B-4): 別 URL 稼働中の deploy は既存 URL を上書きせず url_switch_pending=True
+        # 5. #6 (B-4): deploy は、手動で設定した URL を上書きしない
         ws._require_admin = AsyncMock(return_value={"user_id": 1, "is_admin": True})
         ws.cluster_workers = {
             "w2": {"node_id": "w2", "node_name": "GPU2", "ip": "192.168.11.201", "agent_port": 50030, "specs": {"gpu": True, "gpu_vram_mb": 24576, "agent_version": AGENT_VERSION}},
         }
         self.config.voice_clone_engine_url = "http://192.168.11.200:50041"
         r_dep = MagicMock(spec=web.Request)
-        r_dep.json = AsyncMock(return_value={"node_id": "w2", "auto_configure_url": True})
+        r_dep.json = AsyncMock(return_value={"node_id": "w2"})
         with patch("src.web.server.aiohttp.ClientSession", return_value=_FakeSession(post_resp=_FakeResp(202, {"success": True}))):
             resp_dep = await ws.api_admin_voice_clone_deploy(r_dep)
         self.assertEqual(resp_dep.status, 202)
-        dep_body = json.loads(resp_dep.body)
-        self.assertTrue(dep_body["url_switch_pending"])
         self.assertEqual(self.config.voice_clone_engine_url, "http://192.168.11.200:50041")
 
         # 6. #E3: tab-btn-voice-clone の重複 bindClick が削除されていること & #E2 setTimeout 化
@@ -597,4 +595,4 @@ class TestVoiceCloneAdminDeploy(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('bindClick("tab-btn-voice-clone", loadAdminVoiceCloneOverview);', js)
         self.assertIn("starting_slow", js)
         self.assertIn("vcOverviewInFlight", js)
-        self.assertIn("🔗 接続先を切替", js)
+        self.assertNotIn("接続先を切替", js)

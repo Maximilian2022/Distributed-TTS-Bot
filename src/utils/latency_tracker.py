@@ -158,7 +158,7 @@ class PlaybackLatencyRecord:
     masking_ratio: float = 100.0 # 推論隠蔽率 (%)
     preroll_wait_ms: float = 0.0 # Adaptive Preroll待機時間 (ms)
     core_ttfs_ms: float = 0.0   # 推論起因ラグ (Preroll除外, dequeue→第1チャンク合成完了)
-    initial_synth_ms: float = 0.0 # 初動チャンク推論時間 (ms: 内訳バー整合用)
+    initial_synth_ms: Optional[float] = None # 初動チャンク推論時間 (ms: 内訳バー整合用)
     chunks: List[Dict[str, Any]] = None  # パーツ別詳細リスト
 
     def __post_init__(self):
@@ -172,7 +172,7 @@ class PlaybackLatencyRecord:
             self.e2e_ttfs_ms = self.total_latency_ms
         if self.core_ttfs_ms == 0.0 and self.turn_ttfs_ms > 0.0:
             self.core_ttfs_ms = max(0.0, round(self.turn_ttfs_ms - self.preroll_wait_ms, 1))
-        if self.initial_synth_ms == 0.0:
+        if self.initial_synth_ms is None:
             if self.chunks:
                 c0 = self.chunks[0]
                 self.initial_synth_ms = float(c0.get("synth_ms", c0.get("synthesis_ms", 0.0)) or 0.0)
@@ -181,6 +181,7 @@ class PlaybackLatencyRecord:
 
 
 from src.utils.async_task import safe_create_task
+from src.utils.voice_clone_crypto import CLONE_PROVIDER
 
 
 def parse_smart_worker_label(raw_label: str, provider: str = "") -> tuple[str, str]:
@@ -190,6 +191,10 @@ def parse_smart_worker_label(raw_label: str, provider: str = "") -> tuple[str, s
         return ("Primary Node (CPU)", eng)
 
     raw_clean = raw_label.strip()
+
+    # ボイスクローンのラベルはマシン名そのもの
+    if provider == CLONE_PROVIDER and " / " not in raw_clean:
+        return (raw_clean, CLONE_PROVIDER.upper())
 
     # パターン1: 既に "Machine / Engine" 形式の場合
     if " / " in raw_clean:
@@ -246,7 +251,8 @@ class LatencyTracker:
 
     def _add_chunk_sample(self, ch: Dict[str, Any]) -> None:
         """非キャッシュチャンクの推論所要時間を該当プロバイダ/カテゴリの独立バッファへ蓄積 (10文字基準に正規化)"""
-        if ch.get("is_cached", False):
+        # ボイスクローンは合成が終わってから再生するため、先行再生の待ち時間の計算には使わない
+        if ch.get("is_cached", False) or ch.get("provider") == CLONE_PROVIDER:
             return
         synth_ms = float(ch.get("synth_ms") or ch.get("synthesis_ms") or 0.0)
         if synth_ms <= 0:
@@ -305,7 +311,7 @@ class LatencyTracker:
         ]
         if record.is_fallback or fallback_chunks:
             types.append("E_FALLBACK")
-            causes.append("SPECULATIVE_FALLBACK")
+            causes.append("VOICE_CLONE_FAILED" if expected == CLONE_PROVIDER else "SPECULATIVE_FALLBACK")
         if record.queue_wait_ms >= INCIDENT_QUEUE_WAIT_MS:
             types.append("F_QUEUE_WAIT")
             causes.append("QUEUE_CONGESTION")
@@ -355,6 +361,7 @@ class LatencyTracker:
         prep_ms = float(getattr(record, "play_prep_ms", 0.0) or 0.0)
         q_wait = float(getattr(record, "queue_wait_ms", 0.0) or 0.0)
         unexplained_ms = sys_lat - (synth_total + split_ms + record.preroll_wait_ms + q_wait + prep_ms)
+        unexplained_ms -= float(ctx.get("clone_failed_ms") or 0.0)
         if unexplained_ms >= 2000.0:
             causes.append("VOICE_PIPELINE_STALL")
 
