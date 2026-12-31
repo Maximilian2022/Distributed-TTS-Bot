@@ -12,7 +12,7 @@ import unittest
 import wave
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import numpy as np
 from aiohttp import web
@@ -26,6 +26,7 @@ from src.stt.voice_clone_collector import (
     VoiceCloneSegmentScreener,
     ScreeningResult,
 )
+from src.utils import denoise
 from src.utils.voice_clone_composite import (
     COMPOSITE_GAP_MS,
     MAX_COMPOSITE_CANDIDATES,
@@ -35,8 +36,15 @@ from src.utils.voice_clone_composite import (
     select_diverse_composite_sources,
 )
 from src.utils.voice_clone_crypto import VoiceCloneCrypto, provision_local_kek
-from src.utils.voice_clone_storage import save_encrypted_audio_blob
+from src.utils.voice_clone_storage import load_encrypted_audio_blob, save_encrypted_audio_blob
 from src.web.server import WebServer
+
+
+def setUpModule():
+    # 声の代わりに使う正弦波は、雑音除去が入っている環境では雑音として消されてしまう
+    env = patch.dict(os.environ, {"VOICE_DENOISE_ENABLED": "0"})
+    env.start()
+    unittest.addModuleCleanup(env.stop)
 
 
 def _make_sine_wav(duration_sec: float = 3.5, freq: float = 220.0, sr: int = 24000, amp: float = 0.25) -> bytes:
@@ -221,6 +229,37 @@ class TestVoiceCloneCompositeIntegration(unittest.IsolatedAsyncioTestCase):
         rows = await self.db.list_voice_clone_samples(self.uid)
         # 保護対象の i=0 が残っていること
         self.assertTrue(any(r.get("audio_sha256") == protected_sha for r in rows))
+
+    async def test_noise_is_removed_before_saving(self):
+        t = np.arange(24000 * 3) / 24000
+        voice = (0.3 * np.sin(2 * np.pi * 220 * t) * (t % 1.0 < 0.8)).astype(np.float32)
+        collector = VoiceCloneCollector(self.db, self.config, screener=_StubScreener(quality=0.70))
+        pcm = _make_dummy_pcm_48k(3.0)
+
+        async def _process(session, **denoised):
+            with patch.object(denoise, "available", return_value=True), \
+                    patch.object(denoise, "denoise", AsyncMock(**denoised)) as fn:
+                res = await collector.process_captured_segment(123, self.uid, session, pcm, source_type="enroll")
+            self.assertEqual(fn.await_args.args[0].size, 48000 * 3)
+            return res
+
+        # 消した後の音声を保存し、品質は消す前の値を使う
+        res = await _process("s1", return_value=voice)
+        self.assertEqual((res["accepted"], res["quality_score"], res["duration_sec"]), (True, 0.70, 3.0))
+        row = (await self.db.list_voice_clone_samples(self.uid))[0]
+        saved = load_encrypted_audio_blob(self.crypto, self.data_dir, self.uid, self.dek, "sample_audio", row["rel_path"])
+        self.assertEqual(row["audio_sha256"], hashlib.sha256(saved).hexdigest())
+        with wave.open(io.BytesIO(saved)) as wf:
+            pcm16 = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16)
+        np.testing.assert_allclose(pcm16 / 32767.0, voice, atol=1e-3)
+
+        # 声が残らない録音は採用しない
+        res = await _process("s2", return_value=np.zeros_like(voice))
+        self.assertEqual((res["accepted"], res["reason"]), (False, "too_quiet"))
+        # 消せなかったときは元の録音を使う
+        with self.assertLogs("src.stt.voice_clone_collector", "WARNING"):
+            res = await _process("s3", side_effect=denoise.DenoiseError("x"))
+        self.assertEqual((res["accepted"], res["duration_sec"]), (True, 4.2))
 
     async def test_dispatcher_transcript_hook(self):
         disp = SpeechDispatcher(bot=MagicMock(), text_channel_id=None)

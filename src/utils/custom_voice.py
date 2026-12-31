@@ -14,9 +14,7 @@ import hashlib
 import io
 import json
 import logging
-import os
 import re
-import signal
 import sys
 import tempfile
 import unicodedata
@@ -24,11 +22,13 @@ import wave
 from dataclasses import dataclass
 from importlib.util import find_spec
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 from urllib.parse import parse_qs, urlparse
 
 import numpy as np
 
+from src.utils import denoise
+from src.utils.process import run_limited as _run
 from src.utils.voice_clone_crypto import VoiceCloneCrypto, new_custom_voice_id
 from src.utils.voice_clone_storage import (
     load_encrypted_audio_blob,
@@ -59,6 +59,9 @@ _DOWNLOAD_ATTEMPTS = 3  # YouTube の配信サーバーは、正しい要求に�
 _REFERENCE_FILENAME = "custom_reference.wav.enc"
 _PROGRESS_FILE = "progress.txt"
 _PROGRESS_INTERVAL_SEC = 0.5
+# BGM・雑音の除去は時間がかかるため、少しずつ処理し、参照に足りる声が取れた時点でやめる
+_DENOISE_CHUNK_SEC = 45
+_DENOISE_MAX_SEC = 180
 # ローカルファイルや URL を参照できる形式 (m3u8, concat など) は受け付けない
 _FORMAT_WHITELIST = "mp3,wav,w64,flac,ogg,aac,aiff,asf,caf,amr,mov,mp4,m4a,matroska,webm"
 _RE_YOUTUBE_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
@@ -151,30 +154,6 @@ def youtube_import_available() -> bool:
     return find_spec("yt_dlp") is not None
 
 
-async def _run(cmd: Sequence[str], timeout: float, cwd: Optional[str] = None) -> Tuple[int, bytes, bytes]:
-    """シェルを介さずに実行する。時間切れと取り消しのときは子プロセスごと止める。"""
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        cwd=cwd,
-        # Bot トークンなどの環境変数を外部プログラムへ渡さない
-        env={"PATH": os.environ.get("PATH", os.defpath), "HOME": cwd or tempfile.gettempdir(), "LANG": "C.UTF-8"},
-        start_new_session=True,
-    )
-    try:
-        out, err = await asyncio.wait_for(proc.communicate(), timeout)
-        return int(proc.returncode or 0), out, err
-    finally:
-        if proc.returncode is None:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            await proc.wait()
-
-
 async def decode_audio_file(
     path: Union[str, Path], sample_rate: int = _TARGET_SR, max_sec: int = _MAX_DECODE_SEC
 ) -> np.ndarray:
@@ -196,8 +175,8 @@ async def decode_audio_file(
     return np.frombuffer(out[: len(out) // 2 * 2], dtype="<i2").astype(np.float32) / 32768.0
 
 
-def build_reference_wav(signal_f32: np.ndarray) -> Tuple[bytes, float]:
-    """長い無音を詰め、音量を整え、先頭から最大 30 秒の参照 WAV を作る。(WAV, 秒数) を返す。"""
+def _find_speech(signal_f32: np.ndarray) -> Tuple[np.ndarray, np.ndarray, float]:
+    """20ms ごとに分けた音声、残す部分、声が入っている秒数を返す。"""
     frame = _TARGET_SR // 50  # 20ms
     n = signal_f32.size // frame
     if n == 0:
@@ -212,7 +191,12 @@ def build_reference_wav(signal_f32: np.ndarray) -> Tuple[bytes, float]:
     # 声の前後 200ms は残し、それより長い無音だけを取り除く
     pad = 10
     keep = np.convolve(voiced.astype(np.int32), np.ones(pad * 2 + 1, dtype=np.int32), mode="same") > 0
-    voiced_sec = float(np.count_nonzero(voiced)) * 0.02
+    return frames, keep, float(np.count_nonzero(voiced)) * 0.02
+
+
+def build_reference_wav(signal_f32: np.ndarray) -> Tuple[bytes, float]:
+    """長い無音を詰め、音量を整え、先頭から最大 30 秒の参照 WAV を作る。(WAV, 秒数) を返す。"""
+    frames, keep, voiced_sec = _find_speech(signal_f32)
     if voiced_sec < MIN_SPEECH_SEC:
         raise CustomVoiceError(
             f"声が入っている部分が短すぎます（{voiced_sec:.0f}秒）。{MIN_SPEECH_SEC:.0f}秒以上、できれば30秒ほど入れてください。"
@@ -236,9 +220,37 @@ def build_reference_wav(signal_f32: np.ndarray) -> Tuple[bytes, float]:
     return buf.getvalue(), round(out.size / _TARGET_SR, 1)
 
 
-async def reference_from_file(path: Union[str, Path]) -> Tuple[bytes, float]:
+def _has_enough_speech(signal: np.ndarray) -> bool:
+    try:
+        _frames, keep, _sec = _find_speech(signal)
+    except CustomVoiceError:
+        return False
+    return np.count_nonzero(keep) * 0.02 >= MAX_REFERENCE_SEC
+
+
+async def _load_voice(path: Union[str, Path], remove_noise: bool) -> np.ndarray:
+    """音声を 24kHz で読む。remove_noise なら BGM・雑音を消す。"""
+    if not remove_noise:
+        return await decode_audio_file(path)
+    if not denoise.available():
+        raise CustomVoiceError("この環境には BGM・雑音を消す部品が入っていません。チェックを外して登録してください。")
+    source = await decode_audio_file(path, denoise.INPUT_SR, _DENOISE_MAX_SEC)
+    step = denoise.INPUT_SR * _DENOISE_CHUNK_SEC
+    voice = np.zeros(0, dtype=np.float32)
+    try:
+        for start in range(0, source.size, step):
+            voice = np.concatenate([voice, await denoise.denoise(source[start: start + step])])
+            if await asyncio.to_thread(_has_enough_speech, voice):
+                break
+    except denoise.DenoiseError as e:
+        logger.error(f"[CustomVoice] Denoise failed: {e}")
+        raise CustomVoiceError("BGM・雑音を消せませんでした。チェックを外して登録してください。") from None
+    return voice
+
+
+async def reference_from_file(path: Union[str, Path], remove_noise: bool = False) -> Tuple[bytes, float]:
     async with _import_lock:
-        samples = await decode_audio_file(path)
+        samples = await _load_voice(path, remove_noise)
         return await asyncio.to_thread(build_reference_wav, samples)
 
 
@@ -278,7 +290,7 @@ async def _watch_download(path: Path, length_sec: float, attempt: int, report: P
 
 
 async def reference_from_youtube(
-    clip: YouTubeClip, report: ProgressCallback = lambda *_: None
+    clip: YouTubeClip, report: ProgressCallback = lambda *_: None, remove_noise: bool = False
 ) -> Tuple[bytes, float]:
     """指定した区間の音声だけを取得して参照 WAV を作る。取得したファイルは処理後に消える。"""
     if not youtube_import_available():
@@ -326,8 +338,8 @@ async def reference_from_youtube(
                 if message != _TRANSIENT_ERROR or attempt == _DOWNLOAD_ATTEMPTS:
                     raise CustomVoiceError(message)
                 await asyncio.sleep(1.0)
-            report("convert", None, attempt)
-            samples = await decode_audio_file(files[0])
+            report("denoise" if remove_noise else "convert", None, attempt)
+            samples = await _load_voice(files[0], remove_noise)
         return await asyncio.to_thread(build_reference_wav, samples)
 
 

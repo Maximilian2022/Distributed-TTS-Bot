@@ -28,6 +28,13 @@ from src.utils.voice_clone_crypto import VoiceCloneCrypto
 from src.web.server import WebServer
 
 
+def setUpModule():
+    # 声の代わりに使う正弦波は、雑音除去が入っている環境では雑音として消されてしまう
+    env = patch.dict(os.environ, {"VOICE_DENOISE_ENABLED": "0"})
+    env.start()
+    unittest.addModuleCleanup(env.stop)
+
+
 def _make_speech_like_pcm48_stereo(duration_sec: float = 2.5) -> bytes:
     """VAD・SNR・ZCR 基準を通過する 48kHz Stereo 16-bit PCM (疑似母音バースト + 低無音区間)。"""
     sr = 48000

@@ -14,6 +14,7 @@ from src.tts.emotion import CURRENT_MOOD, TENSION_LABELS, normalize_tension, res
 from src.tts.manager import get_audio_with_meta
 from src.tts.node_pool import background_synthesis
 from src.utils import custom_voice as cv
+from src.utils import denoise
 from src.utils.voice_clone_crypto import CLONE_PROVIDER, make_clone_speaker_id
 
 logger = logging.getLogger(__name__)
@@ -149,6 +150,7 @@ class CustomVoiceApiMixin:
         return web.json_response({
             "enabled": enabled,
             "youtube_enabled": enabled and await cv.is_youtube_enabled(self.db),
+            "denoise_available": denoise.available(),
             "max_voices": cv.MAX_VOICES_PER_GUILD,
             "tension_options": [{"id": k, "label": v} for k, v in TENSION_LABELS.items()],
             "voices": [self._custom_voice_json(guild, v) for v in await self.db.list_custom_voices(guild.id)],
@@ -166,7 +168,7 @@ class CustomVoiceApiMixin:
                 name = ""
                 reader = await request.multipart()
                 while (part := await reader.next()) is not None:
-                    if part.name in ("name", "rights_confirmed"):
+                    if part.name in ("name", "rights_confirmed", "remove_noise"):
                         fields[part.name] = (await part.read_chunk(1024)).decode("utf-8", "replace")
                     elif part.name == "file" and not filename:
                         # 本文を受け取る前に確認し、不要な受信と変換を避ける
@@ -185,7 +187,7 @@ class CustomVoiceApiMixin:
                                 f.write(chunk)
                 if not filename:
                     raise cv.CustomVoiceError("音声ファイルを選んでください。")
-                wav, duration = await cv.reference_from_file(path)
+                wav, duration = await cv.reference_from_file(path, remove_noise=fields.get("remove_noise") == "1")
                 return await self._save_new_custom_voice(guild, uid, name, wav, duration, "upload", filename)
             except cv.CustomVoiceError as e:
                 return _error(str(e))
@@ -205,7 +207,7 @@ class CustomVoiceApiMixin:
             if not await cv.is_youtube_enabled(self.db):
                 raise cv.CustomVoiceError("YouTube からの取り込みは OFF になっています。Bot 管理者に連絡してください。")
             clip = cv.parse_youtube_clip(data.get("url"), data.get("start"), data.get("end"))
-            wav, duration = await cv.reference_from_youtube(clip, _report)
+            wav, duration = await cv.reference_from_youtube(clip, _report, remove_noise=data.get("remove_noise") is True)
             return await self._save_new_custom_voice(guild, uid, name, wav, duration, "youtube", clip.source_ref)
         except cv.CustomVoiceError as e:
             return _error(str(e))

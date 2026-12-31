@@ -37,6 +37,22 @@ COPY requirements.txt requirements-optional.txt ./
 RUN pip install --no-cache-dir --prefix=/install -r requirements.txt -r requirements-optional.txt
 
 
+# --- BGM・雑音除去プログラム DeepFilterNet (MIT / Apache-2.0、学習済みモデルを内蔵) ---
+# カスタム音声とマイボイスの録音に使う (src/utils/denoise.py)
+FROM python:3.15-slim AS denoise
+ARG TARGETARCH
+RUN case "${TARGETARCH:-amd64}" in \
+      amd64) f=x86_64-unknown-linux-musl h=70775e251eee44c0f2451a1e833326cf8bcbbe304d3e7cd12851e6fce72ef7da ;; \
+      arm64) f=aarch64-unknown-linux-gnu h=14e02a1c0028f3ca0bdf83b62b3336e56ba0556894ef295a95e8573f06557166 ;; \
+      *) mkdir -p /out/bin; exit 0 ;; \
+    esac; set -e; mkdir -p /out/bin /out/share/licenses/deep-filter; \
+    python -c "import sys, urllib.request as u; [u.urlretrieve(a, b) for a, b in zip(sys.argv[1::2], sys.argv[2::2])]" \
+      "https://github.com/Rikorose/DeepFilterNet/releases/download/v0.5.6/deep-filter-0.5.6-$f" /out/bin/deep-filter \
+      https://raw.githubusercontent.com/Rikorose/DeepFilterNet/v0.5.6/LICENSE-MIT /out/share/licenses/deep-filter/LICENSE-MIT; \
+    printf '%s  %s\n' "$h" /out/bin/deep-filter 24e6bb09c928af8d8e56268082f87413247ce36b39dd5d33add2f9893968065e /out/share/licenses/deep-filter/LICENSE-MIT | sha256sum -c -; \
+    chmod 755 /out/bin/deep-filter
+
+
 # --- Stage 2: Runtime ---
 FROM python:3.15-slim AS runner
 ARG TARGETARCH
@@ -64,6 +80,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # BuilderステージでビルドしたPythonパッケージとMecariネイティブライブラリを転送
 COPY --from=builder /install /usr/local
 COPY --from=mecari-dist /mecari /usr/local/lib/mecari
+COPY --from=denoise /out /usr/local
 RUN if [ "${TARGETARCH:-amd64}" != "amd64" ]; then rm -rf /usr/local/lib/mecari/*; fi
 
 WORKDIR /app

@@ -114,6 +114,38 @@ class ReferenceTest(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(cv.CustomVoiceError):
                     await cv.reference_from_file(bad)
 
+    async def test_noise_removal_stops_when_enough_speech_is_found(self):
+        chunks = []
+
+        async def _denoise(signal):
+            chunks.append(signal.size / cv.denoise.INPUT_SR)
+            return _tone(20)
+
+        decode = AsyncMock(return_value=np.zeros(cv.denoise.INPUT_SR * 170, dtype=np.float32))
+        with patch.object(cv.denoise, "available", return_value=True), patch.object(cv.denoise, "denoise", _denoise), \
+                patch.object(cv, "decode_audio_file", decode):
+            _ref, sec = await cv.reference_from_file("x", remove_noise=True)
+        self.assertEqual((chunks, sec), ([45, 45], 30.0))
+        self.assertEqual(decode.await_args.args[1:], (48000, 180))
+
+    async def test_noise_removal_errors_are_explained(self):
+        with patch.object(cv.denoise, "available", return_value=False):
+            with self.assertRaisesRegex(cv.CustomVoiceError, "チェックを外して"):
+                await cv.reference_from_file("x", remove_noise=True)
+        with patch.object(cv.denoise, "available", return_value=True), \
+                patch.object(cv.denoise, "denoise", AsyncMock(side_effect=cv.denoise.DenoiseError("x"))), \
+                patch.object(cv, "decode_audio_file", AsyncMock(return_value=_tone(6))), \
+                self.assertLogs("src.utils.custom_voice", "ERROR"):
+            with self.assertRaisesRegex(cv.CustomVoiceError, "消せませんでした"):
+                await cv.reference_from_file("x", remove_noise=True)
+
+    @unittest.skipUnless(shutil.which("deep-filter") and shutil.which("ffmpeg"), "deep-filter is required")
+    async def test_noise_removal_program(self):
+        noise = np.random.default_rng(0).normal(0, 0.05, cv.denoise.INPUT_SR * 3).astype(np.float32)
+        out = await cv.denoise.denoise(noise)
+        self.assertAlmostEqual(out.size / cv.denoise.OUTPUT_SR, 3.0, delta=0.1)
+        self.assertLess(float(np.sqrt(np.mean(out[SR:] ** 2))), 0.005)
+
     async def test_timeout_kills_the_process(self):
         with self.assertRaises(asyncio.TimeoutError):
             await cv._run(["sleep", "30"], 0.1)
@@ -410,16 +442,18 @@ class WebApiTest(_Base):
         async with self.client.request(method, f"{path}?guild_id={gid}", **kw) as r:
             return r.status, (await r.json() if r.content_type == "application/json" else await r.read())
 
-    def _form(self, name="声", rights="1", data=b"x"):
+    def _form(self, name="声", rights="1", data=b"x", remove_noise="0"):
         f = FormData()
+        f.add_field("remove_noise", remove_noise)
         f.add_field("name", name)
         f.add_field("rights_confirmed", rights)
         f.add_field("file", data, filename="a.mp3")
         return f
 
     async def test_upload_list_and_use(self):
-        with patch.object(cv, "reference_from_file", AsyncMock(return_value=(_wav(_tone(6)), 6.0))):
-            status, body = await self._call("POST", "/api/custom_voices", data=self._form())
+        with patch.object(cv, "reference_from_file", AsyncMock(return_value=(_wav(_tone(6)), 6.0))) as convert:
+            status, body = await self._call("POST", "/api/custom_voices", data=self._form(remove_noise="1"))
+            self.assertIs(convert.await_args.kwargs["remove_noise"], True)
         self.assertEqual((status, body["voice"]["listed"], body["short"]), (200, False, True))
         self.assertEqual(body["voice"]["source_ref"], "a.mp3")
         self.assertEqual(body["voice"]["created_by_name"], "管理人")
@@ -587,6 +621,7 @@ class WebApiTest(_Base):
             fetch.assert_not_awaited()
             status, res = await self._call("POST", "/api/custom_voices/youtube", json=body)
         self.assertEqual((status, res["short"]), (200, False))
+        self.assertIs(fetch.await_args.kwargs["remove_noise"], False)
         self.assertEqual(res["voice"]["source_ref"], "https://www.youtube.com/watch?v=aqz-KE-bpKQ (0:10-0:40)")
 
     async def test_youtube_progress_is_visible_only_to_the_importer(self):
@@ -600,7 +635,7 @@ class WebApiTest(_Base):
             async with self.client.get(url, params={"id": body["progress_id"]}) as r:
                 return await r.json()
 
-        async def _fetch(clip, report):
+        async def _fetch(clip, report, remove_noise):
             report("download", 40, 2)
             seen.append(await _progress())
             self.uid = MEMBER

@@ -12059,6 +12059,8 @@ async function loadCustomVoices() {
     disabled.textContent = "カスタム音声は OFF です。Bot 管理者が「システム統制 → ボイスクローン」で ON にすると使えます。";
     document.getElementById("custom-voice-form").style.display = data.enabled ? "" : "none";
     document.getElementById("custom-voice-source").style.display = data.youtube_enabled ? "flex" : "none";
+    document.getElementById("custom-voice-denoise-field").style.display = data.denoise_available ? "flex" : "none";
+    if (!data.denoise_available) document.getElementById("custom-voice-denoise").checked = false;
     if (!data.youtube_enabled) {
       document.querySelector('input[name="custom-voice-source"][value="upload"]').checked = true;
       updateCustomVoiceSource();
@@ -12311,6 +12313,7 @@ const CUSTOM_VOICE_PROGRESS = {
   waiting: ["順番を待っています", 5],
   info: ["動画の情報を調べています", 15],
   download: ["音声をダウンロードしています", 25],
+  denoise: ["BGM・雑音を消しています", 88],
   convert: ["声を取り出しています", 90],
 };
 
@@ -12361,6 +12364,7 @@ async function submitCustomVoice(event) {
   const button = document.getElementById("custom-voice-submit");
   const name = document.getElementById("custom-voice-name").value.trim();
   const rights = document.getElementById("custom-voice-rights").checked;
+  const removeNoise = document.getElementById("custom-voice-denoise").checked;
   let path = "";
   let options;
   let progressId = "";
@@ -12370,6 +12374,7 @@ async function submitCustomVoice(event) {
     options = customVoiceJson("POST", {
       name,
       rights_confirmed: rights,
+      remove_noise: removeNoise,
       url: document.getElementById("custom-voice-url").value.trim(),
       start: document.getElementById("custom-voice-start").value.trim(),
       end: document.getElementById("custom-voice-end").value.trim(),
@@ -12388,6 +12393,7 @@ async function submitCustomVoice(event) {
     const body = new FormData(); // サーバーは名前と確認を先に検証するため、ファイルは最後に入れる
     body.append("name", name);
     body.append("rights_confirmed", rights ? "1" : "0");
+    body.append("remove_noise", removeNoise ? "1" : "0");
     body.append("file", file);
     options = { method: "POST", body };
   }

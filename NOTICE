@@ -29,7 +29,10 @@ Third-Party Software and Voice Model Attributions / サードパーティ製品�
    - This package is optional. The core functionality of TTSBot operates
      independently even if alkana is not installed.
 
-4. Other Python Libraries
+4. Other Python Libraries and Programs
+   - DeepFilterNet (deep-filter binary and embedded model, included in the
+     Docker image): MIT License or Apache License 2.0
+     (Copyright (c) 2021 Hendrik Schröter)
    - discord.py: MIT License (Copyright (c) 2015-present Rapptz)
    - aiohttp: Apache License 2.0
    - aiosqlite: MIT License

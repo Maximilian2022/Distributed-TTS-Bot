@@ -25,7 +25,7 @@ import time
 import uuid
 import wave
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -34,6 +34,7 @@ import numpy as np
 
 from src.stt.laugh_detector import LAUGH_MAX_SEC, LAUGH_MIN_SEC, LaughAnalysis, analyze_laugh, is_laugh_transcript
 from src.tts.laugh import LAUGH_SOURCE_TYPE
+from src.utils import denoise
 from src.utils.async_task import safe_create_task
 from src.utils.voice_clone_composite import (
     COMPOSITE_SOURCE_TYPES,
@@ -89,13 +90,17 @@ def _similarity_bucket(sim: Optional[float]) -> Optional[str]:
     return "low"
 
 
-def _pcm48_stereo_to_float24_mono(pcm: bytes) -> np.ndarray:
-    """48kHz Stereo 16-bit PCM を 24kHz Mono float32 [-1.0, 1.0] へ高速ダウンサンプリング。"""
+def _pcm48_stereo_to_float48_mono(pcm: bytes) -> np.ndarray:
     aligned = len(pcm) & ~3
     if aligned < 4:
         return np.zeros(0, dtype=np.float32)
     arr = np.frombuffer(memoryview(pcm)[:aligned], dtype=np.int16).reshape(-1, 2)
-    mono48 = arr.astype(np.float32).mean(axis=1) / 32768.0
+    return arr.astype(np.float32).mean(axis=1) / 32768.0
+
+
+def _pcm48_stereo_to_float24_mono(pcm: bytes) -> np.ndarray:
+    """48kHz Stereo 16-bit PCM を 24kHz Mono float32 [-1.0, 1.0] へ高速ダウンサンプリング。"""
+    mono48 = _pcm48_stereo_to_float48_mono(pcm)
     # 2 サンプル平均による簡易アンチエイリアシング 2:1 間引き (48kHz -> 24kHz)
     even = mono48.size & ~1
     if even < 2:
@@ -185,7 +190,11 @@ class VoiceCloneSegmentScreener:
         self.shared_secret = str(shared_secret or "").strip()
 
     def screen_pcm_sync(self, pcm_48k_stereo: bytes) -> ScreeningResult:
-        sig = _pcm48_stereo_to_float24_mono(pcm_48k_stereo)
+        return self.screen_signal(_pcm48_stereo_to_float24_mono(pcm_48k_stereo))
+
+    @staticmethod
+    def screen_signal(sig: np.ndarray) -> ScreeningResult:
+        """24kHz mono の音声が、声の見本として使えるかを調べる。"""
         dur = sig.size / float(TARGET_SR) if TARGET_SR > 0 else 0.0
         if dur < MIN_SEGMENT_SEC:
             return ScreeningResult(False, "too_short", dur, 0.0, 0.0, 0.0)
@@ -1174,6 +1183,23 @@ class VoiceCloneCollector:
             except Exception:
                 pass
 
+    async def _remove_noise(self, pcm_bytes: bytes, screen: ScreeningResult) -> ScreeningResult:
+        """雑音を消した音声で選別し直す。声が残らなければ不採用。部品が無いときと失敗したときは元の録音を使う。"""
+        if not denoise.available():
+            return screen
+        try:
+            source = _pcm48_stereo_to_float48_mono(pcm_bytes)[: int(MAX_SEGMENT_SEC * DISCORD_SR)]
+            cleaned = await asyncio.to_thread(VoiceCloneSegmentScreener.screen_signal, await denoise.denoise(source))
+        except denoise.DenoiseError as e:
+            logger.warning(f"[VoiceClone] Denoise failed, using the original recording: {e}")
+            return screen
+        # 雑音の少ない録音が選ばれ続けるよう、品質は消す前の値で比べる
+        if not cleaned.accepted:
+            return cleaned
+        # 外部の選別サービスが返した特徴量は、内蔵の特徴量と比べられないためそのまま使う
+        embedding = screen.embedding if getattr(self.screener, "selector_url", "") else cleaned.embedding
+        return replace(cleaned, quality_score=screen.quality_score, snr_db=screen.snr_db, embedding=embedding)
+
     async def _process_captured_segment_inner(
         self,
         guild_id: int,
@@ -1226,6 +1252,7 @@ class VoiceCloneCollector:
 
             # 単体上限 (12件) 到達時は保護対象以外の最低品質より +0.03 以上高品質なら自動入れ替え
             replaced_sample_id: Optional[int] = None
+            worst: Optional[Dict[str, Any]] = None
             if source_type == "auto_vc" and len(existing_samples) >= MAX_SAMPLES_PER_USER:
                 protected_ids: set[int] = set()
                 for row in all_existing:
@@ -1240,6 +1267,13 @@ class VoiceCloneCollector:
                 worst_q = float(worst.get("quality_score") or 0.0)
                 if float(screen.quality_score) < worst_q + MIN_REPLACE_QUALITY_DELTA:
                     return {"accepted": False, "reason": "sample_limit_reached"}
+
+            original_embedding = screen.embedding
+            screen = await self._remove_noise(pcm_bytes, screen)
+            if not screen.accepted:
+                return {"accepted": False, "reason": screen.reason, "duration_sec": screen.duration_sec}
+
+            if worst is not None:
                 await self._delete_sample_row_and_file(uid, worst, data_dir)
                 replaced_sample_id = int(worst["id"])
                 existing_samples = [s for s in existing_samples if int(s["id"]) != replaced_sample_id]
@@ -1250,7 +1284,8 @@ class VoiceCloneCollector:
             if emb_enc and screen.embedding:
                 try:
                     base_emb = crypto.decrypt_embedding(emb_enc, dek, uid)
-                    similarity = cosine_similarity(base_emb, screen.embedding)
+                    # 登録済みの声が雑音を消す前の録音のこともあるため、消す前後の近いほうで判定する
+                    similarity = max(cosine_similarity(base_emb, e) for e in (original_embedding, screen.embedding) if e)
                     if source_type == "auto_vc" and similarity < self.similarity_threshold:
                         return {
                             "accepted": False,

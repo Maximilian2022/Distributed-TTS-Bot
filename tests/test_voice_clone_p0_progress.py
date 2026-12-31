@@ -36,6 +36,13 @@ from src.utils.voice_clone_crypto import VoiceCloneCrypto
 from src.web.server import WebServer
 
 
+def setUpModule():
+    # 声の代わりに使う正弦波は、雑音除去が入っている環境では雑音として消されてしまう
+    env = patch.dict(os.environ, {"VOICE_DENOISE_ENABLED": "0"})
+    env.start()
+    unittest.addModuleCleanup(env.stop)
+
+
 def _make_dummy_wav(freq: float = 220.0, duration_sec: float = 0.5, sr: int = 24000) -> bytes:
     n = int(sr * duration_sec)
     samples = [int(8000 * math.sin(2.0 * math.pi * freq * i / sr)) for i in range(n)]

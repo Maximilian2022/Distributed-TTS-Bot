@@ -28,6 +28,7 @@ See the [LICENSE](LICENSE) file for the full license text.
 - **Note**: This dependency is completely optional. Distributed-TTS-Bot core operates independently without `alkana`.
 
 ### 4. Other Python / Native Libraries
+- **DeepFilterNet** (`deep-filter` binary and embedded model, included in the Docker image): MIT License or Apache License 2.0 (Copyright (c) 2021 Hendrik Schröter)
 - **google/mecari**: Apache License 2.0 (Copyright Google LLC)
 - **discord.py**: MIT License (Copyright (c) 2015-present Rapptz)
 - **aiohttp**: Apache License 2.0
