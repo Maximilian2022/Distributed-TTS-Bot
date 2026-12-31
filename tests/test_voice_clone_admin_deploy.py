@@ -554,7 +554,7 @@ class TestVoiceCloneAdminDeploy(unittest.IsolatedAsyncioTestCase):
         # 2. A-2: WAN 境界防御の例外リストに /api/worker/voice_clone/bundle が含まれること
         srv_src = Path("src/web/server.py").read_text(encoding="utf-8")
         self.assertIn('"/api/worker/voice_clone/bundle"', srv_src)
-        self.assertIn("http://192.168.11.200:50042", Path("src/web/templates/index.html").read_text(encoding="utf-8"))
+        self.assertIn("http://192.168.1.50:50042", Path("src/web/templates/index.html").read_text(encoding="utf-8"))
 
         # 3. #2: consent 二重呼出が 409 を返し既存 DEK を壊さないこと + #4 カスタム data_dir でも有効
         with patch.dict(os.environ, {}, clear=True):
