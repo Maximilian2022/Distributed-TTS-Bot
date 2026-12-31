@@ -25,6 +25,8 @@ from src.utils.mecari_bridge import (
 )
 from src.utils.async_task import safe_create_task
 from src.utils.latency_profiler import latency_profiler
+from src.tts.style_marks import carry_styles
+from src.utils.sound_effects import data_dir_of, effect_wav_24k_mono
 from src.utils.alert_service import alert_service, CATEGORY_MASTER_ENGINE, SEVERITY_WARNING, SEVERITY_CRITICAL
 from src.utils.voice_clone_crypto import (
     CLONE_PROVIDER,
@@ -1041,11 +1043,19 @@ class TTSManager:
             w.writeframes(bytes(mono_pcm))
         return out_io.getvalue()
 
+    def _build_sound_wav(self, chunk: TextChunk) -> bytes:
+        """ピー音または効果音のチャンクを、合成音声とつなげられる WAV にする。"""
+        if chunk.sfx_id:
+            return effect_wav_24k_mono(data_dir_of(self.config), chunk.sfx_id, chunk.sfx_volume)
+        return self._build_beep_wav_24k_mono(chunk.beep_duration_sec)
+
     async def _synthesize_with_beeps(
         self, text: str, speaker_id: str, pitch: str, speed: float, **kwargs: Any
     ) -> Tuple[bytes, str]:
-        """NGワードの位置にピー音を挟んで合成し、(WAV, プロバイダー) を返す。一部でも代替音声なら代替側を返す。"""
+        """NGワードの位置にピー音、効果音ワードの位置に効果音を挟んで合成し、(WAV, プロバイダー) を返す。一部でも代替音声なら代替側を返す。"""
         chunks = TextCleaner.split_at_beeps(text) if TextCleaner.has_beep(text) else [TextChunk(text=text)]
+        if is_clone_speaker_id(speaker_id):
+            chunks = carry_styles(chunks)
         spoken = [c for c in chunks if not c.is_beep]
         results = await asyncio.gather(
             *(self._synthesize_single_chunk(c.text, speaker_id, pitch, speed, **kwargs) for c in spoken)
@@ -1053,7 +1063,7 @@ class TTSManager:
         expected = self._get_voice_config(speaker_id).provider if not is_clone_speaker_id(speaker_id) else CLONE_PROVIDER
         used = next((r[1] for r in results if r[1] != expected), expected)
         wavs = iter(r[0] for r in results)
-        parts = [self._build_beep_wav_24k_mono(c.beep_duration_sec) if c.is_beep else next(wavs) for c in chunks]
+        parts = [self._build_sound_wav(c) if c.is_beep else next(wavs) for c in chunks]
         return self.concatenate_wavs(parts, [c.pause_after_ms for c in chunks]), used
 
     async def _try_local_engine(
@@ -2535,6 +2545,7 @@ class TTSManager:
                         engine=provider,
                         speaker_id=speaker_id
                     )
+                chunks = carry_styles(chunks)
             else:
                 chunks = await TextCleaner.split_into_chunks_async(
                     text,
@@ -2626,8 +2637,7 @@ class TTSManager:
 
         async def _check_chunk(i: int, ch: TextChunk):
             if getattr(ch, "is_beep", False):
-                beep_wav = self._build_beep_wav_24k_mono(getattr(ch, "beep_duration_sec", 0.4))
-                return i, ch, beep_wav, True
+                return i, ch, self._build_sound_wav(ch), True
             pre_loc = getattr(ch, "local_text", None) if (is_local and local_tts_kanji_reading) else None
             ch_cache_text = pre_loc or self.resolve_cache_text(ch.text, provider, local_tts_kanji_reading=local_tts_kanji_reading)
             resolved_chunk_texts[i] = ch_cache_text

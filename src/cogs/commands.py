@@ -1214,6 +1214,7 @@ class CommandsCog(commands.Cog):
                 "• `/userdict add|delete|list` — **あなた個人の専用単語辞書**を管理します\n"
                 "• `/dict add|delete|list` — サーバー共有の単語辞書（変更は管理者/指定ロール）\n"
                 "• `/ng add|delete|list|preset` — NGワードのピー音置換設定（変更は管理者/指定ロール）\n"
+                "• 効果音に置き換える言葉は、Web の「辞書・NGワード・効果音」で確認・登録できます（登録は管理者/指定ロール）\n"
                 "• `/ignore list|add|delete|set|reset` — 読み上げスキップ開始文字（既定 `;`）の設定\n"
                 "• 💡 発言に **❌ リアクション** を付けると AI が誤読箇所を推論しワンクリック登録を提案します"
             ),
@@ -1224,7 +1225,8 @@ class CommandsCog(commands.Cog):
             value=(
                 "• `/myvoice consent|status|delete` — 同意・状態の確認・全データの削除\n"
                 "• `/myvoice enroll|autocollect|candidates|activate` — 録音・自動収集・候補の確認・有効化\n"
-                "• `/myvoice laugh|report` — 笑い声の切り替え・不適切な利用の通報"
+                "• `/myvoice laugh|report` — 笑い声の切り替え・不適切な利用の通報\n"
+                "• `（小声）` `（叫び）` `（早口）` `（ゆっくり）` `（眠い）` `（泣）` `（棒）` — 投稿に書くと、その部分の話し方が変わります"
             ),
             inline=False,
         )

@@ -68,6 +68,7 @@ from src.utils.worker_log_collector import worker_log_collector
 from src.utils.model_manifest import build_all_models_summary, build_model_manifest
 from src.utils.voice_clone_policy import authorize_clone_use
 from src.web.custom_voice_api import CustomVoiceApiMixin
+from src.web.sound_effect_api import SoundEffectApiMixin
 from src.utils.voice_clone_composite import (
     COMPOSITE_SOURCE_TYPES,
     SINGLE_SOURCE_TYPES,
@@ -153,7 +154,7 @@ def _version_is_newer(remote: str, local: str) -> bool:
         return False
 
 
-class WebServer(CustomVoiceApiMixin):
+class WebServer(CustomVoiceApiMixin, SoundEffectApiMixin):
     @property
     def bot(self):
         if getattr(self, "_bot", None):
@@ -707,6 +708,7 @@ class WebServer(CustomVoiceApiMixin):
         self.app.router.add_post("/api/admin/hayamimi/deploy", self.api_admin_hayamimi_deploy)
         self.app.router.add_post("/api/admin/hayamimi/stop", self.api_admin_hayamimi_stop)
         self._register_custom_voice_routes(self.app.router)
+        self._register_sound_effect_routes(self.app.router)
         self.app.router.add_post("/api/preview", self.api_preview_audio)
         self.app.router.add_get("/api/voices", self.api_get_voices)
         self.app.router.add_get("/api/guilds", self.api_get_guilds)

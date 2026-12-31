@@ -19,6 +19,14 @@ from src.cache_manager import CacheManager
 from src.tts.manager import TTSManager, get_audio_with_meta
 from src.tts.base import NothingToSpeakError
 from src.utils.skip_words import is_skip_word
+from src.utils.sound_effects import (
+    USER_COOLDOWN_SEC,
+    SoundEffectMatcher,
+    data_dir_of,
+    delete_guild_effects,
+    effect_pcm_48k_stereo,
+    get_matcher,
+)
 from src.utils.text_cleaner import TextCleaner
 from src.utils.deduplicator import Deduplicator
 from src.utils.async_task import safe_create_task
@@ -36,6 +44,7 @@ from src.utils.voice_clone_storage import purge_user_voice_clone_all
 from src.stt.voice_clone_collector import VoiceCloneCollector
 from src.tts.emotion import CURRENT_MOOD, resolve_mood
 from src.tts.laugh import CURRENT_LAUGH_PLAN, build_laugh_plan, detect_laugh
+from src.tts.style_marks import WHISPER_VOLUME, is_whisper_only, strip_style_marks
 from src.stt.hayamimi_client import (
     HayamimiTranslator,
     extract_translation_output,
@@ -374,6 +383,16 @@ CONSERVATIVE_PLAY_SEC_PER_CHAR = 0.12  # 未投入パーツの再生長見積り
 MIN_LOCAL_TRY_SEC = 0.3                # 投機締切の下限 (合成開始からの最低試行時間)
 
 
+def _chunk_log_fields(chunk: Any) -> Dict[str, Any]:
+    """レイテンシ記録に載せる、チャンクの内容と種類"""
+    if getattr(chunk, "sfx_id", 0):
+        return {"text": "🔔 [効果音]", "char_count": 3, "role": "beep"}
+    if getattr(chunk, "is_beep", False):
+        return {"text": "🚫 [自主規制ピー音]", "char_count": 3, "role": "beep"}
+    role = "name" if getattr(chunk, "is_name_prefix", False) else "body"
+    return {"text": chunk.text, "char_count": len(chunk.text), "role": role}
+
+
 def _conservative_play_sec(chunk: Any) -> float:
     if getattr(chunk, "is_beep", False):
         return float(getattr(chunk, "beep_duration_sec", 0.4) or 0.4)
@@ -555,6 +574,8 @@ class GuildVCState:
         self.pending_clone_tasks: Set[asyncio.Task] = set()
         # 本人がキャンセルした時刻。これ以前に受信した投稿は、翻訳や合成の途中でも読み上げない
         self.cancelled_at: Dict[int, float] = {}
+        # 本人が最後に効果音を鳴らした時刻 (続けて鳴らせる間隔の判定用)
+        self.sound_effect_used_at: Dict[int, float] = {}
         # 直前の読み上げが終わった時刻。前の人を待った時間と、合成を待った時間を分けるために使う
         self.last_finished_at: float = 0.0
 
@@ -1832,7 +1853,7 @@ class VCHandlerCog(commands.Cog):
                             t_recv = getattr(item, "received_at", t_dequeued)
                             latency_tracker.record(
                                 user_name=item.user_name,
-                                text=item.text,
+                                text=TextCleaner.display_text(item.text),
                                 speaker_name=spk_name,
                                 provider=meta.get("provider", "unknown"),
                                 worker_label=meta.get("worker", "unknown"),
@@ -1853,7 +1874,7 @@ class VCHandlerCog(commands.Cog):
                                     "speaker_id": item.speaker_id,
                                     "expected_provider": _expected_provider(item, voice_cfg),
                                     "clone_failed_ms": item.clone_synth_ms if item.clone_failed else 0.0,
-                                    "full_text": item.text,
+                                    "full_text": TextCleaner.display_text(item.text),
                                 },
                                 **clone_timing,
                             )
@@ -2070,9 +2091,12 @@ class VCHandlerCog(commands.Cog):
         ):
             t_s = time.time()
             if getattr(ch, "is_beep", False):
-                beep_pcm = get_beep_pcm(getattr(ch, "beep_duration_sec", 0.4))
+                if getattr(ch, "sfx_id", 0):
+                    sound_pcm = effect_pcm_48k_stereo(data_dir_of(self.config), ch.sfx_id, ch.sfx_volume)
+                else:
+                    sound_pcm = get_beep_pcm(getattr(ch, "beep_duration_sec", 0.4))
                 t_e = time.time()
-                return ch, beep_pcm, "beep", "local", True, t_s, t_e, False, []
+                return ch, sound_pcm, "beep", "local", True, t_s, t_e, False, []
 
             live_buf_sec = getattr(stream_source, "buffer_remaining_seconds", 0.0)
             total_headroom = max(est_headroom_sec, live_buf_sec)
@@ -2224,9 +2248,7 @@ class VCHandlerCog(commands.Cog):
             c0_audio_duration = round(dur0 * 1000, 1)
             chunks_meta.append({
                 "chunk_index": 0,
-                "text": first_chunk.text if not getattr(first_chunk, "is_beep", False) else "🚫 [自主規制ピー音]",
-                "char_count": len(first_chunk.text) if not getattr(first_chunk, "is_beep", False) else 3,
-                "role": "name" if getattr(first_chunk, "is_name_prefix", False) else ("beep" if getattr(first_chunk, "is_beep", False) else "body"),
+                **_chunk_log_fields(first_chunk),
                 "provider": c0_prov,
                 "worker": c0_worker,
                 "is_cached": c0_cached,
@@ -2371,9 +2393,7 @@ class VCHandlerCog(commands.Cog):
                         init_buffer_ms = round(total_audio_duration * 1000, 1)
                         chunks_meta.append({
                             "chunk_index": 1,
-                            "text": ch1.text,
-                            "char_count": len(ch1.text),
-                            "role": "body",
+                            **_chunk_log_fields(ch1),
                             "provider": p1,
                             "worker": w1,
                             "is_cached": c1,
@@ -2418,9 +2438,7 @@ class VCHandlerCog(commands.Cog):
                             init_buffer_ms = round(total_audio_duration * 1000, 1)
                             chunks_meta.append({
                                 "chunk_index": 1,
-                                "text": ch1.text,
-                                "char_count": len(ch1.text),
-                                "role": "body",
+                                **_chunk_log_fields(ch1),
                                 "provider": p1,
                                 "worker": w1,
                                 "is_cached": c1,
@@ -2495,9 +2513,7 @@ class VCHandlerCog(commands.Cog):
                 buf_rem_rounded = round(buffer_remaining_ms, 1)
                 chunks_meta.append({
                     "chunk_index": chunk_idx,
-                    "text": ch.text if not getattr(ch, "is_beep", False) else "🚫 [自主規制ピー音]",
-                    "char_count": len(ch.text) if not getattr(ch, "is_beep", False) else 3,
-                    "role": "beep" if getattr(ch, "is_beep", False) else "body",
+                    **_chunk_log_fields(ch),
                     "provider": p,
                     "worker": w,
                     "is_cached": c,
@@ -2566,7 +2582,7 @@ class VCHandlerCog(commands.Cog):
 
                 latency_tracker.record(
                     user_name=item.user_name,
-                    text=item.text,
+                    text=TextCleaner.display_text(item.text),
                     speaker_name=spk_name,
                     provider=primary_prov,
                     worker_label=primary_worker,
@@ -2598,7 +2614,7 @@ class VCHandlerCog(commands.Cog):
                         "speaker_id": item.speaker_id,
                         "expected_provider": _expected_provider(item, voice_cfg),
                         "clone_failed_ms": item.clone_synth_ms if item.clone_failed else 0.0,
-                        "full_text": item.text,
+                        "full_text": TextCleaner.display_text(item.text),
                     },
                 )
             except Exception as lat_err:
@@ -2801,8 +2817,11 @@ class VCHandlerCog(commands.Cog):
             guild=message.guild,
             dictionary_entries=dict_words,
             ng_words=ng_words,
-            max_length=max_length
+            max_length=max_length,
+            sound_effects=await self._sound_effects_for(message, state, t_received),
         )
+        if self.text_cleaner.last_sound_effect_count:
+            state.sound_effect_used_at[message.author.id] = t_received
 
         if not cleaned_body:
             return
@@ -2886,6 +2905,18 @@ class VCHandlerCog(commands.Cog):
                 self._translate_and_reply_message(message, translate_lang),
                 name=f"tts_translate_{message.id}"
             )
+
+    async def _sound_effects_for(
+        self, message: discord.Message, state: GuildVCState, t_received: float
+    ) -> Optional[SoundEffectMatcher]:
+        """この投稿に使う効果音ワード。同じ人が続けて鳴らしているときは None (言葉をそのまま読む)。"""
+        if t_received - state.sound_effect_used_at.get(message.author.id, 0.0) < USER_COOLDOWN_SEC:
+            return None
+        try:
+            return await get_matcher(self.db, data_dir_of(self.config), message.guild.id)
+        except Exception as e:
+            logger.warning(f"[SoundEffect] Skipped in guild {message.guild.id}: {e}")
+            return None
 
     async def _handle_skip_word(
         self, message: discord.Message, state: GuildVCState, vc: discord.VoiceClient, t_received: float
@@ -3441,7 +3472,7 @@ class VCHandlerCog(commands.Cog):
 
                 if cleaned_author:
                     # NGワードピー音プレースホルダーが含まれる場合は事前キャッシュを行わない（発言時に動的PCMフィードするため）
-                    if '<<__BEEP' in cleaned_author or '<<ピー音' in cleaned_author:
+                    if TextCleaner.has_beep(cleaned_author):
                         return
                     name_prefix = f"{cleaned_author}、"
                     local_kanji = bool(guild_settings.get("local_tts_kanji_reading", 1))
@@ -4148,6 +4179,7 @@ class VCHandlerCog(commands.Cog):
         data_dir = getattr(self.config, "data_dir", None) or str(Path(getattr(self.config, "db_path", "data/bot.db")).parent)
         if not VoiceCloneCrypto(data_dir=data_dir).is_enabled() or not hasattr(self.db, "is_voice_clone_active_for_epoch"):
             item.speaker_id = fallback_spk
+            item.text = strip_style_marks(item.text)
             await state.enqueue_bounded(item)
             if state.play_task is None or state.play_task.done():
                 state.play_task = safe_create_task(self._playback_loop(guild, state), name=f"playback_loop_{guild.id}")
@@ -4161,6 +4193,7 @@ class VCHandlerCog(commands.Cog):
         )
         if grant is None:
             item.speaker_id = fallback_spk
+            item.text = strip_style_marks(item.text)
             await state.enqueue_bounded(item)
             if state.play_task is None or state.play_task.done():
                 state.play_task = safe_create_task(self._playback_loop(guild, state), name=f"playback_loop_{guild.id}")
@@ -4194,6 +4227,7 @@ class VCHandlerCog(commands.Cog):
 
         def _use_fallback_speaker() -> None:
             item.speaker_id = fallback_spk
+            item.text = strip_style_marks(item.text)  # 既定の話者が「小声」などの印を読み上げないようにする
             item.pre_synthesized_audio_path = None
             item.clone_profile_epoch = None
             item.clone_share_epoch = None
@@ -4262,6 +4296,8 @@ class VCHandlerCog(commands.Cog):
                     item.clone_profile_epoch = prof_epoch
                     item.clone_share_epoch = prof_share_epoch
                     item.clone_meta = dict(meta)
+                    if is_whisper_only(item.text):
+                        item.volume *= WHISPER_VOLUME
                 else:
                     _use_fallback_speaker()
             except asyncio.CancelledError:
@@ -4555,6 +4591,7 @@ class VCHandlerCog(commands.Cog):
                 await delete_guild_custom_voices(
                     self.db, self.cache_manager, self.config.data_dir, guild.id, self.config.default_speaker or "nanami"
                 )
+                await delete_guild_effects(self.db, data_dir_of(self.config), guild.id)
         except Exception as e:
             logger.warning(f"[CustomVoice] on_guild_remove cleanup failed for guild {getattr(guild, 'id', None)}: {e}")
         if self.bot_index != 1:

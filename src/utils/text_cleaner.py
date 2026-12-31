@@ -357,8 +357,13 @@ _TRAILING_MARKS_CHARS = "!！?？~〜ーwｗ \t\r\n\u3000。、"
 _TRAILING_MARKS_NO_QUES_CHARS = "!！~〜ーwｗ \t\r\n\u3000。、"
 _QUESTION_CHARS = "?？"
 _RE_HAS_QUES = re.compile(r'[?？]')
-_RE_BEEP_TAG = re.compile(r'<<(?:\u30d4\u30fc\u97f3|__BEEP)(?::(\d+))?(?:__)?>>')
-_RE_BEEP_SPLIT = re.compile(r'(<<(?:\u30d4\u30fc\u97f3|__BEEP)(?::\d+)?(?:__)?>>)')
+# 音に置き換える部分の目印。NGワードのピー音 (文字数) と、効果音 (ID : 長さ ms : 音量 %) の 2 種類
+_RE_BEEP_TAG = re.compile(r'<<(?:(?:\u30d4\u30fc\u97f3|__BEEP)(?::(\d+))?(?:__)?|__SFX:(\d+):(\d+):(\d+)__)>>')
+_RE_BEEP_SPLIT = re.compile(r'(<<(?:(?:\u30d4\u30fc\u97f3|__BEEP)(?::\d+)?(?:__)?|__SFX:\d+:\d+:\d+__)>>)')
+_RE_SFX_TAG = re.compile(r'<<__SFX:[\d:]*__>>')
+# 前処理の途中だけ、効果音の位置を 1 文字で表す (辞書や文字数制限の影響を受けないようにする)
+_SFX_PLACEHOLDER_BASE = 0xF0000
+_RE_SFX_PLACEHOLDER = re.compile('[\U000F0000-\U000F00FF]')
 
 # 句読点なし多段チャンキング & 30文字ハードキャップ用の事前コンパイル定数 (PERF-3)
 _MAX_CHUNK_CHARS = 30
@@ -528,6 +533,8 @@ class TextChunk:
     is_name_prefix: bool = False
     is_beep: bool = False
     beep_duration_sec: float = 0.4
+    sfx_id: int = 0  # 効果音の ID (0 はピー音)
+    sfx_volume: float = 1.0
     is_followed_by_beep: bool = False
     local_text: Optional[str] = None
     precomputed_query: Optional[Dict[str, Any]] = None
@@ -548,6 +555,7 @@ class TextCleaner:
         self.last_detected_unknown_words: List[str] = []
         self.last_detected_ng_words: List[str] = []
         self.last_matched_dict_words: List[str] = []
+        self.last_sound_effect_count: int = 0
 
     def should_ignore(self, message: discord.Message, ignore_prefixes: Optional[List[str]] = None) -> bool:
         """無視すべきメッセージ（Botの発言、コマンド行、除外プレフィックス等）かを判定"""
@@ -587,12 +595,14 @@ class TextCleaner:
         guild: Optional[discord.Guild] = None,
         dictionary_entries: Optional[List[Tuple[str, str]]] = None,
         ng_words: Optional[List[str]] = None,
-        max_length: Optional[int] = None
+        max_length: Optional[int] = None,
+        sound_effects: Optional[Any] = None,
     ) -> str:
         """
         要件に基づくテキストの前処理・サニタイズを実施
         """
-        text = raw_text
+        # 投稿に目印そのものが書かれていても、効果音として扱わない
+        text = _RE_SFX_PLACEHOLDER.sub("", _RE_SFX_TAG.sub("", raw_text))
 
         # 1. メンションの置換
         if guild:
@@ -652,6 +662,15 @@ class TextCleaner:
         else:
             self.last_detected_ng_words = []
 
+        # 4.6. 効果音ワードの置換 (ピー音の目印の中は対象にしない)
+        effects: List[Any] = []
+        if sound_effects is not None:
+            text = "".join(
+                seg if _RE_BEEP_TAG.fullmatch(seg) else sound_effects.replace(seg, effects, _SFX_PLACEHOLDER_BASE)
+                for seg in _RE_BEEP_SPLIT.split(text)
+            )
+        self.last_sound_effect_count = len(effects)
+
         # 5. 単語辞書置換 (個人辞書・サーバー個別辞書優先 + 全サーバー共通日本語/ゲーム用語辞書)
         matched_dict: List[str] = []
         text = self.apply_dictionary(text, dictionary_entries, matched_words_out=matched_dict)
@@ -679,6 +698,8 @@ class TextCleaner:
             if len(text) > cut_pos:
                 text = text[:cut_pos].rstrip() + " 以下略"
 
+        if effects:
+            text = _RE_SFX_PLACEHOLDER.sub(lambda m: effects[ord(m.group(0)) - _SFX_PLACEHOLDER_BASE].tag, text)
         return text
 
     def clean_with_metadata(
@@ -1985,7 +2006,28 @@ class TextCleaner:
 
     @staticmethod
     def has_beep(text: str) -> bool:
+        """ピー音または効果音の目印を含むか"""
         return bool(_RE_BEEP_TAG.search(text or ""))
+
+    @staticmethod
+    def display_text(text: str) -> str:
+        """記録・表示用に、効果音の目印を読める言葉に置き換える"""
+        return _RE_SFX_TAG.sub("[効果音]", text or "")
+
+    @staticmethod
+    def _append_sound_chunk(chunks: List[TextChunk], m: re.Match, **kwargs: Any) -> None:
+        """目印を音のチャンクにして加える。続けて並ぶピー音は 1 つにまとめる。"""
+        if m.group(2):
+            chunks.append(TextChunk(
+                text="", pause_after_ms=40, is_beep=True, beep_duration_sec=int(m.group(3)) / 1000.0,
+                sfx_id=int(m.group(2)), sfx_volume=int(m.group(4)) / 100.0, **kwargs,
+            ))
+            return
+        sec = calc_beep_duration(int(m.group(1) or 3))
+        if chunks and chunks[-1].is_beep and not chunks[-1].sfx_id:
+            chunks[-1].beep_duration_sec = min(2.0, chunks[-1].beep_duration_sec + sec)
+        else:
+            chunks.append(TextChunk(text="", pause_after_ms=40, is_beep=True, beep_duration_sec=sec, **kwargs))
 
     @staticmethod
     def split_at_beeps(text: str) -> List[TextChunk]:
@@ -1995,14 +2037,10 @@ class TextCleaner:
             seg = seg.strip()
             m = _RE_BEEP_TAG.fullmatch(seg)
             if m:
-                sec = calc_beep_duration(int(m.group(1) or 3))
-                if chunks and chunks[-1].is_beep:
-                    chunks[-1].beep_duration_sec = min(2.0, chunks[-1].beep_duration_sec + sec)
-                    continue
-                if chunks:
+                if chunks and not chunks[-1].is_beep:
                     chunks[-1].is_followed_by_beep = True
                     chunks[-1].pause_after_ms = 20
-                chunks.append(TextChunk(text="", pause_after_ms=40, is_beep=True, beep_duration_sec=sec))
+                TextCleaner._append_sound_chunk(chunks, m)
             elif re.search(r"\w", seg):
                 after_beep = bool(chunks) and chunks[-1].is_beep
                 chunks.append(TextChunk(text=seg.lstrip("、。，．！？!? ") if after_beep else seg))
@@ -2080,7 +2118,7 @@ class TextCleaner:
         if author_prefix:
             prefix = author_prefix.strip()
             if prefix:
-                if '<<__BEEP' in prefix or '<<ピー音' in prefix:
+                if TextCleaner.has_beep(prefix):
                     parts = _RE_BEEP_SPLIT.split(prefix)
                     for p_idx, p in enumerate(parts):
                         p_clean = p.strip()
@@ -2088,9 +2126,7 @@ class TextCleaner:
                             continue
                         m = _RE_BEEP_TAG.match(p_clean)
                         if m:
-                            char_count = int(m.group(1)) if m.group(1) else 3
-                            beep_sec = calc_beep_duration(char_count)
-                            chunks.append(TextChunk(text="", pause_after_ms=40, is_beep=True, beep_duration_sec=beep_sec, is_name_prefix=True))
+                            TextCleaner._append_sound_chunk(chunks, m, is_name_prefix=True)
                         else:
                             if _RE_HAS_READABLE.search(p_clean):
                                 is_before_beep = (p_idx + 1 < len(parts) and bool(_RE_BEEP_TAG.match(parts[p_idx + 1].strip())))
@@ -2107,7 +2143,7 @@ class TextCleaner:
 
         # 2. 本文の処理: NGワードピー音プレースホルダー (<<__BEEP...>> / <<ピー音...>>) の先行抽出
         is_first_plain_seg = True
-        if '<<__BEEP' in text or '<<ピー音' in text:
+        if TextCleaner.has_beep(text):
             raw_segments = _RE_BEEP_SPLIT.split(text)
             for s_idx, seg in enumerate(raw_segments):
                 clean_s = seg.strip()
@@ -2116,13 +2152,7 @@ class TextCleaner:
 
                 m = _RE_BEEP_TAG.match(clean_s)
                 if m:
-                    char_count = int(m.group(1)) if m.group(1) else 3
-                    beep_sec = calc_beep_duration(char_count)
-                    # 連続するNGワードは1つの持続ピー音にマージして自然に発話
-                    if chunks and chunks[-1].is_beep:
-                        chunks[-1].beep_duration_sec = min(2.0, chunks[-1].beep_duration_sec + beep_sec)
-                    else:
-                        chunks.append(TextChunk(text="", pause_after_ms=40, is_beep=True, beep_duration_sec=beep_sec))
+                    TextCleaner._append_sound_chunk(chunks, m)
                 else:
                     # 次の非空セグメントがBEEPタグかどうかを先読み
                     next_is_beep = False
@@ -2154,7 +2184,7 @@ class TextCleaner:
 
         # 分割結果が空なら全文を1パーツとして扱う (ただし発音可能文字を1文字も含まない記号列は除外)
         if not chunks and text.strip():
-            if '<<__BEEP' in text or '<<ピー音' in text:
+            if TextCleaner.has_beep(text):
                 chunks.append(TextChunk(text="", pause_after_ms=0, is_beep=True))
             elif _RE_HAS_READABLE.search(text):
                 chunks.append(TextChunk(text=text.strip(), pause_after_ms=0))

@@ -32,6 +32,7 @@ from src.cache_manager import validate_wav_bytes
 from src.tts.emotion import CURRENT_MOOD, apply_mood
 from src.tts.laugh import CURRENT_LAUGH_PLAN, LAUGH_SOURCE_TYPE, render_laugh_marks
 from src.tts.node_pool import voice_clone_host_busy_context
+from src.tts.style_marks import apply_styles, has_style_mark, strip_style_marks
 from src.utils.async_task import safe_create_task
 from src.utils.text_cleaner import get_sudachi_tokenizer
 from src.utils.voice_clone_composite import append_laugh_clips
@@ -145,7 +146,7 @@ def _normalize_with_sudachi(text: str) -> str:
 
 def normalize_for_chatterbox_ja(text: str) -> str:
     """Chatterbox Multilingual 日本語向け前処理 (Mecari 優先 + SudachiPy フォールバック + NFKD)。"""
-    cleaned = str(text or "").strip()
+    cleaned = strip_style_marks(str(text or "").strip())
     if not cleaned:
         return ""
     cleaned = _strip_trailing_laugh_w(cleaned).strip()
@@ -195,6 +196,7 @@ def prepare_raw_text_ja(text: str) -> str:
 
     `[...]` / `<...>` は演技指示タグとして解釈されるため、発言内の括弧は記号だけ取り除く。
     `CURRENT_LAUGH_PLAN` があれば「笑」「w」を笑い声のタグに置き換え、`CURRENT_MOOD` の話し方タグを付ける。
+    「（小声）」などの印があるときは、自動の話し方より印を優先する。
     """
     plan = CURRENT_LAUGH_PLAN.get()
     marked = render_laugh_marks(str(text or "").replace(_LAUGH_MARK, "").strip(), plan, _LAUGH_MARK)
@@ -204,6 +206,8 @@ def prepare_raw_text_ja(text: str) -> str:
         tagged = cleaned.replace(_LAUGH_MARK, plan.tag)
         # エンジンの文字数上限を超える場合は、本文を優先して笑い声を諦める
         result = tagged if len(tagged) <= _ENGINE_MAX_TEXT_LEN else cleaned.replace(_LAUGH_MARK, "").strip()
+    if has_style_mark(result) and (styled := apply_styles(result, _ENGINE_MAX_TEXT_LEN)) != result:
+        return styled
     return apply_mood(result, CURRENT_MOOD.get(), _ENGINE_MAX_TEXT_LEN)
 
 

@@ -169,14 +169,16 @@ async def _run(cmd: Sequence[str], timeout: float, cwd: Optional[str] = None) ->
             await proc.wait()
 
 
-async def decode_audio_file(path: Union[str, Path]) -> np.ndarray:
-    """音声・動画ファイルの最初の音声トラックを 24kHz mono の float32 にする。"""
+async def decode_audio_file(
+    path: Union[str, Path], sample_rate: int = _TARGET_SR, max_sec: int = _MAX_DECODE_SEC
+) -> np.ndarray:
+    """音声・動画ファイルの最初の音声トラックを mono の float32 (既定 24kHz) にする。"""
     cmd = [
         "ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-threads", "1",
         "-protocol_whitelist", "file", "-format_whitelist", _FORMAT_WHITELIST,
         "-i", f"file:{path}",
-        "-map", "0:a:0", "-vn", "-sn", "-dn", "-t", str(_MAX_DECODE_SEC),
-        "-ac", "1", "-ar", str(_TARGET_SR), "-f", "s16le", "pipe:1",
+        "-map", "0:a:0", "-vn", "-sn", "-dn", "-t", str(max_sec),
+        "-ac", "1", "-ar", str(sample_rate), "-f", "s16le", "pipe:1",
     ]
     try:
         code, out, err = await _run(cmd, _DECODE_TIMEOUT_SEC)

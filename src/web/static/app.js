@@ -77,6 +77,7 @@ const SUBTAB_MAPPING = {
   // 旧タブ名/サブタブ名 -> { parent: 親タブID, subtab: サブタブID }
   "dict": { parent: "words", subtab: "dict" },
   "ng": { parent: "words", subtab: "ng" },
+  "sound-effects": { parent: "words", subtab: "sound-effects" },
   "words": { parent: "words", subtab: "dict" },
   "my-dict": { parent: "words", subtab: "my-dict" },
   "common-dict": { parent: "words", subtab: "common-dict" },
@@ -213,6 +214,9 @@ function triggerTabDataLoad(activeSubOrTab) {
   }
   if (activeSubOrTab === "ng") {
     if (currentGuildId) loadNgWords(currentGuildId);
+  }
+  if (activeSubOrTab === "sound-effects") {
+    loadSoundEffects();
   }
   if (activeSubOrTab === "config") {
     if (currentGuildId) loadBotConfig(currentGuildId);
@@ -416,6 +420,7 @@ async function switchGuild(guildId) {
   if (typeof loadEnglishDict === "function") loadEnglishDict();
   if (typeof loadCommonDict === "function") loadCommonDict();
   loadNgWords(currentGuildId);
+  loadSoundEffects();
   loadUserProfile(currentGuildId);
   loadVoices();
   Promise.all([loadCustomVoices(), loadVoiceSharePolicy()]).then(updateServerVoicesNotice);
@@ -956,7 +961,7 @@ async function loadCloneTension(speakerId) {
     const note = document.createElement("div");
     note.style.cssText = "font-size:11px;color:var(--text-muted);margin-top:4px;";
     note.textContent = data.supported
-      ? "選ぶとすぐに保存され、試聴にも反映されます。自動では「！」や言葉から話し方を選びます。"
+      ? "選ぶとすぐに保存され、試聴にも反映されます。自動では「！」や言葉から話し方を選びます。投稿に「（小声）」「（叫び）」「（泣）」などと書くと、その部分だけ話し方を変えられます。"
       : "Irodori エンジンが動いているときだけ使えます。";
 
     let saved = data.tension;
@@ -1280,6 +1285,182 @@ async function testPreviewAudio() {
     showToast("音声試聴中に通信エラーが発生しました", "error");
     btn.disabled = false;
     btn.textContent = "試聴する 🔊";
+  }
+}
+
+// --- 効果音 ---
+
+const SOUND_EFFECT_MODES = [["anywhere", "文の中でも鳴らす"], ["alone", "その言葉だけの投稿で鳴らす"]];
+const SOUND_EFFECT_VOLUMES = [25, 50, 75, 100, 125, 150, 200];
+
+async function soundEffectRequest(path = "", options = {}) {
+  const res = await fetch(`/api/sound_effects${path}?guild_id=${encodeURIComponent(currentGuildId || "")}`, {
+    credentials: "same-origin",
+    ...options,
+  });
+  if (res.ok) return res;
+  const body = await res.json().catch(() => ({}));
+  throw new Error(body.error || "通信に失敗しました。時間をおいて試してください。");
+}
+
+async function loadSoundEffects() {
+  const list = document.getElementById("sound-effect-list");
+  if (!list || !currentGuildId) return;
+  const guildId = currentGuildId;
+  try {
+    const data = await (await soundEffectRequest()).json();
+    if (guildId !== currentGuildId) return;
+    const effects = data.effects || [];
+    document.getElementById("sound-effect-register-card").style.display = data.can_edit ? "block" : "none";
+    document.getElementById("sound-effect-count").textContent = `${effects.length}件`;
+    const mode = document.getElementById("sound-effect-mode");
+    if (!mode.options.length) SOUND_EFFECT_MODES.forEach(([id, label]) => mode.add(new Option(label, id)));
+    if (effects.length === 0) {
+      const empty = document.createElement("div");
+      empty.style.cssText = "font-size:13px;color:var(--text-muted);";
+      empty.textContent = "まだ登録がありません。";
+      list.replaceChildren(empty);
+      return;
+    }
+    list.replaceChildren(...effects.map(e => buildSoundEffectRow(e, data.can_edit)));
+  } catch (e) {
+    console.error("Failed to load sound effects:", e);
+  }
+}
+
+function buildSoundEffectRow(effect, canEdit) {
+  const title = effect.words.join("、");
+  const row = document.createElement("div");
+  row.style.cssText = "display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;padding:12px 14px;border:1px solid var(--border-color);border-radius:8px;background:rgba(0,0,0,0.2);";
+
+  const info = document.createElement("div");
+  info.style.cssText = "flex:1 1 220px;min-width:0;";
+  const name = document.createElement("div");
+  name.style.cssText = "font-weight:700;font-size:14px;overflow-wrap:anywhere;";
+  name.textContent = title;
+  const meta = document.createElement("div");
+  meta.style.cssText = "font-size:12px;color:var(--text-muted);margin-top:3px;";
+  const modeLabel = (SOUND_EFFECT_MODES.find(([id]) => id === effect.match_mode) || ["", ""])[1];
+  const notes = [`${effect.duration_sec}秒`, modeLabel];
+  if (!effect.enabled) notes.push("停止中");
+  if (!effect.available) notes.push("音声ファイルが見つからないため、言葉のまま読み上げます");
+  meta.textContent = notes.join("・");
+  info.append(name, meta);
+
+  const actions = document.createElement("div");
+  actions.style.cssText = "display:flex;flex-wrap:wrap;gap:10px;align-items:center;";
+  const button = (label, style, onclick) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = `btn ${style} btn-sm`;
+    b.textContent = label;
+    b.onclick = onclick;
+    return b;
+  };
+
+  if (canEdit) {
+    const enabledLabel = document.createElement("label");
+    enabledLabel.style.cssText = "display:flex;gap:6px;align-items:center;font-size:13px;cursor:pointer;";
+    const enabled = document.createElement("input");
+    enabled.type = "checkbox";
+    enabled.checked = effect.enabled;
+    enabled.onchange = () => updateSoundEffect(effect, { enabled: enabled.checked });
+    enabledLabel.append(enabled, "使う");
+
+    const select = (label, options, value, onchange) => {
+      const s = document.createElement("select");
+      s.className = "form-input";
+      s.style.cssText = "width:auto;font-size:12px;padding:5px 8px;";
+      s.setAttribute("aria-label", `${title} の${label}`);
+      options.forEach(([id, text]) => s.add(new Option(text, id)));
+      s.value = String(value);
+      s.onchange = () => onchange(s.value);
+      return s;
+    };
+    const volumes = [...new Set([...SOUND_EFFECT_VOLUMES, effect.volume])].sort((a, b) => a - b);
+    actions.append(
+      enabledLabel,
+      select("鳴らす条件", SOUND_EFFECT_MODES, effect.match_mode, v => updateSoundEffect(effect, { match_mode: v })),
+      select("音量", volumes.map(v => [String(v), `音量 ${v}%`]), effect.volume, v => updateSoundEffect(effect, { volume: Number(v) })),
+    );
+  }
+  const preview = button("試聴", "btn-secondary", () => previewSoundEffect(effect));
+  preview.disabled = !effect.available;
+  actions.append(preview);
+  if (canEdit) {
+    actions.append(
+      button("言葉を変更", "btn-secondary", () => {
+        const next = prompt("言葉（「、」で区切って10個まで）", title);
+        if (next !== null && next.trim() && next.trim() !== title) updateSoundEffect(effect, { words: next });
+      }),
+      button("削除", "btn-danger", async () => {
+        if (!confirm(`効果音「${title}」を削除しますか？`)) return;
+        try {
+          await soundEffectRequest(`/${effect.id}`, { method: "DELETE" });
+          showToast(`「${title}」を削除しました`, "success");
+        } catch (e) {
+          showToast(e.message, "error");
+        }
+        loadSoundEffects();
+      }),
+    );
+  }
+  row.append(info, actions);
+  return row;
+}
+
+async function updateSoundEffect(effect, changes) {
+  try {
+    await soundEffectRequest(`/${effect.id}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(changes),
+    });
+    showToast("効果音の設定を変更しました", "success");
+  } catch (e) {
+    showToast(e.message, "error");
+  }
+  await loadSoundEffects();
+}
+
+async function previewSoundEffect(effect) {
+  try {
+    const url = URL.createObjectURL(await (await soundEffectRequest(`/${effect.id}/audio`)).blob());
+    previewAudio.onended = () => URL.revokeObjectURL(url);
+    previewAudio.src = url;
+    previewAudio.volume = Math.min(1, effect.volume / 200); // 200% まで差がわかるように、半分の音量を基準にする
+    await previewAudio.play();
+  } catch (e) {
+    showToast(e.message, "error");
+  }
+}
+
+async function submitSoundEffect(event) {
+  event.preventDefault();
+  const file = document.getElementById("sound-effect-file").files[0];
+  const words = document.getElementById("sound-effect-words").value.trim();
+  if (!file || !words) return;
+  if (file.size > 10 * 1024 * 1024) {
+    showToast("ファイルは10MB以内にしてください", "error");
+    return;
+  }
+  const body = new FormData(); // サーバーは言葉を先に検証するため、ファイルは最後に入れる
+  body.append("words", words);
+  body.append("match_mode", document.getElementById("sound-effect-mode").value);
+  body.append("file", file);
+  const button = document.getElementById("sound-effect-submit");
+  button.disabled = true;
+  button.textContent = "登録中...";
+  try {
+    await soundEffectRequest("", { method: "POST", body });
+    event.target.reset();
+    showToast("効果音を登録しました", "success");
+    await loadSoundEffects();
+  } catch (e) {
+    showToast(e.message, "error");
+  } finally {
+    button.disabled = false;
+    button.textContent = "登録する";
   }
 }
 

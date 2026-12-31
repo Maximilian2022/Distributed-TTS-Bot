@@ -211,6 +211,7 @@ class Database:
         self._dict_cache: Dict[int, Tuple[float, List[Tuple[str, str]]]] = {}
         self._user_dict_cache: Dict[int, Tuple[float, List[Tuple[str, str]]]] = {}
         self._ng_words_cache: Dict[int, Tuple[float, List[str]]] = {}
+        self._sound_effects_cache: Dict[int, Tuple[float, Tuple[Dict[str, Any], ...]]] = {}
         self._user_settings_cache: Dict[Tuple[int, int], Tuple[float, Optional[Dict[str, Any]]]] = {}
         self._cache_ttl: float = 300.0  # 5分間キャッシュ
         self._metric_delete_counter: int = 0
@@ -251,10 +252,12 @@ class Database:
             self._guild_settings_cache.clear()
             self._dict_cache.clear()
             self._ng_words_cache.clear()
+            self._sound_effects_cache.clear()
         else:
             self._guild_settings_cache.pop(guild_id, None)
             self._dict_cache.pop(guild_id, None)
             self._ng_words_cache.pop(guild_id, None)
+            self._sound_effects_cache.pop(guild_id, None)
             if guild_id == 0:
                 self._dict_cache.clear()
 
@@ -1019,6 +1022,22 @@ class Database:
                     UNIQUE (guild_id, name)
                 )
             """)
+
+            # AUTOINCREMENT: 削除した効果音の ID を再利用しない (古いキャッシュ音声との取り違えを防ぐ)
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS sound_effects (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id INTEGER NOT NULL,
+                    words TEXT NOT NULL,
+                    match_mode TEXT NOT NULL DEFAULT 'anywhere',
+                    volume INTEGER NOT NULL DEFAULT 100,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    duration_ms INTEGER NOT NULL,
+                    created_by INTEGER NOT NULL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            await db.execute("CREATE INDEX IF NOT EXISTS idx_sound_effects_guild ON sound_effects(guild_id);")
 
             # マイグレーション: 全ユーザーの話者を Azure / GCP クラウドプールから再選定
             async with db.execute("SELECT 1 FROM schema_migrations WHERE version = '20261002_reassign_cloud_speakers'") as cur:
@@ -5202,6 +5221,59 @@ class Database:
         for au in affected:
             self.invalidate_user_cache(user_id=au)
         return {"deleted_shares": deleted_shares, "reset_settings": reset_gu + reset_u}
+
+    # --- 効果音ワード ---
+
+    async def list_sound_effects(self, guild_id: int) -> Tuple[Dict[str, Any], ...]:
+        """サーバーの効果音。内容が変わるまで同じ tuple を返す。"""
+        gid = int(guild_id)
+        cached = self._sound_effects_cache.get(gid)
+        if cached is not None and time.time() - cached[0] < self._cache_ttl:
+            return cached[1]
+        async with self.get_connection() as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute("SELECT * FROM sound_effects WHERE guild_id = ? ORDER BY id", (gid,)) as cur:
+                rows = tuple({**dict(r), "words": json.loads(r["words"])} for r in await cur.fetchall())
+        self._sound_effects_cache[gid] = (time.time(), rows)
+        return rows
+
+    async def create_sound_effect(
+        self, guild_id: int, words: List[str], match_mode: str, volume: int, duration_ms: int,
+        created_by: int, max_per_guild: int,
+    ) -> int:
+        """登録して ID を返す。件数の上限に達しているときは 0。"""
+        gid = int(guild_id)
+        async with self.get_connection() as db:
+            cur = await db.execute(
+                """
+                INSERT INTO sound_effects (guild_id, words, match_mode, volume, duration_ms, created_by)
+                SELECT ?, ?, ?, ?, ?, ? WHERE (SELECT COUNT(*) FROM sound_effects WHERE guild_id = ?) < ?
+                """,
+                (gid, json.dumps(words, ensure_ascii=False), match_mode, int(volume), int(duration_ms),
+                 int(created_by), gid, int(max_per_guild)),
+            )
+            await db.commit()
+            effect_id = int(cur.lastrowid or 0) if cur.rowcount == 1 else 0
+        self._sound_effects_cache.pop(gid, None)
+        return effect_id
+
+    async def update_sound_effect(
+        self, effect_id: int, words: List[str], match_mode: str, volume: int, enabled: bool
+    ) -> None:
+        async with self.get_connection() as db:
+            await db.execute(
+                "UPDATE sound_effects SET words = ?, match_mode = ?, volume = ?, enabled = ? WHERE id = ?",
+                (json.dumps(words, ensure_ascii=False), match_mode, int(volume), 1 if enabled else 0, int(effect_id)),
+            )
+            await db.commit()
+        self._sound_effects_cache.clear()
+
+    async def delete_sound_effect(self, effect_id: int) -> bool:
+        async with self.get_connection() as db:
+            cur = await db.execute("DELETE FROM sound_effects WHERE id = ?", (int(effect_id),))
+            await db.commit()
+        self._sound_effects_cache.clear()
+        return (cur.rowcount or 0) > 0
 
     # --- カスタム音声 (サーバー管理者が登録した音声ファイルの声) ---
 
