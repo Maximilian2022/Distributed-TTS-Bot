@@ -12306,6 +12306,55 @@ function updateCustomVoiceSource() {
   document.getElementById("custom-voice-rights").checked = false;
 }
 
+// 段階ごとの表示と、棒グラフの位置 (%)。ダウンロード中は取得した割合に合わせて伸ばす
+const CUSTOM_VOICE_PROGRESS = {
+  waiting: ["順番を待っています", 5],
+  info: ["動画の情報を調べています", 15],
+  download: ["音声をダウンロードしています", 25],
+  convert: ["声を取り出しています", 90],
+};
+
+// YouTube からの取り込みの進み具合を表示し、止める関数を返す
+function startCustomVoiceProgress(progressId) {
+  const box = document.getElementById("custom-voice-progress");
+  const text = document.getElementById("custom-voice-progress-text");
+  const time = document.getElementById("custom-voice-progress-time");
+  const bar = document.getElementById("custom-voice-progress-bar");
+  const started = Date.now();
+  let stopped = false;
+  let asking = false;
+  const show = (label, position) => {
+    if (text.textContent !== label) text.textContent = label;
+    bar.style.width = `${position}%`;
+  };
+  const tick = async () => {
+    time.textContent = `（${Math.floor((Date.now() - started) / 1000)}秒経過）`;
+    if (asking) return;
+    asking = true;
+    try {
+      const p = await (await customVoiceRequest(`/youtube/progress?id=${progressId}`)).json();
+      const [label, position] = CUSTOM_VOICE_PROGRESS[p.stage] || [];
+      if (stopped || !label) return;
+      const percent = p.stage === "download" ? p.percent : null;
+      const retry = p.attempt > 1 ? `（取り直し ${p.attempt}回目）` : "";
+      show(label + (percent === null ? "" : ` ${percent}%`) + retry, position + (percent || 0) * 0.6);
+    } catch (e) {
+      console.debug("Failed to load import progress:", e); // 進み具合が取れなくても取り込みは続ける
+    } finally {
+      asking = false;
+    }
+  };
+  show("取り込みを始めています", 2);
+  box.hidden = false;
+  tick();
+  const timer = setInterval(tick, 1000);
+  return () => {
+    stopped = true;
+    clearInterval(timer);
+    box.hidden = true;
+  };
+}
+
 async function submitCustomVoice(event) {
   event.preventDefault();
   const form = document.getElementById("custom-voice-form");
@@ -12314,14 +12363,17 @@ async function submitCustomVoice(event) {
   const rights = document.getElementById("custom-voice-rights").checked;
   let path = "";
   let options;
+  let progressId = "";
   if (customVoiceSource() === "youtube") {
     path = "/youtube";
+    progressId = `${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
     options = customVoiceJson("POST", {
       name,
       rights_confirmed: rights,
       url: document.getElementById("custom-voice-url").value.trim(),
       start: document.getElementById("custom-voice-start").value.trim(),
       end: document.getElementById("custom-voice-end").value.trim(),
+      progress_id: progressId,
     });
   } else {
     const file = document.getElementById("custom-voice-file").files[0];
@@ -12341,6 +12393,7 @@ async function submitCustomVoice(event) {
   }
   button.disabled = true;
   button.textContent = "登録中...";
+  const stopProgress = progressId ? startCustomVoiceProgress(progressId) : () => {};
   try {
     const data = await (await customVoiceRequest(path, options)).json();
     form.reset();
@@ -12355,6 +12408,7 @@ async function submitCustomVoice(event) {
   } catch (e) {
     showToast(e.message, "error");
   } finally {
+    stopProgress();
     button.disabled = false;
     button.textContent = "登録する";
   }

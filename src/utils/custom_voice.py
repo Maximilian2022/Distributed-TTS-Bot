@@ -24,7 +24,7 @@ import wave
 from dataclasses import dataclass
 from importlib.util import find_spec
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 from urllib.parse import parse_qs, urlparse
 
 import numpy as np
@@ -57,6 +57,8 @@ _DECODE_TIMEOUT_SEC = 60.0
 _DOWNLOAD_TIMEOUT_SEC = 60.0
 _DOWNLOAD_ATTEMPTS = 3  # YouTube の配信サーバーは、正しい要求にも時々 403 を返す
 _REFERENCE_FILENAME = "custom_reference.wav.enc"
+_PROGRESS_FILE = "progress.txt"
+_PROGRESS_INTERVAL_SEC = 0.5
 # ローカルファイルや URL を参照できる形式 (m3u8, concat など) は受け付けない
 _FORMAT_WHITELIST = "mp3,wav,w64,flac,ogg,aac,aiff,asf,caf,amr,mov,mp4,m4a,matroska,webm"
 _RE_YOUTUBE_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
@@ -254,10 +256,34 @@ def _youtube_error_message(stderr: str) -> str:
     return _TRANSIENT_ERROR
 
 
-async def reference_from_youtube(clip: YouTubeClip) -> Tuple[bytes, float]:
+# (段階, ダウンロードの割合 0-100, 何回目の取得か)
+ProgressCallback = Callable[[str, Optional[int], int], None]
+
+
+def _download_percent(path: Path, length_sec: float) -> Optional[int]:
+    """ffmpeg の -progress 出力から、区間のうち取得できた割合を読む。まだ始まっていなければ None。"""
+    try:
+        times = re.findall(r"^out_time_us=(\d+)", path.read_text(encoding="utf-8", errors="replace"), re.MULTILINE)
+    except OSError:
+        return None
+    return min(100, int(int(times[-1]) / 1e4 / length_sec)) if times else 0
+
+
+async def _watch_download(path: Path, length_sec: float, attempt: int, report: ProgressCallback) -> None:
+    while True:
+        await asyncio.sleep(_PROGRESS_INTERVAL_SEC)
+        percent = _download_percent(path, length_sec)
+        if percent is not None:
+            report("download", percent, attempt)
+
+
+async def reference_from_youtube(
+    clip: YouTubeClip, report: ProgressCallback = lambda *_: None
+) -> Tuple[bytes, float]:
     """指定した区間の音声だけを取得して参照 WAV を作る。取得したファイルは処理後に消える。"""
     if not youtube_import_available():
         raise CustomVoiceError("この環境には YouTube 取り込み用の部品 (yt-dlp) が入っていません。")
+    report("waiting", None, 1)
     async with _import_lock:
         with tempfile.TemporaryDirectory(prefix="custom_voice_") as tmp:
             cmd: List[str] = [
@@ -267,16 +293,25 @@ async def reference_from_youtube(clip: YouTubeClip) -> Tuple[bytes, float]:
                 "--socket-timeout", "15", "--retries", "2",
                 "-f", "ba/b",
                 "--download-sections", f"*{clip.start_sec:.3f}-{clip.end_sec:.3f}",
+                "--downloader-args", f"ffmpeg:-progress {_PROGRESS_FILE}",
                 "--no-simulate", "--print", "%(.{duration})j",
                 "-o", "clip.%(ext)s", "--", clip.url,
             ]
+            progress_path = Path(tmp) / _PROGRESS_FILE
             for attempt in range(1, _DOWNLOAD_ATTEMPTS + 1):
+                progress_path.unlink(missing_ok=True)
+                report("info", None, attempt)
+                watcher = asyncio.create_task(
+                    _watch_download(progress_path, clip.end_sec - clip.start_sec, attempt, report)
+                )
                 try:
                     code, out, err = await _run(cmd, _DOWNLOAD_TIMEOUT_SEC, cwd=tmp)
                 except asyncio.TimeoutError:
                     raise CustomVoiceError(
                         "YouTube からの取得に時間がかかりすぎました。時間をおいて試してください。"
                     ) from None
+                finally:
+                    watcher.cancel()
                 duration = _parse_duration(out)
                 if duration is not None and duration + 1.0 < clip.end_sec:
                     raise CustomVoiceError(f"終了時間が動画の長さ（{format_time(int(duration))}）を超えています。")
@@ -291,6 +326,7 @@ async def reference_from_youtube(clip: YouTubeClip) -> Tuple[bytes, float]:
                 if message != _TRANSIENT_ERROR or attempt == _DOWNLOAD_ATTEMPTS:
                     raise CustomVoiceError(message)
                 await asyncio.sleep(1.0)
+            report("convert", None, attempt)
             samples = await decode_audio_file(files[0])
         return await asyncio.to_thread(build_reference_wav, samples)
 

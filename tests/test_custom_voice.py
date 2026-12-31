@@ -139,6 +139,24 @@ class ReferenceTest(unittest.IsolatedAsyncioTestCase):
             self.assertAlmostEqual(sec, 25, delta=0.1)
             self.assertEqual(calls[0][-2:], ["--", "https://www.youtube.com/watch?v=aqz-KE-bpKQ"])
             self.assertIn("*10.000-40.000", calls[0])
+            self.assertIn("ffmpeg:-progress progress.txt", calls[0])
+
+            seen = []
+
+            async def _slow(cmd, timeout, cwd=None):
+                await asyncio.sleep(0.03)
+                for us in ("N/A", "0", "15000000"):
+                    with open(Path(cwd) / "progress.txt", "a") as f:
+                        f.write(f"bitrate=1\nout_time_us={us}\nout_time=x\nprogress=continue\n")
+                    await asyncio.sleep(0.03)
+                return await _run(cmd, timeout, cwd)
+
+            with patch.object(cv, "_run", _slow), patch.object(cv, "_PROGRESS_INTERVAL_SEC", 0.005):
+                await cv.reference_from_youtube(clip, lambda *p: seen.append(p))
+            self.assertEqual(
+                list(dict.fromkeys(seen)),
+                [("waiting", None, 1), ("info", None, 1), ("download", 0, 1), ("download", 50, 1), ("convert", None, 1)],
+            )
 
             with patch.object(cv, "_run", AsyncMock(return_value=(0, b'{"duration": 30}', b""))):
                 with self.assertRaisesRegex(cv.CustomVoiceError, "動画の長さ（0:30）"):
@@ -158,7 +176,11 @@ class ReferenceTest(unittest.IsolatedAsyncioTestCase):
 
             with patch.object(cv, "_run", _flaky), patch.object(cv.asyncio, "sleep", AsyncMock()), \
                     self.assertLogs("src.utils.custom_voice", "WARNING"):
-                self.assertAlmostEqual((await cv.reference_from_youtube(clip))[1], 25, delta=0.1)
+                seen.clear()
+                self.assertAlmostEqual(
+                    (await cv.reference_from_youtube(clip, lambda *p: seen.append(p)))[1], 25, delta=0.1
+                )
+            self.assertEqual([p[2] for p in seen if p[0] == "info"], [1, 2])
 
 
 class _Base(unittest.IsolatedAsyncioTestCase):
@@ -566,6 +588,31 @@ class WebApiTest(_Base):
             status, res = await self._call("POST", "/api/custom_voices/youtube", json=body)
         self.assertEqual((status, res["short"]), (200, False))
         self.assertEqual(res["voice"]["source_ref"], "https://www.youtube.com/watch?v=aqz-KE-bpKQ (0:10-0:40)")
+
+    async def test_youtube_progress_is_visible_only_to_the_importer(self):
+        await self.db.set_credential(cv.CRED_YOUTUBE_ENABLED, "1")
+        body = {"name": "声", "rights_confirmed": True, "url": "https://youtu.be/aqz-KE-bpKQ", "start": "10", "end": "40",
+                "progress_id": "1234567890-abc"}
+        url = "/api/custom_voices/youtube/progress"
+        seen = []
+
+        async def _progress():
+            async with self.client.get(url, params={"id": body["progress_id"]}) as r:
+                return await r.json()
+
+        async def _fetch(clip, report):
+            report("download", 40, 2)
+            seen.append(await _progress())
+            self.uid = MEMBER
+            seen.append(await _progress())
+            self.uid = ADMIN
+            raise cv.CustomVoiceError("失敗")
+
+        with patch.object(cv, "youtube_import_available", return_value=True), \
+                patch.object(cv, "reference_from_youtube", _fetch):
+            self.assertEqual((await self._call("POST", "/api/custom_voices/youtube", json=body))[0], 400)
+        self.assertEqual(seen, [{"stage": "download", "percent": 40, "attempt": 2}, {}])
+        self.assertEqual(await _progress(), {})  # 終わったら残さない
 
     async def test_feature_is_off_by_default_and_switched_by_bot_admin(self):
         await self.db.set_credential(cv.CRED_ENABLED, "")

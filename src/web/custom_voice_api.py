@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -19,6 +20,10 @@ logger = logging.getLogger(__name__)
 
 PREVIEW_TEXT = "こんにちは！これはテスト読み上げです。"
 _NO_STORE = {"Cache-Control": "no-store"}
+_RE_PROGRESS_ID = re.compile(r"[A-Za-z0-9-]{8,64}")
+
+# 取り込み中の進み具合: (利用者 ID, 画面が決めた番号) → 表示する内容。取り込みが終わると消す
+_import_progress: Dict[Tuple[int, str], Dict[str, Any]] = {}
 
 
 def _error(message: str, status: int = 400) -> web.Response:
@@ -32,6 +37,7 @@ class CustomVoiceApiMixin:
         router.add_get("/api/custom_voices", self.api_list_custom_voices)
         router.add_post("/api/custom_voices", self.api_upload_custom_voice)
         router.add_post("/api/custom_voices/youtube", self.api_import_custom_voice_youtube)
+        router.add_get("/api/custom_voices/youtube/progress", self.api_custom_voice_youtube_progress)
         router.add_put("/api/custom_voices/{voice_id}", self.api_update_custom_voice)
         router.add_delete("/api/custom_voices/{voice_id}", self.api_delete_custom_voice)
         router.add_post("/api/custom_voices/{voice_id}/preview", self.api_preview_custom_voice)
@@ -187,15 +193,30 @@ class CustomVoiceApiMixin:
     async def api_import_custom_voice_youtube(self, request: web.Request) -> web.Response:
         guild, uid = await self._require_custom_voice_admin(request)
         data = await self._json_object(request)
+        progress_id = str(data.get("progress_id") or "")
+        key = (uid, progress_id) if _RE_PROGRESS_ID.fullmatch(progress_id) else None
+
+        def _report(stage: str, percent: Optional[int], attempt: int) -> None:
+            if key:
+                _import_progress[key] = {"stage": stage, "percent": percent, "attempt": attempt}
+
         try:
             name = await self._check_new_custom_voice(guild, data.get("name"), data.get("rights_confirmed") is True)
             if not await cv.is_youtube_enabled(self.db):
                 raise cv.CustomVoiceError("YouTube からの取り込みは OFF になっています。Bot 管理者に連絡してください。")
             clip = cv.parse_youtube_clip(data.get("url"), data.get("start"), data.get("end"))
-            wav, duration = await cv.reference_from_youtube(clip)
+            wav, duration = await cv.reference_from_youtube(clip, _report)
             return await self._save_new_custom_voice(guild, uid, name, wav, duration, "youtube", clip.source_ref)
         except cv.CustomVoiceError as e:
             return _error(str(e))
+        finally:
+            if key:
+                _import_progress.pop(key, None)
+
+    async def api_custom_voice_youtube_progress(self, request: web.Request) -> web.Response:
+        """自分が始めた取り込みの進み具合。始まる前と終わった後は空を返す。"""
+        uid = int(self._require_auth(request).get("user_id") or 0)
+        return web.json_response(_import_progress.get((uid, request.query.get("id", "")), {}), headers=_NO_STORE)
 
     async def api_update_custom_voice(self, request: web.Request) -> web.Response:
         guild, uid = await self._require_custom_voice_admin(request)

@@ -1408,6 +1408,10 @@
                   <span id="custom-voice-rights-text"></span>
                 </label>
                 <button type="submit" id="custom-voice-submit" class="btn btn-primary btn-sm">登録する</button>
+                <div id="custom-voice-progress" hidden style="margin-top:12px;font-size:13px;">
+                  <span id="custom-voice-progress-text" role="status"></span><span id="custom-voice-progress-time" style="color:var(--text-muted);"></span>
+                  <div class="progress-bar-container" style="height:8px;margin:8px 0 0;"><div id="custom-voice-progress-bar" class="progress-bar-fill" style="width:0;"></div></div>
+                </div>
               </form>
               <div id="custom-voices-list" style="display:flex;flex-direction:column;gap:10px;"></div>
             </div>
