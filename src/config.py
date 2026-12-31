@@ -149,7 +149,7 @@ class AppConfig:
     google_api_key: str = ""
     google_credentials_json: str = ""
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-flash-latest"
     admin_password: str = ""
     ha_secret: str = ""
     cloudflare_tunnel_token: str = ""
@@ -495,7 +495,7 @@ def load_config(config_path: str = "config.yaml") -> AppConfig:
     cfg.sharevox_base_url = os.getenv("SHAREVOX_URL", cfg.sharevox_base_url)
     cfg.coeiroink_base_url = os.getenv("COEIROINK_URL", cfg.coeiroink_base_url)
     cfg.gemini_api_key = os.getenv("GEMINI_API_KEY", "").strip()
-    cfg.gemini_model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+    cfg.gemini_model = os.getenv("GEMINI_MODEL", cfg.gemini_model).strip()
     cfg.hayamimi_ws_url = os.getenv("HAYAMIMI_WS_URL", cfg.hayamimi_ws_url).strip()
     cfg.hayamimi_model = os.getenv("HAYAMIMI_MODEL", cfg.hayamimi_model).strip()
     cfg.hayamimi_trans_langs = os.getenv("HAYAMIMI_TRANS_LANGS", cfg.hayamimi_trans_langs).strip()

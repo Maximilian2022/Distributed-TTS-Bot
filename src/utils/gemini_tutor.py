@@ -9,19 +9,27 @@ import aiohttp
 
 logger = logging.getLogger(__name__)
 
+# 特定の版ではなく、Google が最新版へ向け直す別名を使う
+DEFAULT_MODEL = "gemini-flash-latest"
+FALLBACK_MODEL = "gemini-flash-lite-latest"
+# 以前の既定値。.env や DB に残っていても、今の既定値として扱う
+_FORMER_DEFAULT = "gemini-2.5-flash"
+
+
 class GeminiTutorClient:
     """
-    Gemini 2.5 Flash を活用した非同期日本語読み学習・辞書チュータークライアント。
+    Gemini Flash を活用した非同期日本語読み学習・辞書チュータークライアント。
     音声読み上げの遅延に一切影響を与えない完全非同期設計で、サーバーCPU負荷は0%。
-    無料枠（15 RPM / 1500 RPD）を厳守するトークンバケットレート制限を内包。
+    1 分あたり 15 回までに抑え、上限到達・障害・時間切れのときは FALLBACK_MODEL で 1 回だけやり直す。
     """
 
-    def __init__(self, api_key: str, model: str = "gemini-2.5-flash"):
+    def __init__(self, api_key: str, model: str = DEFAULT_MODEL):
         self.api_key = api_key.strip()
-        self.model = model.strip() if model else "gemini-2.5-flash"
+        name = (model or "").strip().removeprefix("models/")
+        self.model = DEFAULT_MODEL if name in ("", _FORMER_DEFAULT) else name
         self._session: Optional[aiohttp.ClientSession] = None
         self._last_request_times: List[float] = []
-        self._max_rpm = 15  # 1分あたり最大15回 (無料枠の厳格上限)
+        self._max_rpm = 15  # 1分あたり最大15回
         self._lock = asyncio.Lock()
 
     async def _get_session(self) -> aiohttp.ClientSession:
@@ -62,8 +70,6 @@ class GeminiTutorClient:
         if not await self._wait_for_rate_limit():
             return None
 
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent?key={self.api_key}"
-
         payload: Dict[str, Any] = {
             "contents": [{"parts": [{"text": prompt}]}],
             "generationConfig": {
@@ -77,10 +83,11 @@ class GeminiTutorClient:
                 "parts": [{"text": system_instruction}]
             }
 
-        headers = {"Content-Type": "application/json"}
+        headers = {"Content-Type": "application/json", "x-goog-api-key": self.api_key}
         session = await self._get_session()
 
-        for attempt in range(2):
+        for model in dict.fromkeys((self.model, FALLBACK_MODEL)):
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
             try:
                 async with session.post(url, json=payload, headers=headers) as resp:
                     if resp.status == 200:
@@ -91,15 +98,15 @@ class GeminiTutorClient:
                             if parts:
                                 return parts[0].get("text", "")
                         return None
-                    elif resp.status == 429:
-                        logger.warning(f"⚠️ [GeminiTutor] HTTP 429 Too Many Requests on attempt {attempt+1}. Backing off...")
-                        await asyncio.sleep(2.0 * (attempt + 1))
+                    elif resp.status in (404, 429) or resp.status >= 500:
+                        # 利用枠はモデルごとに分かれているため、待たずに次のモデルへ移る
+                        logger.warning(f"⚠️ [GeminiTutor] HTTP {resp.status} from {model}.")
                     else:
                         err_body = await resp.text()
                         logger.error(f"❌ [GeminiTutor] API error HTTP {resp.status}: {err_body[:200]}")
                         return None
             except asyncio.TimeoutError:
-                logger.warning(f"⚠️ [GeminiTutor] API timeout on attempt {attempt+1}")
+                logger.warning(f"⚠️ [GeminiTutor] API timeout from {model}.")
             except Exception as e:
                 logger.error(f"❌ [GeminiTutor] Network error: {e}")
                 return None
@@ -149,7 +156,7 @@ class GeminiTutorClient:
                     return {
                         "word": w,
                         "reading": reading,
-                        "reason": str(parsed.get("reason", "Gemini 2.5 Flash推論"))
+                        "reason": str(parsed.get("reason", "Gemini の推論"))
                     }
         except Exception as e:
             logger.debug(f"[GeminiTutor] Failed to parse unknown word JSON: {e}, raw={raw_json}")

@@ -317,7 +317,7 @@ class TestEnqueueWebhookMessage(unittest.IsolatedAsyncioTestCase):
         config.default_speed = 1.0
         config.max_text_length = 100
         config.gemini_api_key = ""
-        config.gemini_model = "gemini-2.5-flash"
+        config.gemini_model = "gemini-flash-latest"
         config.voices = {"nanami": MagicMock(), "zunda": MagicMock()}
         db = MagicMock()
         db.get_guild_settings = AsyncMock(return_value={"default_speaker": "zunda", "speculative_timeout_seconds": 1.5})

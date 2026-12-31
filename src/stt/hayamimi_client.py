@@ -7,6 +7,8 @@ import urllib.parse
 from typing import Any, Callable, Dict, FrozenSet, List, Optional, Tuple
 import aiohttp
 
+from src.stt.log_preview import log_preview
+
 logger = logging.getLogger(__name__)
 
 # 早耳 Live / Hayamimi 対応翻訳言語リスト (コード, 表示名)
@@ -279,7 +281,7 @@ class HayamimiTranslator:
                     return None
                 data = await resp.json()
                 if not isinstance(data, dict) or not data.get("ok"):
-                    logger.warning(f"⚠️ [Hayamimi Translate] Unexpected response: {data}")
+                    logger.warning(f"⚠️ [Hayamimi Translate] Unexpected response (ok={data.get('ok') if isinstance(data, dict) else type(data).__name__})")
                     return None
                 return data
         except asyncio.CancelledError:
@@ -476,7 +478,7 @@ class HayamimiSession:
                     try:
                         data = json.loads(msg.data)
                     except json.JSONDecodeError:
-                        logger.warning(f"⚠️ [Hayamimi WS] Non-JSON text received: {msg.data[:100]}")
+                        logger.warning(f"⚠️ [Hayamimi WS] Non-JSON text received: {log_preview(msg.data)}")
                         continue
 
                     msg_type = data.get("type")
@@ -490,7 +492,7 @@ class HayamimiSession:
                         lat = data.get("latency_ms")
                         logger.info(
                             f"✨ [Hayamimi WS] Transcript: user='{self.user_name}' (ID: {self.user_id}) | "
-                            f"final={is_final} | seq={seq} | latency={lat}ms | text='{text}'"
+                            f"final={is_final} | seq={seq} | latency={lat}ms | text={log_preview(text)}"
                         )
                         if self.on_transcript:
                             try:
@@ -504,7 +506,7 @@ class HayamimiSession:
                         trans_text = data.get("text")
                         logger.info(
                             f"🌐 [Hayamimi WS] Translation: user='{self.user_name}' | "
-                            f"lang={lang} | text='{trans_text}'"
+                            f"lang={lang} | text={log_preview(trans_text)}"
                         )
                         if self.on_translation:
                             try:

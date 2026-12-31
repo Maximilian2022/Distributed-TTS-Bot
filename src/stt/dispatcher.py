@@ -5,6 +5,8 @@ from typing import Any, Callable, Dict, List, Optional, Set
 from aiohttp import web
 import discord
 
+from src.stt.log_preview import log_preview
+
 logger = logging.getLogger(__name__)
 
 
@@ -111,7 +113,7 @@ class SpeechDispatcher:
 
         seq = data.get("seq", 0)
         seq_key = f"{user_id}_{seq}"
-        logger.info(f"✨ [STTDispatcher] Transcript #{seq} for {user_name} ({user_id}): {text}")
+        logger.info(f"✨ [STTDispatcher] Transcript #{seq} for {user_name} ({user_id}): {log_preview(text)}")
 
         # 拡張フック通知 (例外安全・非ブロッキング)
         if self._transcript_hooks:

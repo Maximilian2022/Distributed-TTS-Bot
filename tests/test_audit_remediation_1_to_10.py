@@ -296,7 +296,7 @@ class TestAuditRemediationAsync(unittest.IsolatedAsyncioTestCase):
         mock_config.default_speed = 1.0
         mock_config.max_text_length = 100
         mock_config.gemini_api_key = ""
-        mock_config.gemini_model = "gemini-2.5-flash"
+        mock_config.gemini_model = "gemini-flash-latest"
         mock_config.voices = {"nanami": MagicMock()}
 
         mock_db = MagicMock()
