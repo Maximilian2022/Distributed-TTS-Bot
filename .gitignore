@@ -1,92 +1,84 @@
-# Byte-compiled / optimized / DLL files
-__pycache__/
-*.py[cod]
-*$py.class
-
-# C extensions
-*.so
-
-# Distribution / packaging
-.Python
-build/
-develop-eggs/
-dist/
-downloads/
-eggs/
-.eggs/
-lib/
-lib64/
-parts/
-sdist/
-var/
-wheels/
-share/python-wheels/
-*.egg-info/
-.installed.cfg
-*.egg
-
-# Virtual Environments
-venv/
-.venv/
-env/
-ENV/
-env.bak/
-venv.bak/
-
-# Environment Variables & Credentials
+# ============================================================
+# 認証情報・秘密鍵 (絶対にコミットしない)
+# ============================================================
 .env
 .env.*
 !.env.example
 gcp-key.json
-*.key
-*.pem
 credentials.json
 service-account*.json
+*.key
+*.pem
+*.kek
+.master.kek
+id_rsa*
+id_ed25519*
+/WorkerAccess/
+setup-windows-ssh.ps1
+/tools/game_bridge/config.ini
 
-# Storage & Cache Data
-cache/
+# ============================================================
+# 実行時データ・ログ・バックアップ
+# ============================================================
+/data/
+/data_backup/
+/cache/
+/cache_voice_clone/
+/cache_voicevox/
+/coeiroink_models/
+/logs/*
+!/logs/remediation_history.md
+*.log
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.enc
+*.zst
+
+# 音声・動画 (合成結果や収集した声を含むため、場所を問わず除外)
 *.wav
 *.mp3
 *.ogg
-data/
-*.db
-*.sqlite
-*.sqlite3
+*.opus
+*.flac
+*.m4a
+*.mp4
+*.webm
 
-# Logs & Remediation history (ローカル運用履歴・非公開)
-logs/
-remediation_history.md
+# ============================================================
+# Python
+# ============================================================
+__pycache__/
+*.py[cod]
+*.so
+*.egg-info/
+/build/
+/dist/
+.venv/
+venv/
+env/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+htmlcov/
 
-# Temporary / Scratch files
-scratch/
-
-# IDE / Editor
+# ============================================================
+# ローカル環境・開発ツール
+# ============================================================
+/scratch/
+/ttsbot-oss/
+docker-compose.override.yml
+.agents/
+.claude/
 .idea/
 .vscode/
 *.swp
 *.swo
 *~
-
-# OS specific
 .DS_Store
 Thumbs.db
-
-# Worker Access & SSH Keys (ローカル開発専用・非公開)
-WorkerAccess/
-setup-windows-ssh.ps1
-id_rsa
-id_rsa.pub
-
-# Legacy directories & migration artifacts
-docker/
-ttsbot-oss/
-cache_voicevox/
-coeiroink_models/
-
-# Agent configurations and skills
-.agents/
-
-data_backup/
-
-# Claude Code local settings
-.claude/settings.local.json
