@@ -135,11 +135,11 @@ graph TD
 ### 11. WebUI Management Dashboard
 - **Authentication**: Supports Discord OAuth2, one-tap app approval, magic links, and administrator password login.
 - **Sections**:
-  - **My Voice Settings**: Speaker, speed, pitch, volume, and personal voice-clone controls
-  - **Dictionaries & NG Rules**: Personal/guild dictionaries, NG words, and ignore prefixes
+  - **My Voice Settings**: Speaker, speed, pitch, volume, and My Voice clone
+  - **Dictionaries & NG Words**: Server, personal, and shared dictionaries, and NG words
   - **Volunteer Participation**: Worker tokens and setup one-liners
-  - **Server Management**: Auto-join, voice sharing, custom voices, cancel words, emergency alerts, member voice overview, and webhooks
-  - **System Control**: Bot & node management (workers / Modal), monitoring & logs, API & integration settings (including Hayamimi Live setup), and voice-clone administration
+  - **Server Management**: Bot settings (auto-join, reading, skip rules, translation, emergency alerts, permissions), voice sharing & custom voices, member voices, and webhooks
+  - **System Control**: Status, logs, bots & redundancy, workers & load balancing (including Modal), voice clone, voice models, cache, and integrations & keys (including Hayamimi Live setup)
 
 ---
 
@@ -224,7 +224,7 @@ curl -sSL "https://<YOUR_DOMAIN>/update.sh" | sudo bash
 
 ## 🖥️ Connecting Worker Nodes
 
-Setup one-liners for adding worker nodes can be copied from the **Bot & Node Management** tab in the WebUI. They include your token, so use them exactly as shown there; the commands below only illustrate the format.
+Setup one-liners for adding worker nodes can be copied from **System Control → Workers & Load Balancing** in the WebUI. They include your token, so use them exactly as shown there; the commands below only illustrate the format.
 
 ### 1. Dedicated Cluster Worker (Docker)
 ```powershell

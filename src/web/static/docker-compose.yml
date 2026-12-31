@@ -12,7 +12,7 @@
 #   本ComposeはManager (管理・Discord接続・WebUI・オーケストレーション) 専用です。
 #   ローカルマシンで音声合成エンジンを稼働させる場合も、すべて独立した
 #   「Worker Node (ttsworker-agent)」としてセットアップし接続します。
-#   (セットアップ: WebUI「Bot & ノード管理」または worker/README.md 参照)
+#   (セットアップ: WebUI「システム統制 → Worker・負荷分散」または worker/README.md 参照)
 # ==============================================================================
 
 x-bot-base: &bot-base

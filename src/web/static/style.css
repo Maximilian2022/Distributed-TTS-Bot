@@ -367,6 +367,73 @@ main {
   display: block;
 }
 
+/* 長い設定ページの項目リンク・グループ見出し・保存バー */
+.page-jump {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 18px;
+}
+
+.page-jump-btn {
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-muted);
+  border: 1px solid var(--border-color);
+  border-radius: 999px;
+  padding: 6px 14px;
+  font-size: 12px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.page-jump-btn:hover {
+  color: var(--text-main);
+  border-color: var(--accent);
+}
+
+.settings-group {
+  scroll-margin-top: 16px;
+}
+
+.settings-group-title {
+  margin: 0 0 4px;
+  font-size: 16px;
+  font-weight: 700;
+}
+
+.settings-group-desc {
+  margin: 0 0 16px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.settings-group-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px 20px;
+}
+
+.settings-group-grid > .form-group {
+  margin-bottom: 0;
+  min-width: 0;
+}
+
+.settings-group .form-label {
+  justify-content: flex-start;
+}
+
+.settings-save-bar {
+  position: sticky;
+  bottom: 0;
+  z-index: 5;
+  display: flex;
+  justify-content: flex-start; /* 右下のビルド表示と重ならないように左へ置く */
+  padding: 12px 0;
+  background: rgba(13, 14, 18, 0.96);
+  border-top: 1px solid var(--border-color);
+}
+
 /* グリッドレイアウト */
 .section-title {
   font-size: 20px;
@@ -712,6 +779,9 @@ main {
   main { padding: 16px; }
   .speakers-grid { grid-template-columns: 1fr; }
   .stat-grid { grid-template-columns: 1fr 1fr; }
+  .sub-tabs-nav { display: flex; }
+  .settings-group-grid { grid-template-columns: 1fr; }
+  .sub-tab-btn { padding: 8px 12px; }
 }
 
 /* サーバー切り替えドロップダウン */

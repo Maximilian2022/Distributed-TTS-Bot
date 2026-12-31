@@ -78,79 +78,64 @@ const SUBTAB_MAPPING = {
   "dict": { parent: "words", subtab: "dict" },
   "ng": { parent: "words", subtab: "ng" },
   "words": { parent: "words", subtab: "dict" },
+  "my-dict": { parent: "words", subtab: "my-dict" },
+  "common-dict": { parent: "words", subtab: "common-dict" },
   "config": { parent: "server", subtab: "config" },
   "member-voices": { parent: "server", subtab: "member-voices" },
   "webhooks": { parent: "server", subtab: "webhooks" },
+  "server-voices": { parent: "server", subtab: "server-voices" },
   "server": { parent: "server", subtab: "config" },
   "bots": { parent: "infrastructure", subtab: "bots" },
   "system": { parent: "infrastructure", subtab: "system" },
   "credentials": { parent: "infrastructure", subtab: "credentials" },
   "voice-clone": { parent: "infrastructure", subtab: "voice-clone" },
-  "infrastructure": { parent: "infrastructure", subtab: "bots" },
-  "voice": { parent: "voice", subtab: null },
+  "logs": { parent: "infrastructure", subtab: "logs" },
+  "workers": { parent: "infrastructure", subtab: "workers" },
+  "models": { parent: "infrastructure", subtab: "models" },
+  "cache": { parent: "infrastructure", subtab: "cache" },
+  "infrastructure": { parent: "infrastructure", subtab: "system" },
+  "voice": { parent: "voice", subtab: "voice" },
+  "my-voice-clone": { parent: "voice", subtab: "my-voice-clone" },
   "volunteer": { parent: "volunteer", subtab: null },
   "help": { parent: "help", subtab: null }
 };
 
+// 指定したサブタブが画面に表示されているか (親タブが隠れている場合は false)
+function isSubtabVisible(subtabId) {
+  const pane = document.getElementById(`subtab-${subtabId}`);
+  if (!pane || !pane.classList.contains("active")) return false;
+  const parentPane = pane.closest(".tab-pane");
+  return Boolean(parentPane && parentPane.classList.contains("active"));
+}
+
+function canOpenTab(parentTabId) {
+  const isSystemAdmin = Boolean(window.APP_USER_DATA && window.APP_USER_DATA.is_admin);
+  if (parentTabId === "infrastructure") return isSystemAdmin;
+  if (parentTabId === "server") return Boolean(currentGuildPerms.has_role || currentGuildPerms.is_admin || isSystemAdmin);
+  return true;
+}
+
 function triggerTabDataLoad(activeSubOrTab) {
-  if (activeSubOrTab === "bots") {
-    if (typeof loadManagerNodes === "function") loadManagerNodes();
-    loadBotSlots();
-    if (typeof startWorkerNodesPolling === "function") {
-      startWorkerNodesPolling();
-    } else if (typeof loadWorkerNodes === "function") {
-      loadWorkerNodes();
-    }
-    if (typeof loadTierRouting === "function") loadTierRouting();
-    if (typeof loadModalWorkers === "function") loadModalWorkers("admin");
-    startSystemMetricsPolling();
-    if (latestMetricsData) {
-      setTimeout(() => renderSystemMetricsUI(latestMetricsData), 50);
-    }
-  }
-  if (activeSubOrTab === "credentials") {
-    loadCredentials();
-    if (typeof loadHayamimiDeployOverview === "function") loadHayamimiDeployOverview();
-  } else if (typeof stopHayamimiDeployPolling === "function") {
+  // --- 表示していないページの定期更新を止める ---
+  if (activeSubOrTab !== "credentials" && typeof stopHayamimiDeployPolling === "function") {
     stopHayamimiDeployPolling();
   }
-  if (activeSubOrTab === "voice") {
-    if (typeof loadMyVoiceCloneProgress === "function") loadMyVoiceCloneProgress();
-  } else if (typeof stopMyVoiceCloneProgressPolling === "function") {
+  if (activeSubOrTab !== "my-voice-clone" && typeof stopMyVoiceCloneProgressPolling === "function") {
     stopMyVoiceCloneProgressPolling();
   }
-  if (activeSubOrTab === "voice-clone") {
-    if (typeof loadAdminVoiceCloneOverview === "function") loadAdminVoiceCloneOverview();
-  } else if (typeof stopAdminVoiceClonePolling === "function") {
+  if (activeSubOrTab !== "voice-clone" && typeof stopAdminVoiceClonePolling === "function") {
     stopAdminVoiceClonePolling();
   }
-  if (activeSubOrTab === "system") {
-    loadStats(currentGuildId);
-    if (currentGuildId) {
-      loadCacheExplorerFiles();
-      loadCacheStatsSummary();
-      checkModelsStatus();
-      loadMyCoeiroinkList(1);
-    }
-    if (typeof loadSpeculativeCacheStatus === "function") {
-      loadSpeculativeCacheStatus();
-    }
-    startSystemMetricsPolling();
-    loadLogs();
-    loadWorkerLogs(false);
+  if (activeSubOrTab !== "bots" && activeSubOrTab !== "workers" && typeof stopWorkerNodesPolling === "function") {
+    stopWorkerNodesPolling();
   }
-  if (activeSubOrTab !== "bots") {
-    if (typeof stopWorkerNodesPolling === "function") {
-      stopWorkerNodesPolling();
-    }
+  if (activeSubOrTab !== "workers" && activeSubOrTab !== "volunteer" && typeof _stopModalPolling === "function") {
+    _stopModalPolling();
   }
-  if (activeSubOrTab !== "bots" && activeSubOrTab !== "volunteer") {
-    if (typeof _stopModalPolling === "function") {
-      _stopModalPolling();
-    }
-  }
-  if (activeSubOrTab !== "bots" && activeSubOrTab !== "system") {
+  if (activeSubOrTab !== "system" && activeSubOrTab !== "workers") {
     stopSystemMetricsPolling();
+  }
+  if (activeSubOrTab !== "logs") {
     if (typeof logInterval !== "undefined" && logInterval) {
       clearInterval(logInterval);
       logInterval = null;
@@ -164,8 +149,65 @@ function triggerTabDataLoad(activeSubOrTab) {
       if (chk) chk.checked = false;
     }
   }
-  if (activeSubOrTab === "words" || activeSubOrTab === "dict") {
+
+  // --- 表示するページのデータを読み込む ---
+  if (activeSubOrTab === "my-voice-clone") {
+    if (typeof loadMyVoiceCloneProgress === "function") loadMyVoiceCloneProgress();
+  }
+  if (activeSubOrTab === "system") {
+    loadStats(currentGuildId);
+    startSystemMetricsPolling();
+    if (latestMetricsData) {
+      setTimeout(() => renderSystemMetricsUI(latestMetricsData), 50);
+    }
+  }
+  if (activeSubOrTab === "logs") {
+    loadLogs();
+    loadWorkerLogs(false);
+  }
+  if (activeSubOrTab === "bots") {
+    loadBotSlots();
+    startWorkerNodesPolling();
+  }
+  if (activeSubOrTab === "workers") {
+    startWorkerNodesPolling();
+    if (typeof loadTierRouting === "function") loadTierRouting();
+    if (typeof loadModalWorkers === "function") loadModalWorkers("admin");
+    startSystemMetricsPolling();
+    if (latestMetricsData) {
+      setTimeout(() => renderSystemMetricsUI(latestMetricsData), 50);
+    }
+  }
+  if (activeSubOrTab === "voice-clone") {
+    if (typeof loadAdminVoiceCloneOverview === "function") loadAdminVoiceCloneOverview();
+  }
+  if (activeSubOrTab === "models") {
+    if (currentGuildId) {
+      checkModelsStatus();
+      loadMyCoeiroinkList(1);
+    }
+  }
+  if (activeSubOrTab === "cache") {
+    loadStats(currentGuildId);
+    if (currentGuildId) {
+      loadCacheExplorerFiles();
+      loadCacheStatsSummary();
+    }
+    if (typeof loadSpeculativeCacheStatus === "function") {
+      loadSpeculativeCacheStatus();
+    }
+  }
+  if (activeSubOrTab === "credentials") {
+    loadCredentials();
+    if (typeof loadHayamimiDeployOverview === "function") loadHayamimiDeployOverview();
+  }
+  if (activeSubOrTab === "dict") {
     if (currentGuildId) loadDictionary(currentGuildId);
+  }
+  if (activeSubOrTab === "my-dict") {
+    if (typeof loadUserDict === "function") loadUserDict();
+  }
+  if (activeSubOrTab === "common-dict") {
     if (typeof loadEnglishDict === "function") loadEnglishDict();
     if (typeof loadCommonDict === "function") loadCommonDict();
   }
@@ -234,8 +276,7 @@ function setupTabs() {
       const tabId = btn.dataset.tab;
 
       // 権限チェック
-      const hasAccess = currentGuildPerms.has_role || currentGuildPerms.is_admin || (window.APP_USER_DATA && window.APP_USER_DATA.is_admin);
-      if ((tabId === "server" || tabId === "infrastructure" || tabId === "config" || tabId === "system" || tabId === "member-voices" || tabId === "webhooks" || tabId === "bots" || tabId === "credentials" || tabId === "voice-clone") && !hasAccess) {
+      if (!canOpenTab(tabId)) {
         showToast("このタブを閲覧する権限がありません（管理者または指定ロールのみ）", "error");
         return;
       }
@@ -274,6 +315,13 @@ function setupTabs() {
       switchSubtab(parentTabId, subtabId);
     });
   });
+
+  // ページ内の項目へ移動するボタン
+  document.querySelectorAll(".page-jump-btn").forEach(btn => {
+    btn.addEventListener("click", () => {
+      document.getElementById(btn.dataset.jump)?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+  });
 }
 
 function restoreActiveTab() {
@@ -282,16 +330,17 @@ function restoreActiveTab() {
   if (!savedKey || savedKey === "voice") return;
 
   const mapping = SUBTAB_MAPPING[savedKey] || { parent: savedKey, subtab: null };
-  const hasAccess = currentGuildPerms.has_role || currentGuildPerms.is_admin || (window.APP_USER_DATA && window.APP_USER_DATA.is_admin);
 
-  if ((mapping.parent === "server" || mapping.parent === "infrastructure") && !hasAccess) {
+  if (!canOpenTab(mapping.parent)) {
     return;
   }
 
   const parentBtn = document.querySelector(`.tabs-nav .tab-btn[data-tab='${mapping.parent}']`);
   if (parentBtn) {
     parentBtn.click();
-    if (mapping.subtab) {
+    const subBtn = document.querySelector(`#tab-${mapping.parent} .sub-tab-btn[data-subtab='${mapping.subtab}']`);
+    // 権限がなくボタンを隠しているページは開かない
+    if (subBtn && subBtn.style.display !== "none") {
       switchSubtab(mapping.parent, mapping.subtab);
     }
   }
@@ -369,8 +418,7 @@ async function switchGuild(guildId) {
   loadNgWords(currentGuildId);
   loadUserProfile(currentGuildId);
   loadVoices();
-  loadCustomVoices();
-  loadVoiceSharePolicy();
+  Promise.all([loadCustomVoices(), loadVoiceSharePolicy()]).then(updateServerVoicesNotice);
   if (typeof window.loadMyVoiceCloneShares === "function") window.loadMyVoiceCloneShares();
   loadSyncSourceGuilds();
   await Promise.all([
@@ -395,8 +443,7 @@ async function switchGuild(guildId) {
       if (document.getElementById("webhook-edit-id").value) cancelWebhookEdit();
       loadWebhooks(currentGuildId);
     }
-    const activeTab = document.querySelector(".tab-btn.active");
-    if (activeTab && (activeTab.dataset.tab === "system" || activeTab.dataset.tab === "infrastructure")) {
+    if (isSubtabVisible("system") || isSubtabVisible("workers")) {
       startSystemMetricsPolling();
     }
   }
@@ -449,6 +496,13 @@ function updatePermissionsUI() {
   if (cardMemberVoicesForbidden && areaMemberVoicesContent) {
     cardMemberVoicesForbidden.style.display = hasGuildAccess ? "none" : "block";
     areaMemberVoicesContent.style.display = hasGuildAccess ? "block" : "none";
+  }
+  // カスタム音声と共有の許可を操作できるのはサーバー管理者だけ (管理ロールでは操作できない)
+  const btnServerVoices = document.getElementById("tab-btn-server-voices");
+  const canManageVoices = Boolean(currentGuildPerms.is_admin || isSystemAdmin);
+  if (btnServerVoices) {
+    btnServerVoices.style.display = canManageVoices ? "inline-flex" : "none";
+    if (!canManageVoices && isSubtabVisible("server-voices")) switchSubtab("server", "config");
   }
   if (btnWebhooks) {
     btnWebhooks.style.display = hasGuildAccess ? "inline-block" : "none";
@@ -5013,10 +5067,8 @@ async function fetchSystemMetrics() {
     const data = await res.json();
     latestMetricsData = data;
     renderSystemMetricsUI(data);
-    // システムタブ表示中のみ 30 秒ごとに /api/stats を更新 (bots タブでの二重データ上書きフリッカー・無駄通信を防止)
-    const sysTab = document.getElementById("subtab-system");
-    const sysVisible = Boolean(sysTab && sysTab.classList.contains("active"));
-    if (currentGuildId && sysVisible) loadStats(currentGuildId);
+    // 「稼働状況」の表示中だけ /api/stats も更新する (ほかのページでの二重更新・無駄な通信を防ぐ)
+    if (currentGuildId && isSubtabVisible("system")) loadStats(currentGuildId);
   } catch (e) {
     console.error("Failed to fetch system metrics:", e);
   }
@@ -8886,11 +8938,6 @@ async function loadManagerNodes() {
     document.querySelectorAll(".current-origin-url").forEach(el => {
       el.textContent = currentOrigin;
     });
-    const setupBox = document.getElementById("standby-setup-command-box");
-    if (setupBox) {
-      const haSec = window.currentHaSecret || "";
-      setupBox.textContent = `curl -sSL "${currentOrigin}/setup-standby.sh" | sudo bash -s -- "${currentOrigin}" "${haSec}"`;
-    }
 
     let cardsHtml = "";
 
@@ -9495,18 +9542,16 @@ let workerNodesPollTimer = null;
 
 function startWorkerNodesPolling() {
   if (workerNodesPollTimer) clearInterval(workerNodesPollTimer);
-  loadWorkerNodes();
-  // 5秒間隔でリアルタイムポーリング (#bots タブ表示中かつフォアグラウンド時のみ)
+  refreshVisibleNodes();
+  // 「Bot・冗長化」「Worker・負荷分散」の表示中かつフォアグラウンド時のみ、5秒間隔で更新
   workerNodesPollTimer = setInterval(() => {
-    if (document.hidden) return;
-    const botsTab = document.getElementById("subtab-bots");
-    if (botsTab && botsTab.classList.contains("active")) {
-      loadWorkerNodes();
-      if (typeof loadManagerNodes === "function") {
-        loadManagerNodes();
-      }
-    }
+    if (!document.hidden) refreshVisibleNodes();
   }, 5000);
+}
+
+function refreshVisibleNodes() {
+  if (isSubtabVisible("workers")) loadWorkerNodes();
+  if (isSubtabVisible("bots")) loadManagerNodes();
 }
 
 function stopWorkerNodesPolling() {
@@ -9877,8 +9922,7 @@ async function ensureSetupTokens() {
 async function updateStandbyOneliner(haSecret) {
   const shPre = document.getElementById("standby-oneliner-sh");
   const ps1Pre = document.getElementById("standby-oneliner-ps1");
-  const setupBox = document.getElementById("standby-setup-command-box");
-  if (!shPre && !ps1Pre && !setupBox) return;
+  if (!shPre && !ps1Pre) return;
 
   const origin = window.location.origin.replace(/\/$/, "");
   let sec = haSecret || window.currentHaSecret || "<HA_SECRET>";
@@ -9892,7 +9936,6 @@ async function updateStandbyOneliner(haSecret) {
 
   if (shPre) shPre.textContent = shCmd;
   if (ps1Pre) ps1Pre.textContent = ps1Cmd;
-  if (setupBox) setupBox.textContent = shCmd;
 }
 
 async function updateClusterWorkerOneliner(workerSecret) {
@@ -11592,6 +11635,14 @@ if (document.readyState === "loading") {
 window.loadModalWorkers = loadModalWorkers;
 
 
+// 「声の共有・カスタム音声」に表示できる項目が1つもないときだけ、理由を表示する
+function updateServerVoicesNotice() {
+  const notice = document.getElementById("server-voices-unavailable");
+  const cards = ["voice-share-policy-card", "custom-voices-card"].map(id => document.getElementById(id));
+  if (!notice) return;
+  notice.style.display = cards.some(c => c && c.style.display !== "none") ? "none" : "block";
+}
+
 // --- マイボイスを「サーバー全員に許可」できるようにするスイッチ (サーバー管理者用) ---
 
 async function loadVoiceSharePolicy() {
@@ -12012,8 +12063,7 @@ if (document.readyState === "loading") {
 
   function scheduleMyVoiceCloneProgressPoll(delayMs) {
     stopMyVoiceCloneProgressPolling();
-    const voiceTab = document.getElementById("tab-voice");
-    if (!voiceTab || !voiceTab.classList.contains("active")) return;
+    if (!isSubtabVisible("my-voice-clone")) return;
     vcMyProgressTimer = setTimeout(() => {
       vcMyProgressTimer = null;
       loadMyVoiceCloneProgress();
@@ -13180,7 +13230,7 @@ if (document.readyState === "loading") {
         const empty = document.createElement("div");
         empty.style.fontSize = "12px";
         empty.style.color = "var(--text-muted)";
-        empty.textContent = "登録済みの Worker ノードがありません。先に「Bot & ノード管理」から GPU Worker を接続してください。";
+        empty.textContent = "登録済みの Worker ノードがありません。先に「Worker・負荷分散」から Worker を接続してください。";
         workersList.appendChild(empty);
       } else {
         const computeModeElTop = document.getElementById("vc-admin-compute-mode-select");

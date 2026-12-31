@@ -18,7 +18,7 @@ Docker と必要なパッケージ（`curl`・`git`・`rsync`・`tar`）がな�
 ## 手順
 
 ### 1. セットアップコマンドを取得する
-Master の WebUI で「システム統制 → Bot & ノード管理」を開き、Linux 用のコマンドをコピーします。コマンドには接続用のトークンが含まれます。
+Master の WebUI で「システム統制 → Worker・負荷分散」を開き、Linux 用のコマンドをコピーします。コマンドには接続用のトークンが含まれます。
 
 ```bash
 # 形式の例（実際は WebUI に表示されたものを使ってください）
@@ -44,7 +44,7 @@ docker ps
 docker logs --tail 50 -f ttsworker-agent
 ```
 
-`ttsworker-agent`・`ttsworker-voicevox`・`ttsworker-sharevox`・`ttsworker-coeiroink` が表示され、WebUI の「Bot & ノード管理」にノードが現れれば完了です。
+`ttsworker-agent`・`ttsworker-voicevox`・`ttsworker-sharevox`・`ttsworker-coeiroink` が表示され、WebUI の「Worker・負荷分散」にノードが現れれば完了です。
 
 エンジンのコンテナは、15 分間使われないと停止し、次のリクエストで起動します。停止していても異常ではありません。待機時間は WebUI のノード設定で変更できます。
 
@@ -78,7 +78,7 @@ Master と同じ LAN にある場合、Master から次のポートへ接続し�
 
 ## 更新とログ
 - Worker Agent は Master の更新に合わせて自動で更新されます。
-- 各 Worker のログは、WebUI の「システム監視 & ログ」で確認できます。
+- 各 Worker のログは、WebUI の「システム統制 → ログ」で確認できます。
 - Master 上のコマンドで確認する場合は、対象を `IP:ポート:名前` の形式で指定します。
 
   ```bash
