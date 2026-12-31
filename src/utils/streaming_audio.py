@@ -16,11 +16,33 @@ import logging
 import threading
 
 import discord
+import numpy as np
 
 logger = logging.getLogger(__name__)
 
 FRAME_SIZE = 3840  # 48kHz, 16bit, Stereo の 20ms 分のバイト数 (48000 * 2 * 2 * 0.02)
 _SILENCE_FRAME: bytes = b"\x00" * FRAME_SIZE
+
+
+class PanAudioSource(discord.AudioSource):
+    """48kHz 16-bit Stereo PCM の聞こえる位置をずらす。pan は -1.0 (左端) 〜 0 (中央) 〜 1.0 (右端)。"""
+
+    def __init__(self, source: discord.AudioSource, pan: float) -> None:
+        self._source = source
+        pan = max(-1.0, min(float(pan), 1.0))
+        self._gains = np.array([1.0 - max(0.0, pan), 1.0 - max(0.0, -pan)], dtype=np.float32)
+
+    def read(self) -> bytes:
+        data = self._source.read()
+        if not data:
+            return data
+        return (np.frombuffer(data, dtype="<i2").reshape(-1, 2) * self._gains).astype("<i2").tobytes()
+
+    def is_opus(self) -> bool:
+        return False
+
+    def cleanup(self) -> None:
+        self._source.cleanup()
 
 
 def generate_beep_pcm(duration_sec: float = 0.4, freq: float = 1000.0, sample_rate: int = 48000, volume: float = 0.25) -> bytes:

@@ -11,6 +11,7 @@ from __future__ import annotations
 import functools
 import io
 import logging
+import os
 import re
 import unicodedata
 import wave
@@ -224,6 +225,31 @@ def effect_wav_24k_mono(data_dir: Union[str, Path], effect_id: int, volume: floa
     """合成音声とつなげるための WAV。"""
     samples = _load(data_dir, effect_id, volume)
     return _to_wav(samples[: samples.size // 2 * 2].reshape(-1, 2).mean(axis=1), SAMPLE_RATE // 2)
+
+
+async def store_effect(
+    db: Any, data_dir: Union[str, Path], guild_id: int, settings: Dict[str, Any], wav: bytes, duration_ms: int,
+    created_by: int,
+) -> int:
+    """検証済みの設定と変換済みの音声を保存し、ID を返す。"""
+    effect_id = await db.create_sound_effect(
+        guild_id, settings["words"], settings["match_mode"], settings["volume"], duration_ms, created_by,
+        MAX_EFFECTS_PER_GUILD,
+    )
+    if not effect_id:
+        raise SoundEffectError(f"登録できるのは1サーバー{MAX_EFFECTS_PER_GUILD}件までです。")
+    target = effect_path(data_dir, effect_id)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(".tmp")
+        tmp.write_bytes(wav)
+        os.replace(tmp, target)
+    except OSError:
+        await db.delete_sound_effect(effect_id)
+        raise
+    # 書き込みの前に読まれた「ファイルなし」の判定を残さない
+    db.invalidate_guild_cache(guild_id)
+    return effect_id
 
 
 async def delete_effect(db: Any, data_dir: Union[str, Path], effect_id: int) -> bool:

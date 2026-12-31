@@ -1293,8 +1293,9 @@ async function testPreviewAudio() {
 const SOUND_EFFECT_MODES = [["anywhere", "文の中でも鳴らす"], ["alone", "その言葉だけの投稿で鳴らす"]];
 const SOUND_EFFECT_VOLUMES = [25, 50, 75, 100, 125, 150, 200];
 
-async function soundEffectRequest(path = "", options = {}) {
-  const res = await fetch(`/api/sound_effects${path}?guild_id=${encodeURIComponent(currentGuildId || "")}`, {
+async function soundEffectRequest(path = "", options = {}, params = {}) {
+  const query = new URLSearchParams({ guild_id: currentGuildId || "", ...params });
+  const res = await fetch(`/api/sound_effects${path}?${query}`, {
     credentials: "same-origin",
     ...options,
   });
@@ -1311,7 +1312,11 @@ async function loadSoundEffects() {
     const data = await (await soundEffectRequest()).json();
     if (guildId !== currentGuildId) return;
     const effects = data.effects || [];
-    document.getElementById("sound-effect-register-card").style.display = data.can_edit ? "block" : "none";
+    ["sound-effect-register-card", "sound-library-card"].forEach(id => {
+      document.getElementById(id).style.display = data.can_edit ? "block" : "none";
+    });
+    soundEffectWords = new Set(effects.flatMap(e => e.words.map(w => w.toLowerCase())));
+    renderSoundLibrary();
     document.getElementById("sound-effect-count").textContent = `${effects.length}件`;
     const mode = document.getElementById("sound-effect-mode");
     if (!mode.options.length) SOUND_EFFECT_MODES.forEach(([id, label]) => mode.add(new Option(label, id)));
@@ -1425,14 +1430,18 @@ async function updateSoundEffect(effect, changes) {
 
 async function previewSoundEffect(effect) {
   try {
-    const url = URL.createObjectURL(await (await soundEffectRequest(`/${effect.id}/audio`)).blob());
-    previewAudio.onended = () => URL.revokeObjectURL(url);
-    previewAudio.src = url;
-    previewAudio.volume = Math.min(1, effect.volume / 200); // 200% まで差がわかるように、半分の音量を基準にする
-    await previewAudio.play();
+    await playSoundEffect(await soundEffectRequest(`/${effect.id}/audio`), effect.volume);
   } catch (e) {
     showToast(e.message, "error");
   }
+}
+
+async function playSoundEffect(res, volume) {
+  const url = URL.createObjectURL(await res.blob());
+  previewAudio.onended = () => URL.revokeObjectURL(url);
+  previewAudio.src = url;
+  previewAudio.volume = Math.min(1, volume / 200); // 200% まで差がわかるように、半分の音量を基準にする
+  await previewAudio.play();
 }
 
 async function submitSoundEffect(event) {
@@ -1462,6 +1471,134 @@ async function submitSoundEffect(event) {
     button.disabled = false;
     button.textContent = "登録する";
   }
+}
+
+// --- 効果音ライブラリ ---
+
+const SOUND_LIBRARY_PAGE = 50;
+let soundLibrary = null;
+let soundEffectWords = new Set();
+
+async function openSoundLibrary() {
+  const browser = document.getElementById("sound-library-browser");
+  const button = document.getElementById("sound-library-open");
+  if (!browser.hidden) {
+    browser.hidden = true;
+    button.textContent = "一覧から選ぶ";
+    return;
+  }
+  button.disabled = true;
+  button.textContent = "読み込み中...";
+  try {
+    if (!soundLibrary) {
+      soundLibrary = await (await soundEffectRequest("/library")).json();
+      const category = document.getElementById("sound-library-category");
+      category.replaceChildren(new Option("すべての種類", ""), new Option("おすすめ", "recommended"));
+      Object.entries(soundLibrary.categories).forEach(([id, label]) => category.add(new Option(label, id)));
+      const source = document.getElementById("sound-library-source");
+      source.href = soundLibrary.url;
+      source.textContent = `${soundLibrary.name}（${soundLibrary.license}）`;
+    }
+    browser.hidden = false;
+    button.textContent = "一覧を閉じる";
+    renderSoundLibrary();
+  } catch (e) {
+    button.textContent = "一覧から選ぶ";
+    showToast(e.message, "error");
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function renderSoundLibrary() {
+  if (!soundLibrary || document.getElementById("sound-library-browser").hidden) return;
+  const query = document.getElementById("sound-library-search").value.trim().toLowerCase();
+  const category = document.getElementById("sound-library-category").value;
+  const found = soundLibrary.sounds.filter(s =>
+    (!category || (category === "recommended" ? s.words.length > 0 : s.category === category))
+    && (!query || [s.name, s.id, ...s.tags, ...s.words].some(t => t.toLowerCase().includes(query))));
+  const shown = found.slice(0, SOUND_LIBRARY_PAGE);
+  document.getElementById("sound-library-count").textContent =
+    found.length > shown.length ? `${found.length}件のうち${shown.length}件を表示しています。種類や言葉で絞り込めます。` : `${found.length}件`;
+  document.getElementById("sound-library-list").replaceChildren(...shown.map(buildSoundLibraryRow));
+}
+
+function buildSoundLibraryRow(sound) {
+  const row = document.createElement("div");
+  row.style.cssText = "display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;padding:10px 12px;border:1px solid var(--border-color);border-radius:8px;background:rgba(0,0,0,0.2);";
+  const info = document.createElement("div");
+  info.style.cssText = "flex:1 1 200px;min-width:0;";
+  const name = document.createElement("div");
+  name.style.cssText = "font-weight:600;font-size:13px;overflow-wrap:anywhere;";
+  name.textContent = sound.name;
+  const meta = document.createElement("div");
+  meta.style.cssText = "font-size:12px;color:var(--text-muted);margin-top:2px;";
+  const notes = [`${sound.duration_sec}秒`, soundLibrary.categories[sound.category] || sound.category];
+  if (sound.words.length) notes.push(sound.words.join("、"));
+  meta.textContent = notes.join("・");
+  info.append(name, meta);
+
+  const actions = document.createElement("div");
+  actions.style.cssText = "display:flex;gap:8px;";
+  const button = (label, style, onclick) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = `btn ${style} btn-sm`;
+    b.textContent = label;
+    b.onclick = async () => {
+      b.disabled = true;
+      try {
+        await onclick();
+      } catch (e) {
+        showToast(e.message, "error");
+      } finally {
+        b.disabled = false;
+      }
+    };
+    return b;
+  };
+  actions.append(
+    button("試聴", "btn-secondary", async () => {
+      await playSoundEffect(await soundEffectRequest("/library/audio", {}, { sound_id: sound.id }), 100);
+    }),
+    button("追加", "btn-primary", () => addLibrarySound(sound)),
+  );
+  row.append(info, actions);
+  return row;
+}
+
+async function addLibrarySound(sound) {
+  const candidates = sound.words.filter(w => !soundEffectWords.has(w.toLowerCase()));
+  const words = prompt("この音を鳴らす言葉（「、」で区切って10個まで）", candidates.join("、"));
+  if (words === null || !words.trim()) return;
+  await soundEffectRequest("/library", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ sound_id: sound.id, words, match_mode: sound.match_mode }),
+  });
+  showToast("効果音を登録しました", "success");
+  await loadSoundEffects();
+}
+
+async function addRecommendedSounds() {
+  if (!confirm("おすすめの効果音をまとめて登録しますか？ 登録した言葉は、読み上げる代わりに音が鳴るようになります。")) return;
+  const button = document.getElementById("sound-library-recommended");
+  button.disabled = true;
+  button.textContent = "取得して登録中...";
+  try {
+    const r = await (await soundEffectRequest("/library/recommended", { method: "POST" })).json();
+    const notes = [`${r.added}件を登録しました`];
+    if (r.skipped) notes.push(`登録済みの言葉だけの音 ${r.skipped}件は追加していません`);
+    if (r.over_limit) notes.push(`登録数の上限のため ${r.over_limit}件は追加していません`);
+    if (r.failed) notes.push(`${r.failed}件は取得できませんでした`);
+    showToast(notes.join("。"), r.failed ? "error" : "success");
+  } catch (e) {
+    showToast(e.message, "error");
+  } finally {
+    button.disabled = false;
+    button.textContent = "おすすめをまとめて追加";
+  }
+  await loadSoundEffects();
 }
 
 // --- NGワード管理 ---
@@ -3579,6 +3716,12 @@ async function loadBotConfig(guildId) {
       requireVcCheckbox.checked = !!cfg.require_vc_membership;
     }
 
+    // 発言者ごとに左右の位置を分ける
+    const voicePanningCheckbox = document.getElementById("cfg-voice-panning");
+    if (voicePanningCheckbox) {
+      voicePanningCheckbox.checked = !!cfg.voice_panning_enabled;
+    }
+
     // 投稿テキスト自動翻訳表示
     const ttsTransCheckbox = document.getElementById("cfg-tts-translate-enabled");
     if (ttsTransCheckbox) {
@@ -3826,6 +3969,7 @@ async function saveBotConfig(e) {
     local_tts_kanji_reading: document.getElementById("cfg-local-tts-kanji")?.checked ?? true,
     announce_vc_events: announceVCEvents,
     require_vc_membership: document.getElementById("cfg-require-vc-membership")?.checked ?? false,
+    voice_panning_enabled: document.getElementById("cfg-voice-panning")?.checked ?? false,
     tts_translate_enabled: ttsTranslateEnabled,
     tts_translate_lang: ttsTranslateLang,
     max_silence_seconds: maxSilence,

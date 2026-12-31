@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
@@ -12,7 +11,9 @@ from typing import Any, Dict, Optional, Tuple
 from aiohttp import web
 
 from src.utils import sound_effects as sfx
+from src.utils import sound_library
 from src.utils.sound_effects import SoundEffectError
+from src.utils.sound_library import SoundLibrary
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +32,10 @@ class SoundEffectApiMixin:
     def _register_sound_effect_routes(self, router: Any) -> None:
         router.add_get("/api/sound_effects", self.api_list_sound_effects)
         router.add_post("/api/sound_effects", self.api_upload_sound_effect)
+        router.add_get("/api/sound_effects/library", self.api_sound_library)
+        router.add_get("/api/sound_effects/library/audio", self.api_sound_library_audio)
+        router.add_post("/api/sound_effects/library", self.api_add_library_sound)
+        router.add_post("/api/sound_effects/library/recommended", self.api_add_recommended_sounds)
         router.add_put("/api/sound_effects/{effect_id}", self.api_update_sound_effect)
         router.add_delete("/api/sound_effects/{effect_id}", self.api_delete_sound_effect)
         router.add_get("/api/sound_effects/{effect_id}/audio", self.api_sound_effect_audio)
@@ -128,24 +133,71 @@ class SoundEffectApiMixin:
     async def _save_sound_effect(
         self, request: web.Request, guild: Any, settings: Dict[str, Any], wav: bytes, duration_ms: int
     ) -> int:
-        effect_id = await self.db.create_sound_effect(
-            guild.id, settings["words"], settings["match_mode"], settings["volume"], duration_ms,
-            int(self._require_auth(request).get("user_id") or 0), sfx.MAX_EFFECTS_PER_GUILD,
+        return await sfx.store_effect(
+            self.db, sfx.data_dir_of(self.config), guild.id, settings, wav, duration_ms, self._sound_effect_user(request)
         )
-        if not effect_id:
-            raise SoundEffectError(f"登録できるのは1サーバー{sfx.MAX_EFFECTS_PER_GUILD}件までです。")
-        target = sfx.effect_path(sfx.data_dir_of(self.config), effect_id)
+
+    def _sound_effect_user(self, request: web.Request) -> int:
+        return int(self._require_auth(request).get("user_id") or 0)
+
+    # --- 効果音ライブラリ ---
+
+    def _get_sound_library(self) -> SoundLibrary:
+        library = getattr(self, "_sound_library", None)
+        if library is None:
+            library = self._sound_library = SoundLibrary(sfx.data_dir_of(self.config))
+        return library
+
+    async def api_sound_library(self, request: web.Request) -> web.Response:
+        await self._sound_effect_guild(request)
         try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            tmp = target.with_suffix(".tmp")
-            tmp.write_bytes(wav)
-            os.replace(tmp, target)
-        except OSError:
-            await self.db.delete_sound_effect(effect_id)
-            raise
-        # 書き込みの前に読まれた「ファイルなし」の判定を残さない
-        self.db.invalidate_guild_cache(guild.id)
-        return effect_id
+            sounds = await self._get_sound_library().listing()
+        except SoundEffectError as e:
+            return _error(str(e), 502)
+        return web.json_response({
+            "name": sound_library.NAME,
+            "license": sound_library.LICENSE,
+            "url": sound_library.PAGE_URL,
+            "categories": sound_library.CATEGORIES,
+            "sounds": sounds,
+        }, headers=_NO_STORE)
+
+    async def api_sound_library_audio(self, request: web.Request) -> web.Response:
+        """登録したときと同じ音で試聴できるよう、変換後の音声を返す。"""
+        await self._sound_effect_guild(request)
+        try:
+            async with _upload_lock:
+                wav, _ = await self._get_sound_library().wav(request.query.get("sound_id"))
+        except SoundEffectError as e:
+            return _error(str(e))
+        return web.Response(body=wav, content_type="audio/wav", headers=_NO_STORE)
+
+    async def api_add_library_sound(self, request: web.Request) -> web.Response:
+        guild, _ = await self._sound_effect_guild(request)
+        data = await self._json_object(request)
+        try:
+            settings = await self._sound_effect_settings(guild, data)
+            async with _upload_lock:
+                wav, duration_ms = await self._get_sound_library().wav(data.get("sound_id"))
+                settings = await self._sound_effect_settings(guild, settings)
+                effect_id = await self._save_sound_effect(request, guild, settings, wav, duration_ms)
+        except SoundEffectError as e:
+            return _error(str(e))
+        logger.info(f"[SoundEffect] Registered library sound as effect {effect_id} in guild {guild.id}")
+        return web.json_response({"success": True, "id": str(effect_id)})
+
+    async def api_add_recommended_sounds(self, request: web.Request) -> web.Response:
+        guild, _ = await self._sound_effect_guild(request)
+        try:
+            async with _upload_lock:
+                result = await sound_library.add_recommended(
+                    self._get_sound_library(), self.db, sfx.data_dir_of(self.config), guild.id,
+                    self._sound_effect_user(request),
+                )
+        except SoundEffectError as e:
+            return _error(str(e), 502)
+        logger.info(f"[SoundEffect] Added recommended sounds in guild {guild.id}: {result}")
+        return web.json_response({"success": True, **result})
 
     async def api_update_sound_effect(self, request: web.Request) -> web.Response:
         guild, _ = await self._sound_effect_guild(request)

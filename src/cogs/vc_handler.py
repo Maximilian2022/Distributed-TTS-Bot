@@ -33,7 +33,7 @@ from src.utils.async_task import safe_create_task
 from src.utils.latency_tracker import latency_tracker
 from src.utils.latency_profiler import latency_profiler
 from src.utils.stream_planner import plan_head_chars
-from src.utils.streaming_audio import StreamingAudioSource, get_beep_pcm
+from src.utils.streaming_audio import PanAudioSource, StreamingAudioSource, get_beep_pcm
 from src.utils.gemini_tutor import GeminiTutorClient
 from src.utils.avatar_manager import cache_member_info_and_avatar
 from src.utils.alert_service import alert_service, CATEGORY_BOT, SEVERITY_ERROR
@@ -309,6 +309,7 @@ class QueueItem:
     # 投稿の原文から判定した笑いの強さ (0=なし) と、w 系の笑いを含むか
     laugh_level: int = 0
     laugh_has_w: bool = False
+    pan: float = 0.0  # 聞こえる位置 (-1.0=左 〜 0=中央 〜 1.0=右)
     clone_raw_text: str = ""  # テンション自動判定用の投稿原文 (整形で「！」や絵文字が失われるため)
     # ボイスクローンの合成結果 (レイテンシ計測用。永続化対象外)
     clone_meta: Optional[Dict[str, Any]] = None
@@ -545,6 +546,10 @@ class SafeAsyncQueue:
             self._unfinished_tasks -= 1
 
 
+# 発言者ごとに左右の位置を分けるときの割り当て順 (中央 → 左 → 右) と強さ
+_PAN_POSITIONS = (0.0, -0.6, 0.6)
+
+
 class GuildVCState:
     """ギルドごとのVC接続・キュー状態を管理"""
     def __init__(self, guild_id: int):
@@ -576,11 +581,20 @@ class GuildVCState:
         self.cancelled_at: Dict[int, float] = {}
         # 本人が最後に効果音を鳴らした時刻 (続けて鳴らせる間隔の判定用)
         self.sound_effect_used_at: Dict[int, float] = {}
+        # 発言者ごとの左右の位置。VC から切断するまで変えない
+        self.pan_positions: Dict[int, float] = {}
         # 直前の読み上げが終わった時刻。前の人を待った時間と、合成を待った時間を分けるために使う
         self.last_finished_at: float = 0.0
 
     def is_cancelled(self, item: QueueItem) -> bool:
         return 0 < item.received_at <= self.cancelled_at.get(item.user_id, 0.0)
+
+    def pan_for(self, user_id: int, member_ids: Set[int]) -> float:
+        """発言者の左右の位置。初めての人には、いま VC にいる人が最も使っていない位置を割り当てる。"""
+        if user_id not in self.pan_positions:
+            used = [p for uid, p in self.pan_positions.items() if uid in member_ids]
+            self.pan_positions[user_id] = min(_PAN_POSITIONS, key=used.count)
+        return self.pan_positions[user_id]
 
     def cancel_user_items(self, user_id: int, before: float) -> Tuple[int, bool]:
         """本人の未再生の投稿を取り消す。戻り値: (取り消した待機件数, 再生中の投稿も対象か)"""
@@ -1473,6 +1487,7 @@ class VCHandlerCog(commands.Cog):
         state.connect_epoch += 1
         state.empty_since = 0.0
         state.clear()
+        state.pan_positions.clear()
         state.bound_text_channel_id = None
 
         # データベースから接続セッションを削除 (この号機のみ)
@@ -1832,6 +1847,8 @@ class VCHandlerCog(commands.Cog):
                         )
                         vol = max(0.0, min(float(item.volume), 2.0))
                         audio_source = discord.PCMVolumeTransformer(audio_source, volume=vol)
+                        if item.pan:
+                            audio_source = PanAudioSource(audio_source, item.pan)
 
                         _ensure_dave_session_ready(vc)
                         vc.play(audio_source, after=after_playing)
@@ -2463,7 +2480,8 @@ class VCHandlerCog(commands.Cog):
 
             # vc.play を開始！ (プレフィックスまたは第1文までの最適バッファでアンダーランゼロ再生)
             _ensure_dave_session_ready(vc)
-            vc.play(volume_transformer, after=after_playing)
+            source = PanAudioSource(volume_transformer, item.pan) if item.pan else volume_transformer
+            vc.play(source, after=after_playing)
             t_play_start = time.time()
             timeline.t_play = t_play_start
 
@@ -2935,6 +2953,14 @@ class VCHandlerCog(commands.Cog):
         return True
 
     @staticmethod
+    def _voice_pan(state: GuildVCState, message: discord.Message, guild_settings: Dict[str, Any]) -> float:
+        """「発言者ごとに左右の位置を分ける」が有効なときの位置。Bot と Webhook の投稿は中央。"""
+        if not guild_settings.get("voice_panning_enabled", 0) or message.author.bot:
+            return 0.0
+        channel = getattr(message.guild.voice_client, "channel", None)
+        return state.pan_for(message.author.id, set(channel.voice_states) if channel is not None else set())
+
+    @staticmethod
     def _is_author_in_vc(message: discord.Message, vc: discord.VoiceClient) -> bool:
         """メッセージ送信者が現在Bot接続中のVCに参加しているか判定する。"""
         vc_channel = getattr(vc, "channel", None)
@@ -3071,6 +3097,7 @@ class VCHandlerCog(commands.Cog):
             speculative_timeout=spec_timeout,
             local_tts_kanji_reading=local_tts_kanji_reading,
             guild_id=message.guild.id,
+            pan=self._voice_pan(state, message, guild_settings),
         )
 
         if record_dedup:

@@ -222,6 +222,7 @@ Discord APIの制約（1クライアントは同時に単一VCのみ接続可能
 - **効果音**:
   - 登録した言葉が投稿に含まれると、その部分を読み上げる代わりに効果音を鳴らします。すべての話者で使えます。
   - WebUI「辞書・NGワード・効果音 → 効果音」で登録します。音声ファイルは無音を除いて 5 秒以内・10 MB まで、1 サーバー 50 件、1 件につき言葉 10 個（各 20 文字）までです。音量は読み上げの声に近くなるように自動でそろえ、登録後に 10〜200% で変えられます。
+  - 「効果音ライブラリから追加」を使うと、無料の効果音（[VoxForge Sounds](https://github.com/maddoxdunlap1-glitch/voxforge-sounds)、CC0 1.0）を取得して登録できます。「おすすめをまとめて追加」は 40 種類の音を対応する言葉と一緒に登録し、「一覧から選ぶ」は約 980 種類から試聴して 1 件ずつ登録します。登録済みの言葉は変更しません。
   - 鳴らす条件は「文の中でも鳴らす」と「その言葉だけの投稿で鳴らす」から選べます。「文の中でも鳴らす」では、漢字だけ・英数字だけの言葉は、別の単語の一部なら鳴らしません。
   - 1 つの投稿で鳴るのは 2 回までです。同じ人が 5 秒以内に続けて投稿したときは鳴らさず、言葉をそのまま読み上げます。
   - NG ワードにも登録されている言葉は、ピー音を優先します。
@@ -559,6 +560,7 @@ CREATE TABLE IF NOT EXISTS system_credentials (
 | `dedup_window_seconds` / `dedup_max_length` | 5.0 / 10 | 同じ短文を連続で読まない秒数と、対象の最大文字数 |
 | `read_username` / `announce_vc_events` | 0 / 0 | 発言者名の読み上げ / 入退出のアナウンス |
 | `require_vc_membership` | 0 | VC に参加中の人の投稿だけを読み上げる |
+| `voice_panning_enabled` | 0 | 発言者ごとに左右の位置を分ける |
 | `ignore_prefixes` | `[";", "；"]` | 読み上げを除外する開始文字 |
 | `skip_words` | NULL（`；：`） | 読み上げキャンセル用ワード |
 | `auto_join_pairs` | `[]` | 自動参加する VC とテキストチャンネルの組（JSON） |
@@ -683,6 +685,7 @@ CREATE TABLE IF NOT EXISTS latency_incidents (
 | `GET` / `POST` | `/api/config` | サーバー設定 | サーバー管理者 |
 | `GET` / `POST` | `/api/dict` / `/api/ng` / `/api/me/dict` | サーバー辞書 / NG ワード / 個人辞書 | 要セッション（サーバー辞書と NG ワードの変更はサーバー管理者） |
 | `GET` / `POST` | `/api/sound_effects` | 効果音の一覧・登録（変更と削除は `/api/sound_effects/{id}`） | 要セッション（変更はサーバー管理者と管理ロール） |
+| `GET` / `POST` | `/api/sound_effects/library` | 効果音ライブラリの一覧・登録（試聴は `/audio`、まとめて追加は `/recommended`） | 要セッション（サーバー管理者と管理ロール） |
 | `GET` / `POST` | `/api/webhooks` | 外部 Webhook の管理 | サーバー管理者 |
 | `POST` | `/api/webhook/{webhook_id}` | 外部からの読み上げ（[3.12](#312-外部-webhook)） | Webhook トークン |
 
@@ -806,7 +809,7 @@ CREATE TABLE IF NOT EXISTS latency_incidents (
   sqlite3 data/bot.db ".backup 'data/bot_backup.db'"
   ```
 - **ボイスクローンのデータ**: 参照音声とマスター鍵は `data/voice_clone/` にあり、`update.sh` の自動退避には含まれません。使っている場合は、このフォルダと `.env` も別に保管してください。DB だけを戻しても、鍵と音声ファイルがなければ声は使えません。
-- **効果音のデータ**: 音声ファイルは `data/sound_effects/` にあり、こちらも `update.sh` の自動退避には含まれません。
+- **効果音のデータ**: 音声ファイルは `data/sound_effects/` にあり、こちらも `update.sh` の自動退避には含まれません。効果音ライブラリは GitHub から取得するため、使うときだけ外部への接続が必要です。取得したファイルは `data/sound_library/` に保存し、削除しても次に使うときに取得し直します。
 - **リストア**: `docker compose stop app` で止め、`data/bot.db-wal` と `data/bot.db-shm` を退避してから `data/bot.db` を置き換え、`docker compose up -d app` で起動します。
 
 ### 9.3 障害対応 (Troubleshooting)

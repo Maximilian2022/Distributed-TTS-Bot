@@ -459,6 +459,7 @@ class Database:
                     tts_translate_lang TEXT DEFAULT 'en',
                     local_tts_kanji_reading INTEGER DEFAULT 1,
                     require_vc_membership INTEGER DEFAULT 0,
+                    voice_panning_enabled INTEGER DEFAULT 0,
                     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )
             """)
@@ -525,6 +526,9 @@ class Database:
                 if "require_vc_membership" not in cols:
                     await db.execute("ALTER TABLE guild_settings ADD COLUMN require_vc_membership INTEGER DEFAULT 0")
                     logger.info("Migrated guild_settings table: added require_vc_membership column")
+                if "voice_panning_enabled" not in cols:
+                    await db.execute("ALTER TABLE guild_settings ADD COLUMN voice_panning_enabled INTEGER DEFAULT 0")
+                    logger.info("Migrated guild_settings table: added voice_panning_enabled column")
 
             # 4. 月別TTS利用量トラッキング (失敗数・フォールバック生成数も記録)
             await db.execute("""
@@ -2368,6 +2372,7 @@ class Database:
                     res["local_tts_kanji_reading"] = 1 if (raw_lkr is None or int(raw_lkr) != 0) else 0
                     raw_rvc = res.get("require_vc_membership")
                     res["require_vc_membership"] = 1 if (raw_rvc is not None and int(raw_rvc) != 0) else 0
+                    res["voice_panning_enabled"] = 1 if res.get("voice_panning_enabled") else 0
 
                     self._guild_settings_cache[guild_id] = (now, dict(res))
                     return res
@@ -2415,6 +2420,7 @@ class Database:
             "tts_translate_lang": "en",
             "local_tts_kanji_reading": 1,
             "require_vc_membership": 0,
+            "voice_panning_enabled": 0,
         }
 
         async with self.get_connection() as db:
@@ -2497,6 +2503,9 @@ class Database:
         if "require_vc_membership" in kwargs:
             current["require_vc_membership"] = 1 if kwargs.pop("require_vc_membership") else 0
 
+        if "voice_panning_enabled" in kwargs:
+            current["voice_panning_enabled"] = 1 if kwargs.pop("voice_panning_enabled") else 0
+
         current.update(kwargs)
 
         async with self.get_connection() as db:
@@ -2509,9 +2518,10 @@ class Database:
                     announce_vc_events, speculative_timeout_seconds, ignore_prefixes,
                     disaster_alert_enabled, disaster_min_scale, disaster_pref_filter,
                     disaster_alert_weather, disaster_volume, error_contact_user_id, max_silence_seconds,
-                    tts_translate_enabled, tts_translate_lang, local_tts_kanji_reading, require_vc_membership, skip_words, updated_at
+                    tts_translate_enabled, tts_translate_lang, local_tts_kanji_reading, require_vc_membership, skip_words,
+                    voice_panning_enabled, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
                 ON CONFLICT(guild_id) DO UPDATE SET
                     command_prefix=excluded.command_prefix,
                     max_text_length=excluded.max_text_length,
@@ -2538,6 +2548,7 @@ class Database:
                     local_tts_kanji_reading=excluded.local_tts_kanji_reading,
                     require_vc_membership=excluded.require_vc_membership,
                     skip_words=excluded.skip_words,
+                    voice_panning_enabled=excluded.voice_panning_enabled,
                     updated_at=CURRENT_TIMESTAMP
                 """,
                 (
@@ -2567,6 +2578,7 @@ class Database:
                     1 if current.get("local_tts_kanji_reading", 1) else 0,
                     1 if current.get("require_vc_membership", 0) else 0,
                     json.dumps(current.get("skip_words", DEFAULT_SKIP_WORDS), ensure_ascii=False),
+                    1 if current.get("voice_panning_enabled", 0) else 0,
                 )
             )
             await db.commit()

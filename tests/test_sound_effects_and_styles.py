@@ -1,7 +1,9 @@
 """効果音ワードと、「（小声）」などの話し方指定のテスト。"""
 
 import asyncio
+import hashlib
 import io
+import json
 import shutil
 import tempfile
 import unittest
@@ -22,6 +24,7 @@ from src.tts.manager import TTSManager
 from src.tts.style_marks import WHISPER_VOLUME, apply_styles, carry_styles, is_whisper_only, strip_style_marks
 from src.tts.voice_clone_client import normalize_for_chatterbox_ja, prepare_raw_text_ja
 from src.utils import sound_effects as sfx
+from src.utils import sound_library as lib
 from src.utils.text_cleaner import TextChunk, TextCleaner
 from src.web.server import WebServer
 from tests.test_stream_play_item_flags import FakeVC, _make_cog
@@ -288,16 +291,18 @@ class StreamingTest(_Base):
                 self.loop.create_task(drain())
 
         state = SimpleNamespace(play_finished_event=asyncio.Event(), deduplicator=SimpleNamespace(record_played=lambda t: None))
-        for raw in ("ここで どーん と来た", "どーん"):
+        for raw, pan in (("ここで どーん と来た", 0.0), ("どーん", 0.6)):
             played.clear()
             text = TextCleaner().clean(raw, sound_effects=await sfx.get_matcher(self.db, self.dir, GID))
-            item = QueueItem(text=text, user_id=1, user_name="u", speaker_id="ci", pitch="0", speed=1.0, volume=1.0)
+            item = QueueItem(text=text, user_id=1, user_name="u", speaker_id="ci", pitch="0", speed=1.0, volume=1.0, pan=pan)
             with patch("src.cogs.vc_handler.latency_tracker.record") as record:
                 ok = await asyncio.wait_for(cog._stream_play_item(
                     SimpleNamespace(id=GID, name="g"), state, _VC(asyncio.get_running_loop()), item, 0.0), 10)
             self.assertTrue(ok)
             # 声は無音の代用品なので、聞こえるのは効果音だけ
             self.assertAlmostEqual(np.count_nonzero(np.frombuffer(played, "<i2")) / 96000, 0.5, delta=0.02)
+            left, right = np.abs(np.frombuffer(played, "<i2").reshape(-1, 2).astype(float)).max(axis=0)
+            self.assertAlmostEqual(left / right, 1.0 - pan, delta=0.01)
             rows = record.call_args.kwargs
             self.assertIn("🔔 [効果音]", [c["text"] for c in rows["chunks"]])
             self.assertEqual(rows["text"], raw.replace("どーん", "[効果音]"))
@@ -337,7 +342,7 @@ class DispatchTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((failed.text, failed.speaker_id, failed.volume), ("ないしょ", "nanami", 0.8))
 
 
-class WebApiTest(_Base):
+class _WebBase(_Base):
     async def asyncSetUp(self):
         await super().asyncSetUp()
         self.uid = ADMIN
@@ -371,6 +376,8 @@ class WebApiTest(_Base):
         with patch.object(sfx, "effect_from_file", AsyncMock(return_value=result)):
             return await self._call("POST", data=form)
 
+
+class WebApiTest(_WebBase):
     async def test_register_change_and_delete(self):
         self.uid = ROLE
         status, body = await self._upload("どーん、ドーン", match_mode="alone")
@@ -424,6 +431,137 @@ class WebApiTest(_Base):
             status, body = await self._upload("別の", data=bad, convert=False)
             self.assertEqual(status, 400)
             self.assertIn("error", body)
+
+
+class PanningTest(_Base):
+    def test_gains(self):
+        from src.utils.streaming_audio import PanAudioSource
+
+        frame = np.full((960, 2), 1000, dtype="<i2").tobytes()
+        for pan, expected in ((-0.6, [1000, 400]), (0.6, [400, 1000]), (5, [0, 1000])):
+            source = MagicMock()
+            source.read.side_effect = [frame, b""]
+            panned = PanAudioSource(source, pan)
+            out = np.frombuffer(panned.read(), dtype="<i2").reshape(-1, 2)
+            self.assertEqual((out.shape, out[0].tolist()), ((960, 2), expected))
+            self.assertEqual(panned.read(), b"")
+            panned.cleanup()
+            source.cleanup.assert_called_once()
+
+    def test_positions_are_spread_and_kept(self):
+        state = GuildVCState(GID)
+        self.assertEqual([state.pan_for(u, {1, 2, 3, 4}) for u in (1, 2, 3, 4, 1)], [0.0, -0.6, 0.6, 0.0, 0.0])
+        # 退出した人の位置は、次の人が使える
+        self.assertEqual(state.pan_for(5, {1, 3, 4, 5}), -0.6)
+
+    async def test_setting_is_saved_and_off_by_default(self):
+        self.assertEqual((await self.db.get_guild_settings(GID))["voice_panning_enabled"], 0)
+        await self.db.update_guild_settings(GID, voice_panning_enabled=True)
+        self.db._guild_settings_cache.clear()
+        settings = await self.db.get_guild_settings(GID)
+        self.assertEqual((settings["voice_panning_enabled"], settings["skip_words"]), (1, ["；："]))
+        state = GuildVCState(GID)
+        channel = SimpleNamespace(voice_states={1: None, 2: None})
+        guild = SimpleNamespace(voice_client=SimpleNamespace(channel=channel))
+
+        def pan(uid, bot=False, s=settings):
+            return VCHandlerCog._voice_pan(state, SimpleNamespace(author=SimpleNamespace(id=uid, bot=bot), guild=guild), s)
+
+        self.assertEqual([pan(9, bot=True), pan(1), pan(2), pan(2, s={})], [0.0, 0.0, -0.6, 0.0])
+
+
+class LibraryTest(_WebBase):
+    """外部には接続せず、取得した内容の照合と登録を確かめる。"""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.ogg = b"sound-bytes"
+        ids = [r.sound_id for r in lib.RECOMMENDED] + ["voice/hello", "alerts/too-long"]
+        manifest = json.dumps({"sounds": [{
+            "id": i, "name": i, "cat": i.split("/")[0], "file": f"sounds/{i}.ogg", "tags": [], "size": len(self.ogg),
+            "dur": 8.0 if i == "alerts/too-long" else 1.0, "sha1": hashlib.sha1(self.ogg).hexdigest(),
+        } for i in ids]}).encode()
+        self.files = {"manifest.json": manifest}
+
+        async def _download(_self, path, limit):
+            return self.files.get(path, self.ogg)
+
+        for p in (
+            patch.object(lib, "MANIFEST_SHA256", hashlib.sha256(manifest).hexdigest()),
+            patch.object(lib.SoundLibrary, "_download", _download),
+            patch.object(sfx, "effect_from_file", AsyncMock(return_value=sfx.build_effect_wav(_tone(0.5)))),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_recommended_words_are_valid_and_unique(self):
+        self.assertLess(len(lib.RECOMMENDED), sfx.MAX_EFFECTS_PER_GUILD)
+        seen = []
+        for r in lib.RECOMMENDED:
+            words = sfx.normalize_words(list(r.words), r.match_mode)
+            self.assertEqual(tuple(words), r.words)
+            self.assertIsNone(sfx.find_word_conflict(words, seen), r.sound_id)
+            seen.append({"words": words})
+        self.assertEqual(len(lib._RECOMMENDED_BY_ID), len(lib.RECOMMENDED))
+
+    def test_recommended_words_do_not_fire_in_ordinary_sentences(self):
+        m = sfx.SoundEffectMatcher([_effect(i, list(r.words), r.match_mode) for i, r in enumerate(lib.RECOMMENDED, 1)])
+        for text in ("名シーンだった", "いいじゃーん", "食べちゃったよ", "くまのプーさん", "課金したい", "優勝おめでとう", "いちばーん", "うどんっておいしい",
+                     "ビバーンとうまい", "それが正解だと思う", "残念だったね", "カルロスゴーン"):
+            used = []
+            m.replace(text, used, 0xE100)
+            self.assertEqual(used, [], text)
+        for text in ("おめでとうパチパチパチ", "ドカーンと爆発", "課金", "シーン…", "プルルル、はい"):
+            used = []
+            m.replace(text, used, 0xE100)
+            self.assertEqual(len(used), 1, text)
+
+    async def test_browse_preview_and_add(self):
+        self.uid = ROLE
+        status, body = await self._call("GET", "/library")
+        self.assertEqual((status, len(body["sounds"])), (200, len(lib.RECOMMENDED) + 1))
+        self.assertEqual(body["sounds"][0]["words"], list(lib.RECOMMENDED[0].words))
+        async with self.client.get(f"/api/sound_effects/library/audio?guild_id={GID}&sound_id=voice/hello") as r:
+            self.assertEqual((r.status, (await r.read())[:4]), (200, b"RIFF"))
+        add = {"sound_id": "voice/hello", "words": "こんにちは", "match_mode": "alone"}
+        self.assertEqual((await self._call("POST", "/library", json=add))[0], 200)
+        effect = (await self.db.list_sound_effects(GID))[0]
+        self.assertEqual((effect["words"], effect["match_mode"]), (["こんにちは"], "alone"))
+        self.assertTrue(sfx.effect_path(self.dir, effect["id"]).is_file())
+        for change in ({}, {"words": "別の", "sound_id": "alerts/too-long"}, {"words": "別の", "sound_id": ["x"]}, {"words": ""}):
+            self.assertEqual((await self._call("POST", "/library", json={**add, **change}))[0], 400, change)
+        self.uid = MEMBER
+        for method, path in (("GET", "/library"), ("GET", "/library/audio"), ("POST", "/library"), ("POST", "/library/recommended")):
+            self.assertEqual((await self._call(method, path))[0], 403)
+
+    async def test_add_recommended(self):
+        await self._add(["ドーン"])
+        await self._add(["シーン", "しーん"])
+        _s, body = await self._call("POST", "/library/recommended")
+        n = len(lib.RECOMMENDED)
+        self.assertEqual((body["added"], body["skipped"], body["failed"], body["over_limit"]), (n - 1, 1, 0, 0))
+        effects = await self.db.list_sound_effects(GID)
+        self.assertIn(["どーん", "ドンッ"], [e["words"] for e in effects])
+        _s, body = await self._call("POST", "/library/recommended")
+        self.assertEqual((body["added"], body["skipped"]), (0, n))
+        with patch.object(sfx, "MAX_EFFECTS_PER_GUILD", 3):
+            _s, body = await self._call("POST", "/library/recommended", gid=OTHER_GID)
+        self.assertEqual((body["added"], body["over_limit"]), (3, n - 3))
+
+    async def test_unexpected_content_is_not_used(self):
+        library = lib.SoundLibrary(self.dir)
+        await library.wav("voice/hello")
+        cached = Path(self.dir) / "sound_library" / f"{hashlib.sha1(self.ogg).hexdigest()}.ogg"
+        cached.write_bytes(b"broken")  # 保存済みのファイルが壊れていたら取り直す
+        await library.wav("voice/hello")
+        self.assertEqual(cached.read_bytes(), self.ogg)
+        cached.unlink()
+        self.files["sounds/voice/hello.ogg"] = b"tampered"
+        with self.assertRaises(sfx.SoundEffectError):
+            await library.wav("voice/hello")
+        self.assertFalse(cached.exists())
+        with patch.object(lib, "MANIFEST_SHA256", "0" * 64):
+            self.assertEqual((await self._call("GET", "/library"))[0], 502)
 
 
 if __name__ == "__main__":
