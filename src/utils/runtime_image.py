@@ -8,7 +8,9 @@ Master と Slave で指紋を比べてイメージの更新要否を判定する
 """
 import functools
 import os
+import re
 import shlex
+import socket
 import sys
 from typing import Optional
 
@@ -31,6 +33,22 @@ def read_runtime_fingerprint(path: Optional[str] = None) -> str:
 def current_runtime_fingerprint() -> str:
     """このプロセスが動いているイメージの指紋 (イメージは稼働中に変わらないためキャッシュする)"""
     return read_runtime_fingerprint()
+
+
+def own_container_ref(mountinfo_path: str = "/proc/self/mountinfo") -> str:
+    """Docker API で自分のコンテナを引くための ID。
+
+    ホスト名は、作り直しのときに以前のコンテナの値が引き継がれ、ID と一致しないことがある。
+    そのため Docker が /etc/hostname などに割り当てたファイルのパスから ID を読み、読めないときだけホスト名を返す。
+    """
+    try:
+        with open(mountinfo_path, encoding="utf-8", errors="replace") as f:
+            found = re.search(r"/containers/([0-9a-f]{64})/\S+ /etc/(?:hostname|hosts|resolv\.conf) ", f.read())
+        if found:
+            return found.group(1)
+    except OSError:
+        pass
+    return socket.gethostname()
 
 
 def python_version_str() -> str:

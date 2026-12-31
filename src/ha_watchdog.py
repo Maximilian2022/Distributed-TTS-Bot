@@ -672,7 +672,7 @@ class HAWatchdog:
             self.image_update_status = "no_docker_socket"
             logger.warning("⚠️ [Image Update] Docker ソケットが無いため自動更新できません。手動で `docker compose pull` と作り直しを行ってください。")
             return False
-        me = self.docker.inspect_container(socket.gethostname()) or {}
+        me = self.docker.inspect_container(runtime_image.own_container_ref()) or {}
         labels = (me.get("Config") or {}).get("Labels") or {}
         project = labels.get("com.docker.compose.project", "")
         work_dir = labels.get("com.docker.compose.project.working_dir", "")

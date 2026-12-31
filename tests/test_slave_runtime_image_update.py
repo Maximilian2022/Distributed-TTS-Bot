@@ -222,6 +222,27 @@ class TestWatchdogImageUpdateDecision(unittest.TestCase):
         self.assertIn("EXPECTED=new", payload["Cmd"][2])
         self.assertEqual(self.wd.image_update_status, "updating")
 
+    def test_launch_looks_itself_up_by_container_id(self):
+        self.wd.docker.inspect_container.return_value = None
+        with patch.object(runtime_image, "own_container_ref", return_value="a" * 64):
+            self.assertFalse(self.wd._launch_image_update_helper("new"))
+        self.wd.docker.inspect_container.assert_called_once_with("a" * 64)
+        self.assertEqual(self.wd.image_update_status, "no_compose_labels")
+
+    def test_own_container_ref(self):
+        cid, other = "8f" * 32, "1c" * 32
+        path = Path(self.wd.image_update_result_file).parent / "mountinfo"
+        with patch("socket.gethostname", return_value="old-hostname"):
+            for root in ("/var/lib/docker", "/home/u/.local/share/docker"):
+                path.write_text(
+                    f"1385 1308 8:1 {root}/containers/{other}/data /mnt/x rw - ext4 /dev/sda1 rw\n"
+                    f"1386 1308 8:1 {root}/containers/{cid}/hostname /etc/hostname rw,relatime - ext4 /dev/sda1 rw\n"
+                )
+                self.assertEqual(runtime_image.own_container_ref(str(path)), cid)
+            path.write_text("1386 1308 8:1 / /etc rw - ext4 /dev/sda1 rw\n")
+            self.assertEqual(runtime_image.own_container_ref(str(path)), "old-hostname")
+            self.assertEqual(runtime_image.own_container_ref(str(path) + ".missing"), "old-hostname")
+
     def test_launch_refuses_windows_paths(self):
         self.wd.docker.inspect_container.return_value = self._labels("C:\\Users\\a\\ttsbot-slave")
         self.assertFalse(self.wd._launch_image_update_helper("new"))
