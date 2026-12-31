@@ -30,7 +30,7 @@ It starts cleanly with GPU-free engines (**Edge-TTS** / **Open JTalk**) and scal
 | **No API Key / No GPU** | **Edge-TTS** / **Open JTalk** | Usable out of the box; also acts as an automatic fallback when local/worker engines stall |
 | **Local / Distributed Inference** | **VOICEVOX** / **COEIROINK (MYCOEIROINK)** / **SHAREVOX** | Official and custom speakers with RAMDisk placement and parallel cluster dispatch |
 | **Serverless GPU** | **Modal** (`VOICEVOX` / `COEIROINK` / optional `SHAREVOX`) | Scales to zero while idle, with GPU Memory Snapshots and monthly budget cutoff |
-| **Voice Cloning** | **Irodori-TTS v5** + **SilentCipher** / **Chatterbox Multilingual** + **AudioSeal** | Consent-based voice collection, encrypted storage, and audio watermarking. RTX 30 series and newer use Irodori-TTS; other GPUs and the experimental CPU mode use Chatterbox |
+| **Voice Cloning** | **Irodori-TTS v5** + **SilentCipher** / **Chatterbox Multilingual** + **AudioSeal** | Consent-based voice collection, encrypted storage, and audio watermarking. RTX 30 series and newer use Irodori-TTS; other GPUs and CPU (experimental) use Chatterbox |
 | **Cloud TTS APIs (Optional)** | **Azure Cognitive Services Speech** / **Google Cloud Text-to-Speech** | Optional multi-tier failover providers |
 | **Speech-to-Text & Translation** | **Hayamimi Live** (`madpiero/hayamimi-cloud`) | Live captions, multi-language translation, game-PC bridge, and voice-clone overlap filtering |
 
@@ -88,7 +88,7 @@ graph TD
 - **Laughter for "笑" and "w"**: With the Irodori-TTS engine, "笑", "w" and "www" are spoken as laughter in the owner's cloned voice, guided by laughs found during auto-collection. Turn it off at any time with `/myvoice laugh`.
 - **Speaking energy**: With the Irodori-TTS engine, the delivery is adjusted using words and symbols in each message. Select My Voice in the WebUI to pin it to high energy, cheerful, normal, or calm.
 - **Custom Voices (off by default)**: Once the bot admin allows it, server administrators can register an audio file and offer that voice to members of the same server. A 20-180 second range of a YouTube video can also be imported. Register only voices you have permission or the right to use.
-- **WebUI Deployment & Async Synthesis**: Deploys `madpiero/ttsbot-voice-clone` to workers from the WebUI (GPU recommended; experimental CPU mode limited to 40 characters). Synthesis runs asynchronously so standard TTS queues remain unblocked.
+- **WebUI Deployment & Async Synthesis**: Deploys `madpiero/ttsbot-voice-clone` to workers from the WebUI (GPU recommended; in CPU mixed mode, workers without a GPU run on CPU, which is experimental and limited to 40 characters). Synthesis runs asynchronously so standard TTS queues remain unblocked.
 
 ### 3. Distributed Compute & Volunteer Workers
 - **Outbound WebSocket Connectivity**: Supports both persistent LAN Docker workers and NAT-traversing volunteer worker PCs connecting over outbound WSS without router port forwarding.

@@ -13185,7 +13185,7 @@ if (document.readyState === "loading") {
       } else {
         const computeModeElTop = document.getElementById("vc-admin-compute-mode-select");
         const selectedComputeMode = computeModeElTop ? String(computeModeElTop.value || "gpu") : "gpu";
-        const isCpuMode = selectedComputeMode === "cpu";
+        const isMixedMode = selectedComputeMode === "mixed";
         workers.forEach((w) => {
           const vc = w.voice_clone || {};
           const dep = vc.deploy || {};
@@ -13250,8 +13250,8 @@ if (document.readyState === "loading") {
 
           if (!w.online) {
             btns.appendChild(makeBadge("オフライン", "rgba(231,76,60,0.2)", "#e74c3c"));
-          } else if (!w.has_gpu && !isCpuMode && !vc.running) {
-            btns.appendChild(makeBadge("GPU必須（CPUモード切替で可）", "rgba(149,165,166,0.22)", "#95a5a6"));
+          } else if (!w.has_gpu && !isMixedMode && !vc.running) {
+            btns.appendChild(makeBadge("GPU必須（CPU混在モードで可）", "rgba(149,165,166,0.22)", "#95a5a6"));
           } else if (!w.supports_voice_clone_deploy) {
             btns.appendChild(makeBtn("⬆️ Agent更新", "btn btn-secondary btn-sm", async () => {
               const r = await fetch("/api/worker/update", {
@@ -13268,8 +13268,9 @@ if (document.readyState === "loading") {
               }
             }));
           } else {
-            const canDeployHere = Boolean(w.has_gpu || isCpuMode);
-            const effComputeMode = (w.has_gpu && !isCpuMode) ? "gpu" : "cpu";
+            const canDeployHere = Boolean(w.has_gpu || isMixedMode);
+            // 混在モードでも GPU があれば GPU で動かす (最終判定は Master 側)
+            const effComputeMode = w.has_gpu ? "gpu" : "cpu";
             let vramSelect = null;
             if (canDeployHere) {
               if (effComputeMode === "gpu") {
@@ -13311,7 +13312,7 @@ if (document.readyState === "loading") {
                   auto_setup_key: true,
                   auto_configure_url: true,
                   deploy_mode: deployModeEl ? deployModeEl.value : "pull",
-                  compute_mode: effComputeMode,
+                  compute_mode: selectedComputeMode,
                 };
                 if (effComputeMode === "gpu" && vramSelect && vramSelect.value !== "") {
                   payload.vram_fraction = Number(vramSelect.value);
@@ -13324,8 +13325,8 @@ if (document.readyState === "loading") {
                 });
                 const res = await r.json().catch(() => ({}));
                 if (r.ok) {
-                  const modeNote = effComputeMode === "cpu"
-                    ? " (CPU実験モード)"
+                  const modeNote = (res.compute_mode || effComputeMode) === "cpu"
+                    ? " (CPU実行)"
                     : (res.vram_fraction ? " (VRAM上限 " + Math.round(Number(res.vram_fraction) * 100) + "%)" : "");
                   if (res.url_switch_pending) {
                     showToast(String(w.node_name) + " へのデプロイを開始しました" + modeNote + "。既存URLを維持中のため完了後に切替できます", "success");

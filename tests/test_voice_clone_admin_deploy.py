@@ -417,7 +417,7 @@ class TestVoiceCloneAdminDeploy(unittest.IsolatedAsyncioTestCase):
 
         # UI に CPU 対象外・推奨・VRAM 注意バッジが含まれること
         js = Path("src/web/static/app.js").read_text(encoding="utf-8")
-        self.assertIn("GPU必須（CPUモード切替で可）", js)
+        self.assertIn("GPU必須（CPU混在モードで可）", js)
         self.assertIn("🚀 CPUデプロイ", js)
         self.assertIn('computeSel.addEventListener("change"', js)
         self.assertIn("⭐ 推奨", js)
@@ -476,6 +476,51 @@ class TestVoiceCloneAdminDeploy(unittest.IsolatedAsyncioTestCase):
         tail = js[js.index(marker):]
         for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "alert(", "confirm(", "prompt("):
             self.assertNotIn(forbidden, tail)
+
+    async def test_mixed_compute_mode_uses_gpu_when_available(self):
+        ws = object.__new__(WebServer)
+        ws.config = self.config
+        ws.db = self.db
+        ws.cluster_workers = {
+            nid: {"node_id": nid, "node_name": nid, "ip": ip, "agent_port": 50030,
+                  "specs": {**specs, "agent_version": AGENT_VERSION}}
+            for nid, ip, specs in (
+                ("w_rtx", "192.168.1.51", {"gpu": True, "gpu_name": "NVIDIA GeForce RTX 3090", "vram_gb": 24}),
+                ("w_gtx", "192.168.1.52", {"gpu": True, "gpu_name": "NVIDIA GeForce GTX 1080 Ti", "vram_gb": 11}),
+                ("w_cpu", "192.168.1.53", {"gpu": False}),
+                ("w_unknown", "192.168.1.54", {}),
+            )
+        }
+        ws._require_admin = AsyncMock(return_value={"user_id": 1, "is_admin": True})
+        live = {"w_unknown": {"has_gpu": True, "gpu_name": "NVIDIA GeForce RTX 4070", "vram_gb": 12}}
+        ws._fetch_worker_vc_status = AsyncMock(side_effect=lambda w: live.get(w["node_id"], {"has_gpu": False}))
+
+        async def _deploy(node_id, mode):
+            r = MagicMock(spec=web.Request)
+            r.json = AsyncMock(return_value={"node_id": node_id, "compute_mode": mode})
+            sess = _FakeSession(post_resp=_FakeResp(202, {"success": True, "state": "downloading", "port": 50041}))
+            with patch("src.web.server.aiohttp.ClientSession", return_value=sess):
+                resp = await ws.api_admin_voice_clone_deploy(r)
+            self.assertEqual(resp.status, 202)
+            sent = sess.calls[0][2]["json"]
+            self.assertEqual(json.loads(resp.body)["compute_mode"], sent["compute_mode"])
+            return sent["compute_mode"], "irodori" in str(sent["image_ref"])
+
+        with patch.dict(os.environ, {"VOICE_CLONE_DATA_KEY": "cc" * 32}):
+            # 混在モード: GPU があれば世代に合うエンジンを GPU で、なければ CPU で動かす
+            self.assertEqual(await _deploy("w_rtx", "mixed"), ("gpu", True))
+            self.assertEqual(await _deploy("w_gtx", "mixed"), ("gpu", False))
+            self.assertEqual(await _deploy("w_cpu", "mixed"), ("cpu", False))
+            # 登録情報に GPU の有無がなければ、Agent の現在の状態で判定する
+            self.assertEqual(await _deploy("w_unknown", "mixed"), ("gpu", True))
+            # 既定の GPU モードは変わらない
+            self.assertEqual(await _deploy("w_rtx", "gpu"), ("gpu", True))
+
+        html = Path("src/web/templates/index.html").read_text(encoding="utf-8")
+        self.assertIn('<option value="mixed">CPU混在モード</option>', html)
+        js = Path("src/web/static/app.js").read_text(encoding="utf-8")
+        self.assertIn('selectedComputeMode === "mixed"', js)
+        self.assertIn('const effComputeMode = w.has_gpu ? "gpu" : "cpu";', js)
 
     async def test_dual_ai_audit_web_and_security_fixes(self):
         # 1. A-1: 非管理者の PATCH /api/modal/workers/{id} で is_admin_worker が偽装されないこと

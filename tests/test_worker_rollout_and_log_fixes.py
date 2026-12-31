@@ -203,7 +203,7 @@ class TestCoeiroinkStartWait(unittest.IsolatedAsyncioTestCase):
 
 
 class TestWorkerHeartbeatNoneTransport(unittest.IsolatedAsyncioTestCase):
-    async def test_heartbeat_handles_none_transport_without_attribute_error(self):
+    def _make_ws(self):
         from src.web import server as server_mod
 
         node = SimpleNamespace(
@@ -243,8 +243,13 @@ class TestWorkerHeartbeatNoneTransport(unittest.IsolatedAsyncioTestCase):
         ws._model_sync_cooldowns = {}
         ws.workers_metrics_history = {}
         ws.workers_latest_resources = {}
+        return ws
 
-        request = SimpleNamespace(
+    @staticmethod
+    def _make_request(**extra):
+        from src.web import server as server_mod
+
+        return SimpleNamespace(
             transport=None,
             remote=None,
             json=AsyncMock(return_value={
@@ -253,8 +258,13 @@ class TestWorkerHeartbeatNoneTransport(unittest.IsolatedAsyncioTestCase):
                 "agent_port": 50030,
                 "agent_version": server_mod.AGENT_VERSION,
                 "engines": {"voicevox": {"running": True, "healthy": True}},
+                **extra,
             }),
         )
+
+    async def test_heartbeat_handles_none_transport_without_attribute_error(self):
+        ws = self._make_ws()
+        request = self._make_request()
 
         resp = await ws.api_worker_heartbeat(request)
         self.assertEqual(resp.status, 200)
@@ -262,6 +272,28 @@ class TestWorkerHeartbeatNoneTransport(unittest.IsolatedAsyncioTestCase):
         payload = json.loads(resp.text)
         self.assertTrue(payload["registered"])
         self.assertEqual(payload["node_id"], "worker_test")
+
+    async def test_restarted_agent_without_gpu_stays_cpu_engine(self):
+        from src.tts.voice_clone_client import VoiceCloneEnginePool
+
+        async def _kind(specs, **vc):
+            ws = self._make_ws()
+            engines = VoiceCloneEnginePool()
+            ws.tts_manager.voice_clone_client = engines
+            ws.config = SimpleNamespace(voice_clone_engine_secret="unit-test-secret-0123456789")
+            ws.cluster_workers = {"worker_test": {"node_id": "worker_test", "specs": specs}}
+            resp = await ws.api_worker_heartbeat(
+                self._make_request(voice_clone={"running": True, "port": 50041, **vc})
+            )
+            self.assertEqual(resp.status, 200)
+            return engines._engines["worker_test"].kind
+
+        # 再起動直後の Agent は実行モードを覚えておらず "gpu" を送る
+        self.assertEqual(await _kind({"gpu": False}, deploy_state="idle", compute_mode="gpu"), "lan_cpu")
+        self.assertEqual(await _kind({"gpu": True}, deploy_state="idle", compute_mode="gpu"), "lan_gpu")
+        self.assertEqual(await _kind({}, deploy_state="idle", compute_mode="gpu"), "lan_gpu")
+        self.assertEqual(await _kind({"gpu": False}, deploy_state="running", compute_mode="gpu"), "lan_gpu")
+        self.assertEqual(await _kind({"gpu": False}, deploy_state="running", compute_mode="cpu"), "lan_cpu")
 
 
 if __name__ == "__main__":

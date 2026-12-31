@@ -4643,6 +4643,14 @@ class WebServer(CustomVoiceApiMixin):
         return f"madpiero/ttsbot-voice-clone:irodori-cu128-v{ver_file.read_text(encoding='utf-8').strip()}"
 
     @staticmethod
+    def _resolve_voice_clone_compute_mode(requested: Any, has_gpu: bool) -> str:
+        """実行モードを Worker へ渡す "gpu" / "cpu" に確定する。mixed (CPU混在) は GPU があれば GPU、なければ CPU。"""
+        mode = str(requested or "gpu").strip().lower()
+        if mode == "mixed":
+            return "gpu" if has_gpu else "cpu"
+        return "cpu" if mode == "cpu" else "gpu"
+
+    @staticmethod
     def _resolve_voice_clone_vram_fraction(vram_gb: float, requested: Any = None) -> float:
         """GPU 総 VRAM 容量に応じて Chatterbox 推論枠を自動算出し、明示指定があれば [0.1, 0.9] で採用する。"""
         if requested is not None and str(requested).strip().lower() not in ("", "auto"):
@@ -5038,6 +5046,7 @@ class WebServer(CustomVoiceApiMixin):
         else:
             target_vram_gb = 0.0
         target_gpu_name = str(worker_specs.get("gpu_name") or "")
+        target_has_gpu = bool(worker_specs.get("gpu", False))
         req_vram = data.get("vram_fraction")
         if (
             target_vram_gb <= 0 and (req_vram is None or str(req_vram).strip().lower() in ("", "auto"))
@@ -5045,12 +5054,13 @@ class WebServer(CustomVoiceApiMixin):
             live_info = await self._fetch_worker_vc_status(worker)
             target_vram_gb = target_vram_gb or float(live_info.get("vram_gb") or 0.0)
             target_gpu_name = target_gpu_name or str(live_info.get("gpu_name") or "")
+            target_has_gpu = target_has_gpu or bool(live_info.get("has_gpu", False))
         vram_fraction = self._resolve_voice_clone_vram_fraction(target_vram_gb, req_vram)
         master_secret = await self._ensure_voice_clone_engine_secret()
         target_nid = str(worker.get("node_id") or ip)
         node_secret = derive_voice_clone_node_secret(master_secret, target_nid) or master_secret
         deploy_mode = "build" if str(data.get("deploy_mode") or "pull").strip().lower() == "build" else "pull"
-        compute_mode = "cpu" if str(data.get("compute_mode") or "gpu").strip().lower() == "cpu" else "gpu"
+        compute_mode = self._resolve_voice_clone_compute_mode(data.get("compute_mode"), target_has_gpu)
         image_ref = str(data.get("image_ref") or "").strip() or None
         if image_ref is None and deploy_mode == "pull":
             image_ref = self._select_voice_clone_image(target_gpu_name, target_vram_gb, compute_mode)
@@ -5103,6 +5113,7 @@ class WebServer(CustomVoiceApiMixin):
             "url_switch_pending": url_switch_pending,
             "key_generated": key_generated,
             "vram_fraction": vram_fraction,
+            "compute_mode": compute_mode,
             "worker_response": body,
         }, status=202)
 
@@ -8493,6 +8504,14 @@ class WebServer(CustomVoiceApiMixin):
                 master_vc_sec = str(getattr(self.config, "voice_clone_engine_secret", "") or "").strip()
                 node_vc_sec = derive_voice_clone_node_secret(master_vc_sec, str(node_id)) if master_vc_sec else ""
                 vc_port = int(hb_vc.get("port") or 50041)
+                vc_compute_mode = str(hb_vc.get("compute_mode") or "gpu")
+                # Agent は再起動すると実行モードの記録を失い既定の "gpu" を送るため、GPU のない Worker は CPU として扱う
+                hb_worker = (getattr(self, "cluster_workers", None) or {}).get(str(node_id)) or {}
+                if (
+                    str(hb_vc.get("deploy_state") or "idle") == "idle"
+                    and (hb_worker.get("specs") or {}).get("gpu") is False
+                ):
+                    vc_compute_mode = "cpu"
                 if node_vc_sec and hasattr(vc_cli, "sync_lan_engine"):
                     vc_cli.sync_lan_engine(
                         node_id=str(node_id),
@@ -8500,7 +8519,7 @@ class WebServer(CustomVoiceApiMixin):
                         secret=node_vc_sec,
                         running=bool(hb_vc.get("running", False)),
                         healthy=bool(hb_vc.get("healthy", hb_vc.get("running", False))),
-                        compute_mode=str(hb_vc.get("compute_mode") or "gpu"),
+                        compute_mode=vc_compute_mode,
                         active=int(hb_vc.get("active") or 0),
                         waiting=int(hb_vc.get("waiting") or 0),
                         label=f"VoiceClone ({node_id[:8]})",

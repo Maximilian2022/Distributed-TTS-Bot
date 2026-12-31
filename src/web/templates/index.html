@@ -1978,9 +1978,10 @@
                     <span>実行モード:</span>
                     <select id="vc-admin-compute-mode-select" class="form-input" style="width:auto;padding:4px 8px;font-size:12px;">
                       <option value="gpu">GPU（既定・推奨）</option>
-                      <option value="cpu">CPU（実験・40字以内）</option>
+                      <option value="mixed">CPU混在モード</option>
                     </select>
                   </label>
+                  <span style="color:var(--text-muted);">CPU混在モードでは、GPU のある Worker は GPU で、GPU のない Worker は CPU（実験・40字以内の文のみ担当）で動かします。</span>
                 </div>
                 <div id="vc-admin-workers-list" style="display:flex;flex-direction:column;gap:10px;"></div>
                 <div id="vc-admin-pool-status" style="margin-top:12px;"></div>

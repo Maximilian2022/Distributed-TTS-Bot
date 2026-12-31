@@ -30,7 +30,7 @@ GPU や API キーを必要としない **Edge-TTS** / **Open JTalk** による�
 | **API キー・GPU 不要** | **Edge-TTS** / **Open JTalk** | 導入直後から利用可能。ローカル・ワーカー遅延時のフォールバック先としても動作 |
 | **ローカル・分散推論** | **VOICEVOX** / **COEIROINK (MYCOEIROINK)** / **SHAREVOX** | 公式話者およびカスタム話者に対応。RAMDisk 配置や複数ノードでの並列推論をサポート |
 | **サーバーレス GPU** | **Modal**（`VOICEVOX` / `COEIROINK` / 任意 `SHAREVOX`） | アイドル時はスケールトゥゼロで待機。GPU Memory Snapshot・予算上限停止に対応 |
-| **ボイスクローン** | **Irodori-TTS v5** + **SilentCipher** / **Chatterbox Multilingual** + **AudioSeal** | 同意制の音声収集・暗号化保存・電子透かし付与に対応。RTX 30 世代以降は Irodori-TTS、それ以外の GPU と実験的 CPU モードは Chatterbox を自動選択 |
+| **ボイスクローン** | **Irodori-TTS v5** + **SilentCipher** / **Chatterbox Multilingual** + **AudioSeal** | 同意制の音声収集・暗号化保存・電子透かし付与に対応。RTX 30 世代以降は Irodori-TTS、それ以外の GPU と CPU（実験）は Chatterbox を自動選択 |
 | **クラウド TTS API（任意）** | **Azure Cognitive Services Speech** / **Google Cloud Text-to-Speech** | 任意設定で多段フォールバック先として追加可能 |
 | **音声認識・翻訳（STT）** | **Hayamimi Live**（`madpiero/hayamimi-cloud`） | リアルタイム字幕・多言語翻訳・ゲーム PC 連携・ボイスクローン語彙ガードに対応 |
 
@@ -88,7 +88,7 @@ graph TD
 - **「笑」「w」の笑い声化**: Irodori-TTS エンジンでは、「笑」「w」「www」を本人の声の笑い声で読み上げます。自動収集で見つけた笑い声を手本に使い、`/myvoice laugh` でいつでも OFF にできます。
 - **テンション設定**: Irodori-TTS エンジンでは、投稿の言葉や記号を手がかりに話し方を変えます。WebUI でマイボイスを選ぶと、「ハイテンション」「落ち着き」などに固定できます。
 - **カスタム音声（既定 OFF）**: サーバー管理者が音声ファイルを登録すると、その声をサーバー内の話者として選べます。Bot 管理者が許可したときだけ使え、YouTube の動画から区間（20〜180 秒）を指定した取り込みにも対応します。声の本人の許可または利用権がある音声だけを登録してください。
-- **推論エンジンの展開と非同期合成**: WebUI から `madpiero/ttsbot-voice-clone` を Worker へ展開できます（GPU 推奨、実験的 CPU モードは 40 文字以内）。合成は通常キューを塞がない非同期処理として動作します。
+- **推論エンジンの展開と非同期合成**: WebUI から `madpiero/ttsbot-voice-clone` を Worker へ展開できます（GPU 推奨。CPU 混在モードでは GPU のない Worker も CPU で動かせます。CPU は実験的な対応で、40 文字以内の文のみ担当します）。合成は通常キューを塞がない非同期処理として動作します。
 
 ### 3. 分散コンピュート & ボランティア Worker
 - **アウトバウンド WebSocket 接続**: LAN 内の常時稼働 Docker Worker に加え、ルーターのポート開放を行わない WSS 接続のボランティア Worker が参加できます。

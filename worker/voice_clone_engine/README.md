@@ -5,7 +5,7 @@
 | イメージ | モデル | 対象 | 定義 |
 | --- | --- | --- | --- |
 | `irodori-cu128-v*` | Irodori-TTS v5 Small MF (MIT) + SilentCipher | RTX 30 世代以降・VRAM 8 GB 以上 | `Dockerfile.irodori` / `irodori_backend.py` / `VERSION_IRODORI` |
-| `cu124-v*` | Chatterbox Multilingual (MIT) + AudioSeal | 上記以外の GPU・CPU 実験モード・Modal | `Dockerfile` / `server.py` / `VERSION` |
+| `cu124-v*` | Chatterbox Multilingual (MIT) + AudioSeal | 上記以外の GPU・CPU（実験）・Modal | `Dockerfile` / `server.py` / `VERSION` |
 
 `server.py` は両イメージ共通の HTTP サーバーで、`VOICE_CLONE_MODEL` でモデルを切り替えます。変更した場合は両方の VERSION を上げてください。
 Irodori では `IRODORI_AUTOTUNE=off` と軽量デコーダーが必須です。外すと、新しい長さの文のたびに数秒止まります。
