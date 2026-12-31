@@ -12143,9 +12143,100 @@ function buildCustomVoiceRow(voice, enabled) {
   remove.textContent = "削除";
   remove.onclick = () => deleteCustomVoice(voice);
 
-  actions.append(listedLabel, tension, preview, rename, remove);
+  const copy = document.createElement("button");
+  copy.type = "button";
+  copy.className = "btn btn-secondary btn-sm";
+  copy.textContent = "別のサーバーへコピー";
+  copy.disabled = !enabled;
+  copy.setAttribute("aria-expanded", "false");
+  copy.style.display = customVoiceCopyTargets().length ? "" : "none";
+  copy.onclick = () => {
+    const open = row.querySelector(".custom-voice-copy");
+    if (open) open.remove();
+    else row.append(buildCustomVoiceCopyForm(voice, copy));
+    copy.setAttribute("aria-expanded", String(!open));
+  };
+
+  actions.append(listedLabel, tension, preview, rename, copy, remove);
   row.append(info, actions);
   return row;
+}
+
+// 自分が管理者で、Bot が参加している別のサーバー
+function customVoiceCopyTargets() {
+  const isBotAdmin = Boolean(window.APP_USER_DATA && window.APP_USER_DATA.is_admin);
+  return userGuilds.filter((g) => g.id !== currentGuildId && (g.is_admin || isBotAdmin));
+}
+
+function buildCustomVoiceCopyForm(voice, toggle) {
+  const form = document.createElement("form");
+  form.className = "custom-voice-copy";
+  form.style.cssText = "flex:1 1 100%;border-top:1px solid var(--border-color);padding-top:12px;font-size:13px;";
+
+  const fields = document.createElement("div");
+  fields.style.cssText = "display:flex;flex-wrap:wrap;gap:12px;margin-bottom:10px;";
+  const field = (text, input) => {
+    const label = document.createElement("label");
+    label.style.cssText = "flex:1 1 200px;max-width:320px;";
+    const caption = document.createElement("span");
+    caption.className = "form-label";
+    caption.style.display = "block";
+    caption.textContent = text;
+    label.append(caption, input);
+    fields.append(label);
+  };
+  const target = document.createElement("select");
+  target.className = "form-input";
+  customVoiceCopyTargets().forEach((g) => target.add(new Option(g.name, g.id)));
+  field("コピー先のサーバー", target);
+  const name = document.createElement("input");
+  name.type = "text";
+  name.className = "form-input";
+  name.maxLength = 30;
+  name.required = true;
+  name.value = voice.name;
+  field("コピー先での名前", name);
+
+  const note = document.createElement("div");
+  note.style.cssText = "font-size:12px;color:var(--text-muted);line-height:1.6;margin-bottom:10px;";
+  note.textContent = (voice.listed ? "コピー先でも、すぐに話者リストに載ります。" : "コピー先でも、話者リストには載りません。")
+    + "テンションも同じ設定になります。コピーした後は別々の登録になり、変更や削除はもう一方に影響しません。";
+
+  const rightsLabel = document.createElement("label");
+  rightsLabel.style.cssText = "display:flex;gap:8px;align-items:flex-start;line-height:1.6;margin-bottom:12px;cursor:pointer;";
+  const rights = document.createElement("input");
+  rights.type = "checkbox";
+  rights.required = true;
+  rights.style.marginTop = "3px";
+  const rightsText = document.createElement("span");
+  rightsText.textContent = "コピー先のサーバーで使うことについても、声の本人の許可、または利用権があります。登録者として自分の名前が記録されます。";
+  rightsLabel.append(rights, rightsText);
+
+  const submit = document.createElement("button");
+  submit.type = "submit";
+  submit.className = "btn btn-primary btn-sm";
+  submit.textContent = "コピーする";
+
+  form.append(fields, note, rightsLabel, submit);
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    if (submit.disabled) return;
+    submit.disabled = true;
+    try {
+      await customVoiceRequest(`/${voice.id}/copy`, customVoiceJson("POST", {
+        target_guild_id: target.value,
+        name: name.value,
+        rights_confirmed: rights.checked,
+      }));
+      showToast(`「${voice.name}」を「${target.selectedOptions[0].textContent}」へコピーしました`, "success");
+      form.remove();
+      toggle.setAttribute("aria-expanded", "false");
+    } catch (e) {
+      showToast(e.message, "error");
+      submit.disabled = false;
+    }
+  };
+  return form;
 }
 
 async function updateCustomVoice(voice, changes, message) {

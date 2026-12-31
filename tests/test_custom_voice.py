@@ -465,6 +465,7 @@ class WebApiTest(_Base):
             ("PUT", f"/api/custom_voices/{vid}", {"json": {"listed": False}}),
             ("DELETE", f"/api/custom_voices/{vid}", {}),
             ("POST", f"/api/custom_voices/{vid}/preview", {}),
+            ("POST", f"/api/custom_voices/{vid}/copy", {"json": {"target_guild_id": str(OTHER_GID), "rights_confirmed": True}}),
         )
         for self.uid in (MEMBER, OUTSIDER):
             for method, path, kw in requests:
@@ -476,6 +477,69 @@ class WebApiTest(_Base):
         for method, path, kw in requests[3:]:
             self.assertEqual((await self._call(method, path, gid=OTHER_GID, **kw))[0], 404, (method, path))
         self.assertTrue((await self.db.get_custom_voice(vid))["listed"])
+
+    async def test_copy_to_another_guild(self):
+        vid, _spk = await self._register()
+        await self.db.update_voice_clone_profile_state(vid, tension="calm")
+        url = f"/api/custom_voices/{vid}/copy"
+        body = {"target_guild_id": str(OTHER_GID), "rights_confirmed": True}
+        status, res = await self._call("POST", url, json=body)
+        self.assertEqual(status, 200)
+        copied = res["voice"]
+        self.assertEqual((copied["name"], copied["listed"], copied["tension"]), ("ナレーター", True, "calm"))
+        new_id = int(copied["id"])
+        self.assertTrue(await self.db.is_custom_voice_usable(new_id, OTHER_GID))
+        self.assertFalse(await self.db.is_custom_voice_usable(new_id, GID))
+
+        # 鍵とファイルは別で、中身は同じ
+        src, dst = [await self.db.get_voice_clone_profile(i) for i in (vid, new_id)]
+        self.assertNotEqual(src["wrapped_dek"], dst["wrapped_dek"])
+        self.assertEqual(src["reference_sha256"], dst["reference_sha256"])
+        # 元を消してもコピーは残る
+        self.assertEqual((await self._call("DELETE", f"/api/custom_voices/{vid}"))[0], 200)
+        wav = load_encrypted_audio_blob(
+            self.crypto, self.dir, new_id, self.crypto.unwrap_dek(dst["wrapped_dek"], new_id),
+            "reference_audio", dst["reference_rel_path"],
+        )
+        self.assertEqual(wav, _wav(_tone(6)))
+        self.assertTrue(await self.db.is_custom_voice_usable(new_id, OTHER_GID))
+
+    async def test_copy_keeps_unlisted_and_accepts_a_new_name(self):
+        vid, _spk = await self._register(listed=False)
+        await self._register(guild_id=OTHER_GID)
+        url = f"/api/custom_voices/{vid}/copy"
+        body = {"target_guild_id": str(OTHER_GID), "rights_confirmed": True}
+        status, res = await self._call("POST", url, json=body)
+        self.assertEqual(status, 400)
+        self.assertIn("同じ名前", res["error"])
+        res = (await self._call("POST", url, json={**body, "name": " 別名 "}))[1]
+        self.assertEqual((res["voice"]["name"], res["voice"]["listed"]), ("別名", False))
+
+    async def test_copy_is_rejected(self):
+        vid, _spk = await self._register()
+        url = f"/api/custom_voices/{vid}/copy"
+        ok = {"target_guild_id": str(OTHER_GID), "rights_confirmed": True}
+        for change in ({"target_guild_id": ""}, {"target_guild_id": "x"}, {"target_guild_id": "-1"}, {"target_guild_id": "0"},
+                       {"target_guild_id": None}, {"target_guild_id": str(GID)}, {"rights_confirmed": "yes"}):
+            self.assertEqual((await self._call("POST", url, json={**ok, **change}))[0], 400, change)
+        self.assertEqual((await self._call("POST", url, gid=OTHER_GID, json={**ok, "target_guild_id": str(GID)}))[0], 404)
+
+        # コピー先の管理者でなければ断る
+        allowed = self.web._get_guild_and_perms
+
+        async def _admin_of_source_only(request, gid):
+            guild, perms = await allowed(request, gid)
+            return guild, {**perms, "is_admin": int(gid) == GID}
+
+        with patch.object(self.web, "_get_guild_and_perms", _admin_of_source_only):
+            self.assertEqual((await self._call("POST", url, json=ok))[0], 403)
+        with patch.object(cv, "MAX_VOICES_PER_GUILD", 0):
+            self.assertEqual((await self._call("POST", url, json=ok))[0], 400)
+        next(Path(self.dir).rglob("custom_reference.wav.enc")).unlink()
+        self.assertEqual((await self._call("POST", url, json=ok))[0], 400)
+        await self.db.set_credential(cv.CRED_ENABLED, "")
+        self.assertEqual((await self._call("POST", url, json=ok))[0], 400)
+        self.assertEqual(await self.db.list_custom_voices(OTHER_GID), [])
 
     async def test_upload_is_rejected_before_conversion(self):
         await self._register("使用中")

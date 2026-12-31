@@ -35,6 +35,7 @@ class CustomVoiceApiMixin:
         router.add_put("/api/custom_voices/{voice_id}", self.api_update_custom_voice)
         router.add_delete("/api/custom_voices/{voice_id}", self.api_delete_custom_voice)
         router.add_post("/api/custom_voices/{voice_id}/preview", self.api_preview_custom_voice)
+        router.add_post("/api/custom_voices/{voice_id}/copy", self.api_copy_custom_voice)
         router.add_get("/api/admin/custom_voice/config", self.api_admin_get_custom_voice_config)
         router.add_post("/api/admin/custom_voice/config", self.api_admin_set_custom_voice_config)
 
@@ -68,8 +69,10 @@ class CustomVoiceApiMixin:
             for v in await self.db.list_usable_custom_voices(gid)
         ]
 
-    async def _require_custom_voice_admin(self, request: web.Request) -> Tuple[Any, int]:
-        guild, perms = await self._get_guild_and_perms(request, request.query.get("guild_id"))
+    async def _require_custom_voice_admin(
+        self, request: web.Request, guild_id: Optional[str] = None
+    ) -> Tuple[Any, int]:
+        guild, perms = await self._get_guild_and_perms(request, guild_id or request.query.get("guild_id"))
         if not perms["is_admin"]:
             raise web.HTTPForbidden(
                 text='{"error": "カスタム音声を操作できるのはサーバー管理者だけです。"}', content_type="application/json"
@@ -225,6 +228,37 @@ class CustomVoiceApiMixin:
         return web.json_response(
             {"success": True, "voice": self._custom_voice_json(guild, updated), "reset_users": reset_users}
         )
+
+    async def api_copy_custom_voice(self, request: web.Request) -> web.Response:
+        """コピー元とコピー先の両方で、サーバー管理者であることを確かめる。"""
+        guild, uid = await self._require_custom_voice_admin(request)
+        voice = await self._custom_voice_in_guild(request, guild)
+        if voice is None:
+            return _error("カスタム音声が見つかりません。", 404)
+        data = await self._json_object(request)
+        # 不正な ID を渡すと権限確認が別のサーバーを選ぶことがあるため、先に形を確かめる
+        target_id = str(data.get("target_guild_id") or "")
+        if not (target_id.isascii() and target_id.isdigit() and int(target_id) > 0):
+            return _error("コピー先のサーバーを選んでください。")
+        if int(target_id) == int(guild.id):
+            return _error("コピー先には別のサーバーを選んでください。")
+        target, _uid = await self._require_custom_voice_admin(request, target_id)
+        try:
+            name = await self._check_new_custom_voice(
+                target, data.get("name") or voice["name"], data.get("rights_confirmed") is True
+            )
+            copied = await cv.copy_custom_voice(
+                self.db, self._get_vc_crypto(), self._get_vc_data_dir(), voice,
+                guild_id=target.id, name=name, created_by=uid,
+            )
+        except cv.CustomVoiceError as e:
+            return _error(str(e))
+        except ValueError:
+            return _error("コピーできませんでした。同じ名前があるか、登録数の上限に達しています。")
+        logger.info(
+            f"[CustomVoice] Copied voice {voice['id']} in guild {guild.id} to {copied['id']} in guild {target.id} by user {uid}"
+        )
+        return web.json_response({"success": True, "voice": self._custom_voice_json(target, copied)})
 
     async def api_delete_custom_voice(self, request: web.Request) -> web.Response:
         guild, uid = await self._require_custom_voice_admin(request)

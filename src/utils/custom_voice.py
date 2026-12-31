@@ -30,7 +30,11 @@ from urllib.parse import parse_qs, urlparse
 import numpy as np
 
 from src.utils.voice_clone_crypto import VoiceCloneCrypto, new_custom_voice_id
-from src.utils.voice_clone_storage import purge_user_voice_clone_all, save_encrypted_audio_blob
+from src.utils.voice_clone_storage import (
+    load_encrypted_audio_blob,
+    purge_user_voice_clone_all,
+    save_encrypted_audio_blob,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -352,6 +356,43 @@ async def register_custom_voice(
     except BaseException:
         await purge_user_voice_clone_all(None, None, data_dir, voice_id)
         raise
+
+
+async def copy_custom_voice(
+    db: Any,
+    crypto: VoiceCloneCrypto,
+    data_dir: Union[str, Path],
+    voice: Dict[str, Any],
+    *,
+    guild_id: int,
+    name: str,
+    created_by: int,
+) -> Dict[str, Any]:
+    """別のサーバーへ、独立した 1 件として登録する。ID と暗号鍵は新しく作り、テンションと掲載の状態は引き継ぐ。"""
+    source_id = int(voice["id"])
+    profile = await db.get_voice_clone_profile(source_id)
+    if not profile or not profile.get("wrapped_dek") or not profile.get("reference_rel_path"):
+        raise CustomVoiceError("コピー元のカスタム音声が見つかりません。")
+    try:
+        reference_wav = await asyncio.to_thread(
+            load_encrypted_audio_blob,
+            crypto, data_dir, source_id, crypto.unwrap_dek(str(profile["wrapped_dek"]), source_id),
+            "reference_audio", str(profile["reference_rel_path"]),
+        )
+    except Exception as e:
+        logger.error(f"[CustomVoice] Reference of voice {source_id} could not be read: {type(e).__name__}: {e}")
+        raise CustomVoiceError("コピー元の音声を読み込めませんでした。") from None
+    copied = await register_custom_voice(
+        db, crypto, data_dir,
+        guild_id=guild_id, name=name, reference_wav=reference_wav, duration_sec=voice["duration_sec"],
+        created_by=created_by, source_type=voice["source_type"], source_ref=voice["source_ref"],
+    )
+    vid = int(copied["id"])
+    if voice.get("tension"):
+        await db.update_voice_clone_profile_state(vid, tension=voice["tension"])
+    if voice["listed"]:
+        await db.set_custom_voice_listed(vid, True)
+    return await db.get_custom_voice(vid) or copied
 
 
 async def delete_custom_voice(
