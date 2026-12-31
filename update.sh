@@ -110,6 +110,30 @@ mkdir -p data
 touch data/.ha_updating
 log_ok "HA誤昇格抑止フラグ (data/.ha_updating) を有効化しました (相手側Slaveはフェイルオーバーを猶予します)"
 
+# 古いバックアップの整理: 新しい順に TTSBOT_BACKUP_KEEP 回分 (既定 10、0 で無制限) を残す。
+# このスクリプトが作る「日付_時刻」形式のフォルダだけを対象にし、名前を変えたものは削除しない
+prune_old_backups() {
+  local keep="${TTSBOT_BACKUP_KEEP:-10}" dir i
+  local -a dirs=()
+  if ! [[ "$keep" =~ ^[0-9]{1,6}$ ]]; then
+    log_warn "TTSBOT_BACKUP_KEEP の値が正しくないため、古いバックアップを整理しません: ${keep}"
+    return 0
+  fi
+  keep=$((10#$keep))
+  [ "$keep" -gt 0 ] || return 0
+  for dir in data_backup/*; do
+    if [ -d "$dir" ] && [ ! -L "$dir" ] && [[ "${dir##*/}" =~ ^[0-9]{8}_[0-9]{6}$ ]]; then
+      dirs+=("$dir")
+    fi
+  done
+  for ((i = 0; i < ${#dirs[@]} - keep; i++)); do
+    if rm -rf -- "${dirs[i]}"; then
+      log_info "古いバックアップを削除しました: ${dirs[i]}"
+    fi
+  done
+  return 0
+}
+
 # 2. 重要データのバックアップ
 log_step "2. データベースおよび重要設定の自動バックアップ"
 BACKUP_DIR="data_backup/$(date +'%Y%m%d_%H%M%S')"
@@ -117,6 +141,10 @@ mkdir -p "$BACKUP_DIR"
 if compgen -G "data/*.db" > /dev/null || compgen -G "data/*.json" > /dev/null; then
   cp -rp data/*.db data/*.json "$BACKUP_DIR/" 2>/dev/null || true
   log_ok "バックアップ完了: ${BOLD}${BACKUP_DIR}${RESET}"
+  # 今回のバックアップが空 (コピー失敗) のときは、以前のものを消さない
+  if [ -n "$(ls -A "$BACKUP_DIR" 2>/dev/null)" ]; then
+    prune_old_backups
+  fi
 else
   log_info "バックアップ対象の既存データベースはまだありません。"
 fi

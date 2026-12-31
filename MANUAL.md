@@ -801,7 +801,7 @@ CREATE TABLE IF NOT EXISTS latency_incidents (
 - **ボランティア Worker への自動再起動通知**:
   - Master 本体の更新完了と同時に、接続中の全 Worker へ WebSocket 経由で更新通知を送信し、自動で最新環境へ追従させます。
 - **データベース自動バックアップ**:
-  - アップデート前に `data/` 直下の SQLite データベース（`*.db`）と設定（`*.json`）を `data_backup/` へ自動退避します。
+  - アップデート前に `data/` 直下の SQLite データベース（`*.db`）と設定（`*.json`）を `data_backup/` へ自動退避します。最新 10 回分を残し、それより古いものは削除します。残す回数は環境変数 `TTSBOT_BACKUP_KEEP` で変更でき、`0` で無制限になります。名前を変えたフォルダは削除しません。
 
 | オプション | 内容 |
 | :--- | :--- |

@@ -210,7 +210,7 @@ curl -sSL "https://<YOUR_DOMAIN>/update.sh" | sudo bash
 - **Pre-Pulling**: Pulls the latest image from Docker Hub before touching the running container to shorten switchover downtime.
 - **HA Failover Guard**: Writes a maintenance signal (`data/.ha_updating`) so standby nodes delay failover during updates.
 - **Worker Auto-Update**: Notifies connected volunteer workers via WebSocket after the master updates.
-- **Automatic Database Backup**: Copies SQLite databases and config files from `data/` into `data_backup/` before applying updates. Voice-clone data (`data/voice_clone/`) is not included, so keep a separate copy.
+- **Automatic Database Backup**: Copies SQLite databases and config files from `data/` into `data_backup/` before applying updates. The latest 10 backups are kept and older ones are deleted (change the number with, for example, `TTSBOT_BACKUP_KEEP=30 ./update.sh`; `0` keeps all). Voice-clone data (`data/voice_clone/`) is not included, so keep a separate copy.
 
 ```bash
 ./update.sh --build       # Build locally from Dockerfile (uses prebuilt madpiero/ttsbot-mecari by default)

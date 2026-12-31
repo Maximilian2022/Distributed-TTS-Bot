@@ -213,7 +213,7 @@ curl -sSL "https://<YOUR_DOMAIN>/update.sh" | sudo bash
 - **事前イメージ取得**: 稼働中コンテナを停止せずに Docker Hub から最新イメージを先に取得し、切り替え時の停止時間を短縮します。
 - **HA 誤昇格抑止**: 更新開始時にメンテナンスシグナル（`data/.ha_updating`）を出力し、待機側 Slave の誤昇格を抑止します。
 - **Worker 自動追従**: 本体更新後に接続中のボランティア Worker へ WebSocket 経由で更新通知を送信します。
-- **データベース自動退避**: 更新前に `data/` 配下の SQLite データベースおよび設定ファイルを `data_backup/` へバックアップします。ボイスクローンのデータ（`data/voice_clone/`）は含まれないため、別に保管してください。
+- **データベース自動退避**: 更新前に `data/` 配下の SQLite データベースおよび設定ファイルを `data_backup/` へバックアップします。最新 10 回分を残し、それより古いものは削除します（回数は `TTSBOT_BACKUP_KEEP=30 ./update.sh` のように変更でき、`0` で無制限）。ボイスクローンのデータ（`data/voice_clone/`）は含まれないため、別に保管してください。
 
 ```bash
 ./update.sh --build       # ローカル Dockerfile からビルド（既定でプリビルドの madpiero/ttsbot-mecari を参照）
