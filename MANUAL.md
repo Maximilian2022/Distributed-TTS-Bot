@@ -350,12 +350,20 @@ Discord APIの制約（1クライアントは同時に単一VCのみ接続可能
 #### 3.8.3 推論エンジン
 | | Irodori-TTS v5 Small (MeanFlow) | Chatterbox Multilingual |
 | :--- | :--- | :--- |
-| **対象** | RTX 30 世代以降・VRAM 8 GB 以上 | 上記以外の GPU、GPU のない Worker（CPU・実験・40 文字以内）、Modal |
-| **イメージ** | `madpiero/ttsbot-voice-clone:irodori-cu128-v*` | `madpiero/ttsbot-voice-clone:cu124-v*` |
+| **対象** | GTX 10・RTX 20 世代、RTX 30 世代以降（いずれも VRAM 6 GB 以上）、GPU のない Worker（CPU・実験・40 文字以内） | 上記以外の GPU（GTX 16 シリーズ、VRAM 6 GB 未満など）、Modal |
+| **イメージ** | `madpiero/ttsbot-voice-clone:irodori-cu128-v*`（RTX 30 世代以降）、`irodori-cu126-v*`（GTX 10・RTX 20 世代）、`irodori-cpu-v*`（CPU） | `madpiero/ttsbot-voice-clone:cu124-v*` |
 | **本文の読み方** | 漢字かな混じり文を直接読む | Master が読みに変換した文を読む |
 | **電子透かし** | SilentCipher | AudioSeal |
 | **笑い声・テンション** | 対応 | 非対応（通常の読み方になる） |
-| **無通信時** | GPU に常駐 | CPU へ退避して VRAM を空ける |
+| **無通信時** | 常駐 | CPU へ退避して VRAM を空ける |
+
+- Irodori-TTS の合成時間の実測は次のとおりです（4〜56 文字。声を最初に読み込む 1 回を除きます）。RTX 20 世代と、VRAM 6 GB の実機では確認していません。
+
+  | 環境 | 合成時間 | 使用メモリ |
+  | :--- | :--- | :--- |
+  | RTX 3090 | 約 0.03〜0.07 秒 | VRAM 最大 約 4.4 GB |
+  | GTX 1080 Ti | 約 0.35〜0.5 秒 | VRAM 最大 約 3.9 GB |
+  | Core i5-9300H（4 コア割り当て） | 約 1.2〜5 秒（40 文字で約 3.5 秒） | メモリ 約 1.3 GB（ほかにモデル約 4.7 GB をキャッシュとして使用） |
 
 - 管理画面からデプロイすると、GPU に合うエンジンを自動で選びます。稼働中のエンジンは自動では切り替わらないため、変えるときは再デプロイしてください。
 - 実行モードを「CPU混在モード」にすると、GPU のない Worker にもデプロイできます。GPU のある Worker は、このモードでも GPU で動きます。CPU のエンジンは、ほかのエンジンが使えないときに、40 文字以内の文だけを担当します。

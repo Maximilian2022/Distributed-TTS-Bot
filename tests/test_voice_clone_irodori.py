@@ -141,19 +141,61 @@ class IrodoriMasterTests(unittest.TestCase):
         from src.web.server import WebServer
 
         ver = (ENGINE_DIR / "VERSION_IRODORI").read_text().strip()
-        img = f"madpiero/ttsbot-voice-clone:irodori-cu128-v{ver}"
+        img = "madpiero/ttsbot-voice-clone:irodori-{}-v" + ver
         self.assertIn(f"ARG VOICE_CLONE_IMAGE_TAG=irodori-cu128-v{ver}", (ENGINE_DIR / "Dockerfile.irodori").read_text())
         pick = WebServer._select_voice_clone_image
         for gpu, vram in (
             ("NVIDIA GeForce RTX 3090", 24), ("NVIDIA GeForce RTX 4060 Ti", 8), ("NVIDIA GeForce RTX 5090", 32),
-            ("NVIDIA RTX A4000", 16), ("NVIDIA RTX 4000 SFF Ada Generation", 20), ("NVIDIA RTX PRO 6000 Blackwell", 96),
+            ("NVIDIA RTX A4000", 16), ("NVIDIA GeForce RTX 3060 Laptop GPU", 6), ("NVIDIA RTX 4000 SFF Ada Generation", 20), ("NVIDIA RTX PRO 6000 Blackwell", 96),
         ):
-            self.assertEqual(pick(gpu, vram, "gpu"), img, gpu)
+            self.assertEqual(pick(gpu, vram, "gpu"), img.format("cu128"), gpu)
         for gpu, vram, mode in (
-            ("NVIDIA GeForce GTX 1080 Ti", 11, "gpu"), ("NVIDIA GeForce RTX 2080", 8, "gpu"),
-            ("NVIDIA GeForce RTX 3050", 4, "gpu"), ("NVIDIA GeForce RTX 3090", 24, "cpu"), ("", 24, "gpu"),
+            ("NVIDIA GeForce RTX 3050", 4, "gpu"), ("NVIDIA GeForce GTX 1050 Ti", 4, "gpu"),
+            ("NVIDIA GeForce GTX 1660 SUPER", 6, "gpu"), ("NVIDIA GeForce GTX 980 Ti", 6, "gpu"), ("", 24, "gpu"),
         ):
             self.assertIsNone(pick(gpu, vram, mode), gpu)
+        for gpu, vram in (
+            ("NVIDIA GeForce GTX 1080 Ti", 11), ("NVIDIA GeForce GTX 1060 6GB", 6), ("NVIDIA GeForce RTX 2080 SUPER", 8),
+            ("NVIDIA TITAN Xp", 12), ("Quadro RTX 4000", 8), ("Quadro P5000", 16), ("Tesla T4", 15),
+        ):
+            self.assertEqual(pick(gpu, vram, "gpu"), img.format("cu126"), gpu)
+        self.assertEqual(pick("", 0, "cpu"), img.format("cpu"))
+        # CI が作るイメージの種類と、選択先・Dockerfile の種類を一致させる
+        dockerfile = (ENGINE_DIR / "Dockerfile.irodori").read_text(encoding="utf-8")
+        for variant in ("cu128", "cu126", "cpu"):
+            self.assertIn(variant, dockerfile)
+        workflow = ENGINE_DIR.parent.parent / ".github" / "workflows" / "docker-publish.yml"
+        if workflow.is_file():
+            wf = workflow.read_text(encoding="utf-8")
+            self.assertIn("variant: [cu128, cu126, cpu]", wf)
+            self.assertIn("IRODORI_VARIANT=${{ matrix.variant }}", wf)
+
+    def test_device_selection_and_low_peak_load(self):
+        irodori = _load("irodori_backend", "irodori_backend.py")
+        moves = []
+
+        def _original(module, *, device, dtype):
+            moves.append((device, dtype))
+            return module
+
+        runtime_mod = SimpleNamespace(move_module=_original)
+        with patch.dict(sys.modules, {"torch": SimpleNamespace(device=lambda name: name)}):
+            irodori._patch_low_peak_load(runtime_mod)
+            irodori._patch_low_peak_load(runtime_mod)  # 二重に適用しない
+            self.assertEqual(runtime_mod.move_module("m", device="cuda", dtype="fp16"), "m")
+        self.assertEqual(moves, [("cpu", "fp16"), ("cuda", "fp16")])
+
+        threads = []
+        no_gpu = SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False), set_num_threads=threads.append)
+        with patch.dict(sys.modules, {"torch": no_gpu, "huggingface_hub": None}), \
+                patch.dict(os.environ, {"VOICE_CLONE_CPU_THREADS": "3"}):
+            strict = irodori.IrodoriBackend(lambda a, sr: b"", require_cuda=True)
+            with self.assertRaisesRegex(RuntimeError, "CUDA is required"):
+                strict.ensure_loaded()
+            cpu = irodori.IrodoriBackend(lambda a, sr: b"", require_cuda=False)
+            with self.assertRaises(ImportError):  # デバイス確定後の import で止まる
+                cpu.ensure_loaded()
+        self.assertEqual((cpu.device, cpu.precision, threads), ("cpu", "fp32", [3]))
 
 
 if __name__ == "__main__":

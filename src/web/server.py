@@ -4622,25 +4622,39 @@ class WebServer(CustomVoiceApiMixin):
     _VC_MIN_AGENT_VERSION = "3.15.18"
     _VC_ENGINE_PORT = 50041
 
-    # Irodori エンジンの対応 GPU: Ampere (RTX 30) 以降。CUDA 12.8 版 PyTorch と CUDA Graph 高速化の要件
+    # Irodori エンジン (cu128): Ampere (RTX 30) 以降。CUDA Graph による高速化が効く
     _VC_IRODORI_GPU_RE = re.compile(
         r"\bRTX\s*(?:[345]0[5-9]0|PRO\s*[2-6]\d{3}|[2-6]\d{3}(?:\s+SFF)?\s+ADA|A[2-6]\d{3})\b"
         r"|\b(?:A10G?|A30|A40|A100|L4|L40S?|H100|H200)\b",
         re.IGNORECASE,
     )
-    _VC_IRODORI_MIN_VRAM_GB = 7.5
+    # Irodori エンジン (cu126): GTX 10 (Pascal)・Volta・RTX 20 (Turing) 世代。
+    # GTX 16 シリーズは fp16 の畳み込みで音が壊れる恐れがあるため含めない
+    _VC_IRODORI_LEGACY_GPU_RE = re.compile(
+        r"\bGTX\s*10[5-8]0\b|\bRTX\s*20[5-8]0\b|\bTITAN\s*(?:XP|V|RTX)\b"
+        r"|\bQuadro\s*(?:P[2-6]\d{3}|GV100|RTX\s*[3-8]\d{3})\b|\b(?:P4|P40|P100|V100|T4)\b",
+        re.IGNORECASE,
+    )
+    # 実測の最大確保量は約 4.4 GB。6 GB の GPU に既定の上限 85% (約 5.1 GB) を適用しても収まる
+    _VC_IRODORI_MIN_VRAM_GB = 5.5
 
     @classmethod
     def _select_voice_clone_image(cls, gpu_name: str, vram_gb: float, compute_mode: str) -> Optional[str]:
-        """対応 GPU なら Irodori イメージを返す。None は Chatterbox (バンドル既定) を使う意味。"""
-        if compute_mode == "cpu" or float(vram_gb or 0.0) < cls._VC_IRODORI_MIN_VRAM_GB:
+        """Worker に合う Irodori イメージを返す。None は Chatterbox (バンドル既定) を使う意味。"""
+        if compute_mode == "cpu":
+            variant = "cpu"
+        elif float(vram_gb or 0.0) < cls._VC_IRODORI_MIN_VRAM_GB:
             return None
-        if not cls._VC_IRODORI_GPU_RE.search(str(gpu_name or "")):
+        elif cls._VC_IRODORI_GPU_RE.search(str(gpu_name or "")):
+            variant = "cu128"
+        elif cls._VC_IRODORI_LEGACY_GPU_RE.search(str(gpu_name or "")):
+            variant = "cu126"
+        else:
             return None
         ver_file = Path(__file__).resolve().parent.parent.parent / "worker" / "voice_clone_engine" / "VERSION_IRODORI"
         if not ver_file.is_file():
             return None
-        return f"madpiero/ttsbot-voice-clone:irodori-cu128-v{ver_file.read_text(encoding='utf-8').strip()}"
+        return f"madpiero/ttsbot-voice-clone:irodori-{variant}-v{ver_file.read_text(encoding='utf-8').strip()}"
 
     @staticmethod
     def _resolve_voice_clone_compute_mode(requested: Any, has_gpu: bool) -> str:

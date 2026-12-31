@@ -119,6 +119,11 @@ jobs:
     needs: changes
     if: needs.changes.outputs.irodori_changed == 'true'
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # cu128: RTX 30 世代以降 / cu126: GTX 10・RTX 20 世代 / cpu: GPU のない Worker
+        variant: [cu128, cu126, cpu]
     steps:
       - name: Free Runner Disk Space
         run: |
@@ -138,8 +143,8 @@ jobs:
           fi
           SHORT_SHA=$(echo "${{ github.sha }}" | cut -c1-7)
           echo "version=${VC_VER}" >> "$GITHUB_OUTPUT"
-          echo "tag=irodori-cu128-v${VC_VER}" >> "$GITHUB_OUTPUT"
-          echo "sha_tag=irodori-cu128-sha-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "tag=irodori-${{ matrix.variant }}-v${VC_VER}" >> "$GITHUB_OUTPUT"
+          echo "sha_tag=irodori-${{ matrix.variant }}-sha-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -169,9 +174,10 @@ jobs:
             madpiero/ttsbot-voice-clone:${{ steps.vc_ver.outputs.tag }}
             madpiero/ttsbot-voice-clone:${{ steps.vc_ver.outputs.sha_tag }}
           build-args: |
+            IRODORI_VARIANT=${{ matrix.variant }}
             VOICE_CLONE_IMAGE_TAG=${{ steps.vc_ver.outputs.tag }}
-          cache-from: type=registry,ref=madpiero/ttsbot-voice-clone:buildcache-irodori
-          cache-to: type=registry,ref=madpiero/ttsbot-voice-clone:buildcache-irodori,mode=max
+          cache-from: type=registry,ref=madpiero/ttsbot-voice-clone:buildcache-irodori-${{ matrix.variant }}
+          cache-to: type=registry,ref=madpiero/ttsbot-voice-clone:buildcache-irodori-${{ matrix.variant }},mode=max
 
   docker-build-push-release:
     name: Build, Push to Docker Hub & Create GitHub Release

@@ -13224,7 +13224,7 @@ if (document.readyState === "loading") {
           const gpuLower = String(w.gpu_name || "").toLowerCase();
           if (w.has_gpu && vramGb >= 16) {
             title.appendChild(makeBadge("⭐ 推奨", "rgba(241,196,15,0.22)", "#f1c40f"));
-          } else if (w.has_gpu && ((vramGb > 0 && vramGb < 12) || gpuLower.includes("1080"))) {
+          } else if (w.has_gpu && ((vramGb > 0 && vramGb < 5.5) || gpuLower.includes("gtx 16"))) {
             title.appendChild(makeBadge("⚠️ VRAM/世代注意", "rgba(230,126,34,0.22)", "#e67e22"));
           }
           title.appendChild(makeBadge(vc.running ? "稼働中" : (dep.state || "停止"), vc.running ? "rgba(0,255,204,0.18)" : "rgba(88,101,242,0.18)", vc.running ? "#00ffcc" : "#99aab5"));

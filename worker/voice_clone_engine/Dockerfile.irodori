@@ -1,4 +1,8 @@
-# Irodori-TTS v5 Small (MeanFlow) ボイスクローンエンジン (NVIDIA RTX 30 世代以降)
+# Irodori-TTS v5 Small (MeanFlow) ボイスクローンエンジン
+# IRODORI_VARIANT:
+#   cu128 … NVIDIA RTX 30 世代以降 (既定)
+#   cu126 … GTX 10 / RTX 20 世代。CUDA 12.8 版 PyTorch は GTX 10 世代 (sm_61) に対応しないため
+#   cpu   … GPU のない Worker
 FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
 
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -19,18 +23,25 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # 検証済みコミットと uv.lock で依存を固定
+ARG IRODORI_VARIANT=cu128
 ARG IRODORI_COMMIT=ee0d11b343646317a147f5ffc7afc01452ed309b
 WORKDIR /opt/irodori
 RUN git clone -q https://github.com/Aratako/Irodori-TTS.git . \
     && git checkout -q "${IRODORI_COMMIT}" \
-    && uv sync --frozen --no-cache --extra cu128 \
+    && case "${IRODORI_VARIANT}" in \
+         cu128|cpu) uv sync --frozen --no-cache --extra "${IRODORI_VARIANT}" ;; \
+         cu126) uv sync --frozen --no-cache --extra cpu \
+           && uv pip install --no-cache --index-url https://download.pytorch.org/whl/cu126 --extra-index-url https://pypi.org/simple --index-strategy unsafe-best-match \
+                "torch==2.10.0+cu126" "torchaudio==2.10.0+cu126" "torchcodec==0.10.0+cu126" "torchao==0.16.0+cu126" ;; \
+         *) echo "Unsupported IRODORI_VARIANT: ${IRODORI_VARIANT}" >&2; exit 1 ;; \
+       esac \
     && uv pip install --no-cache "aiohttp>=3.10.0" "scipy>=1.13.0" \
     && rm -rf .git
 
 ENV PATH=/opt/irodori/.venv/bin:$PATH \
     PYTHONPATH=/opt/irodori
 
-RUN python -c "import torch, aiohttp, scipy, silentcipher, dacvae; from irodori_tts.inference_runtime import InferenceRuntime; from irodori_tts.reference import encode_reference_wavs; print('Irodori-TTS import smoke test OK')"
+RUN python -c "import torch, aiohttp, scipy, silentcipher, dacvae; print(torch.__version__); from irodori_tts.inference_runtime import InferenceRuntime; from irodori_tts.reference import encode_reference_wavs; print('Irodori-TTS import smoke test OK')"
 
 # 既存エンジンと同じ UID (キャッシュボリュームを共用するため)
 RUN useradd -m -u 10001 -s /bin/bash vcengine \
@@ -40,7 +51,7 @@ RUN useradd -m -u 10001 -s /bin/bash vcengine \
 WORKDIR /app
 COPY --chown=vcengine:vcengine server.py irodori_backend.py /app/
 
-ARG VOICE_CLONE_IMAGE_TAG=irodori-cu128-v1.0.0
+ARG VOICE_CLONE_IMAGE_TAG=irodori-cu128-v1.1.0
 ENV VOICE_CLONE_IMAGE_TAG=${VOICE_CLONE_IMAGE_TAG}
 
 USER vcengine

@@ -4,10 +4,11 @@
 
 | イメージ | モデル | 対象 | 定義 |
 | --- | --- | --- | --- |
-| `irodori-cu128-v*` | Irodori-TTS v5 Small MF (MIT) + SilentCipher | RTX 30 世代以降・VRAM 8 GB 以上 | `Dockerfile.irodori` / `irodori_backend.py` / `VERSION_IRODORI` |
-| `cu124-v*` | Chatterbox Multilingual (MIT) + AudioSeal | 上記以外の GPU・CPU（実験）・Modal | `Dockerfile` / `server.py` / `VERSION` |
+| `irodori-cu128-v*` / `irodori-cu126-v*` / `irodori-cpu-v*` | Irodori-TTS v5 Small MF (MIT) + SilentCipher | RTX 30 世代以降 / GTX 10・RTX 20 世代（いずれも VRAM 6 GB 以上） / GPU のない Worker（実験） | `Dockerfile.irodori` / `irodori_backend.py` / `VERSION_IRODORI` |
+| `cu124-v*` | Chatterbox Multilingual (MIT) + AudioSeal | 上記以外の GPU・Modal | `Dockerfile` / `server.py` / `VERSION` |
 
 `server.py` は両イメージ共通の HTTP サーバーで、`VOICE_CLONE_MODEL` でモデルを切り替えます。変更した場合は両方の VERSION を上げてください。
+Irodori の 3 種類のイメージは、`Dockerfile.irodori` のビルド引数 `IRODORI_VARIANT`（`cu128` / `cu126` / `cpu`）で作り分けます。CUDA 12.8 版の PyTorch は GTX 10 世代に対応しないため、`cu126` を分けています。
 Irodori では `IRODORI_AUTOTUNE=off` と軽量デコーダーが必須です。外すと、新しい長さの文のたびに数秒止まります。
 
 以下は Chatterbox イメージの説明です。

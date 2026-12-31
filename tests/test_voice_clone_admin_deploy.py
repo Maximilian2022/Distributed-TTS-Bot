@@ -504,17 +504,17 @@ class TestVoiceCloneAdminDeploy(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(resp.status, 202)
             sent = sess.calls[0][2]["json"]
             self.assertEqual(json.loads(resp.body)["compute_mode"], sent["compute_mode"])
-            return sent["compute_mode"], "irodori" in str(sent["image_ref"])
+            return sent["compute_mode"], str(sent["image_ref"]).split(":")[-1].rsplit("-v", 1)[0]
 
         with patch.dict(os.environ, {"VOICE_CLONE_DATA_KEY": "cc" * 32}):
             # 混在モード: GPU があれば世代に合うエンジンを GPU で、なければ CPU で動かす
-            self.assertEqual(await _deploy("w_rtx", "mixed"), ("gpu", True))
-            self.assertEqual(await _deploy("w_gtx", "mixed"), ("gpu", False))
-            self.assertEqual(await _deploy("w_cpu", "mixed"), ("cpu", False))
+            self.assertEqual(await _deploy("w_rtx", "mixed"), ("gpu", "irodori-cu128"))
+            self.assertEqual(await _deploy("w_gtx", "mixed"), ("gpu", "irodori-cu126"))
+            self.assertEqual(await _deploy("w_cpu", "mixed"), ("cpu", "irodori-cpu"))
             # 登録情報に GPU の有無がなければ、Agent の現在の状態で判定する
-            self.assertEqual(await _deploy("w_unknown", "mixed"), ("gpu", True))
+            self.assertEqual(await _deploy("w_unknown", "mixed"), ("gpu", "irodori-cu128"))
             # 既定の GPU モードは変わらない
-            self.assertEqual(await _deploy("w_rtx", "gpu"), ("gpu", True))
+            self.assertEqual(await _deploy("w_rtx", "gpu"), ("gpu", "irodori-cu128"))
 
         html = Path("src/web/templates/index.html").read_text(encoding="utf-8")
         self.assertIn('<option value="mixed">CPU混在モード</option>', html)

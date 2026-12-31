@@ -30,7 +30,7 @@ It starts cleanly with GPU-free engines (**Edge-TTS** / **Open JTalk**) and scal
 | **No API Key / No GPU** | **Edge-TTS** / **Open JTalk** | Usable out of the box; also acts as an automatic fallback when local/worker engines stall |
 | **Local / Distributed Inference** | **VOICEVOX** / **COEIROINK (MYCOEIROINK)** / **SHAREVOX** | Official and custom speakers with RAMDisk placement and parallel cluster dispatch |
 | **Serverless GPU** | **Modal** (`VOICEVOX` / `COEIROINK` / optional `SHAREVOX`) | Scales to zero while idle, with GPU Memory Snapshots and monthly budget cutoff |
-| **Voice Cloning** | **Irodori-TTS v5** + **SilentCipher** / **Chatterbox Multilingual** + **AudioSeal** | Consent-based voice collection, encrypted storage, and audio watermarking. RTX 30 series and newer use Irodori-TTS; other GPUs and CPU (experimental) use Chatterbox |
+| **Voice Cloning** | **Irodori-TTS v5** + **SilentCipher** / **Chatterbox Multilingual** + **AudioSeal** | Consent-based voice collection, encrypted storage, and audio watermarking. Supported GPUs from the GTX 10 series onward (6 GB VRAM or more) and CPU (experimental) use Irodori-TTS; other GPUs use Chatterbox |
 | **Cloud TTS APIs (Optional)** | **Azure Cognitive Services Speech** / **Google Cloud Text-to-Speech** | Optional multi-tier failover providers |
 | **Speech-to-Text & Translation** | **Hayamimi Live** (`madpiero/hayamimi-cloud`) | Live captions, multi-language translation, game-PC bridge, and voice-clone overlap filtering |
 

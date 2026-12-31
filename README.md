@@ -30,7 +30,7 @@ GPU や API キーを必要としない **Edge-TTS** / **Open JTalk** による�
 | **API キー・GPU 不要** | **Edge-TTS** / **Open JTalk** | 導入直後から利用可能。ローカル・ワーカー遅延時のフォールバック先としても動作 |
 | **ローカル・分散推論** | **VOICEVOX** / **COEIROINK (MYCOEIROINK)** / **SHAREVOX** | 公式話者およびカスタム話者に対応。RAMDisk 配置や複数ノードでの並列推論をサポート |
 | **サーバーレス GPU** | **Modal**（`VOICEVOX` / `COEIROINK` / 任意 `SHAREVOX`） | アイドル時はスケールトゥゼロで待機。GPU Memory Snapshot・予算上限停止に対応 |
-| **ボイスクローン** | **Irodori-TTS v5** + **SilentCipher** / **Chatterbox Multilingual** + **AudioSeal** | 同意制の音声収集・暗号化保存・電子透かし付与に対応。RTX 30 世代以降は Irodori-TTS、それ以外の GPU と CPU（実験）は Chatterbox を自動選択 |
+| **ボイスクローン** | **Irodori-TTS v5** + **SilentCipher** / **Chatterbox Multilingual** + **AudioSeal** | 同意制の音声収集・暗号化保存・電子透かし付与に対応。GTX 10 世代以降の対応 GPU（VRAM 6 GB 以上）と CPU（実験）は Irodori-TTS、それ以外の GPU は Chatterbox を自動選択 |
 | **クラウド TTS API（任意）** | **Azure Cognitive Services Speech** / **Google Cloud Text-to-Speech** | 任意設定で多段フォールバック先として追加可能 |
 | **音声認識・翻訳（STT）** | **Hayamimi Live**（`madpiero/hayamimi-cloud`） | リアルタイム字幕・多言語翻訳・ゲーム PC 連携・ボイスクローン語彙ガードに対応 |
 

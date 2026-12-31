@@ -5,6 +5,8 @@
   - 軽量デコーダー (24 kHz) を使用する。標準デコーダーは音声長 (1 フレーム単位) ごとに準備が走る。
   - `IRODORI_AUTOTUNE=off` (Dockerfile で設定)。未収録 GPU では新しい長さのたびに約 4 秒の計測が走るため。
   - 起動時に代表的な長さで `warmup()` し、CUDA Graph を事前に作成する。
+- CUDA Graph を使えるのは RTX 30 世代以降だけで、それより古い GPU では本体側が自動で通常の推論に切り替える。
+- `VOICE_CLONE_REQUIRE_CUDA=0` で GPU がなければ CPU (fp32) で動かす。スレッド数は `VOICE_CLONE_CPU_THREADS`。
 - 参照音声は `/dev/shm` に一時展開して即時削除し、潜在表現のみをメモリ LRU に保持する。
 - 全出力に SilentCipher 電子透かしを付与する。透かし器を読み込めない場合は合成を拒否する。
 """
@@ -77,6 +79,25 @@ class _MemoryReferenceCache:
         return self._entries[key]
 
 
+def _patch_low_peak_load(inference_runtime: Any) -> None:
+    """重みを CPU 上で fp16 に変換してから GPU へ載せる。
+
+    本体は fp32 のまま載せてから変換するため、読み込み時だけ約 5 GB の VRAM を使い、空きの少ない GPU で失敗する。
+    """
+    original = inference_runtime.move_module
+    if getattr(original, "_low_peak", False):
+        return
+
+    def move_module(module: Any, *, device: Any, dtype: Any) -> Any:
+        import torch
+
+        original(module, device=torch.device("cpu"), dtype=dtype)
+        return original(module, device=device, dtype=dtype)
+
+    move_module._low_peak = True  # type: ignore[attr-defined]
+    inference_runtime.move_module = move_module
+
+
 class IrodoriBackend:
     """`ChatterboxAudioSealBackend` と同じ呼び出し規約を持つ Irodori-TTS バックエンド。
 
@@ -95,6 +116,9 @@ class IrodoriBackend:
         self._normalize_wav = normalize_wav
         self.vram_fraction = vram_fraction
         self.require_cuda = require_cuda
+        self.cpu_threads = max(1, int(os.getenv("VOICE_CLONE_CPU_THREADS", "4") or 4))
+        self.device = "cuda"
+        self.precision = "fp16"
         self.runtime: Any = None
         self.model_loaded = False
         self.warmed_up = False
@@ -111,11 +135,17 @@ class IrodoriBackend:
         try:
             import torch
 
-            if not torch.cuda.is_available():
-                raise RuntimeError("Irodori backend requires a CUDA GPU")
-            torch.cuda.set_per_process_memory_fraction(max(0.1, min(0.9, float(self.vram_fraction))))
+            if torch.cuda.is_available():
+                self.device, self.precision = "cuda", "fp16"
+                torch.cuda.set_per_process_memory_fraction(max(0.1, min(0.9, float(self.vram_fraction))))
+            elif self.require_cuda:
+                raise RuntimeError("CUDA is required (VOICE_CLONE_REQUIRE_CUDA=1) but unavailable")
+            else:
+                self.device, self.precision = "cpu", "fp32"
+                torch.set_num_threads(self.cpu_threads)
 
             from huggingface_hub import hf_hub_download, snapshot_download
+            from irodori_tts import inference_runtime
             from irodori_tts.inference_runtime import InferenceRuntime, RuntimeKey
             from irodori_tts.reference import encode_reference_wavs
 
@@ -136,14 +166,16 @@ class IrodoriBackend:
             codec_path = _fetch(
                 hf_hub_download, repo_id=CODEC_REPO, revision=CODEC_REVISION, filename="weights.pth"
             )
+            if self.device == "cuda":
+                _patch_low_peak_load(inference_runtime)
             runtime = InferenceRuntime.from_key(
                 RuntimeKey(
                     checkpoint=os.path.join(model_dir, "model.safetensors"),
                     codec_repo=codec_path,
-                    model_device="cuda",
-                    codec_device="cuda",
-                    model_precision="fp16",
-                    codec_precision="fp16",
+                    model_device=self.device,
+                    codec_device=self.device,
+                    model_precision=self.precision,
+                    codec_precision=self.precision,
                 )
             )
             if not runtime.watermarker.ready:
@@ -153,7 +185,7 @@ class IrodoriBackend:
             self.runtime = runtime
             self.model_loaded = True
             self.load_error = None
-            logger.info(f"Loaded {MODEL_REPO} on cuda in {time.monotonic() - t0:.1f}s")
+            logger.info(f"Loaded {MODEL_REPO} on {self.device} ({self.precision}) in {time.monotonic() - t0:.1f}s")
         except Exception as e:
             self.load_error = f"{type(e).__name__}: {e}"[:200]
             raise
@@ -166,10 +198,15 @@ class IrodoriBackend:
         tone = 0.1 * np.sin(2 * np.pi * 150.0 * t) * (0.6 + 0.4 * np.sin(2 * np.pi * 3.0 * t))
         ref = self._normalize_wav(tone.astype(np.float32), 24000)
         try:
-            # 2 周目で初めて作成されるグラフがあるため 2 回流す
-            for _ in range(2):
-                for text in WARMUP_TEXTS:
+            if self.device == "cpu":
+                # CPU にはグラフの事前作成がないため、短い文だけで済ませる
+                for text in WARMUP_TEXTS[:3]:
                     self.synthesize(text, ref)
+            else:
+                # 2 周目で初めて作成されるグラフがあるため 2 回流す
+                for _ in range(2):
+                    for text in WARMUP_TEXTS:
+                        self.synthesize(text, ref)
         finally:
             if self._ref_cache is not None:
                 self._ref_cache._entries.clear()
@@ -177,7 +214,8 @@ class IrodoriBackend:
         import torch
 
         # グラフ作成時の一時領域を返却し、同居する他エンジンの VRAM を圧迫しない
-        torch.cuda.empty_cache()
+        if self.device == "cuda":
+            torch.cuda.empty_cache()
         self.warmed_up = True
         logger.info(f"Irodori warmup finished in {time.monotonic() - t0:.1f}s")
 
@@ -254,8 +292,8 @@ class IrodoriBackend:
             "model_loaded": self.model_loaded,
             "warmed_up": self.warmed_up,
             "watermarker_loaded": bool(self.runtime is not None and self.runtime.watermarker.ready),
-            "watermarker_device": "cuda" if self.model_loaded else "",
-            "precision": "fp16",
+            "watermarker_device": self.device if self.model_loaded else "",
+            "precision": self.precision,
             "cond_cache_size": len(self._ref_cache) if self._ref_cache is not None else 0,
             "vram_allocated_mb": alloc_mb,
             "vram_reserved_mb": resv_mb,
