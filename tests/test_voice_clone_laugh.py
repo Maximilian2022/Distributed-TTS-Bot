@@ -242,6 +242,7 @@ class LaughCollectionTests(unittest.IsolatedAsyncioTestCase):
             session.post = MagicMock(side_effect=lambda *a, **k: (
                 sent.append(k["json"]), _resp(read=AsyncMock(return_value=_wav(_speech()))))[1])
             client = VoiceCloneClient(self.config, session=session)
+            client._schedule_prewarm = MagicMock()  # 声の事前読み込みの依頼を記録に混ぜない
             token = CURRENT_LAUGH_PLAN.set(plan)
             try:
                 await client.synthesize_for_user(self.db, self._td.name, UID, "それな笑")

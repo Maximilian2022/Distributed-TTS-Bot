@@ -4,7 +4,10 @@
 - `pykakasi` (GPL-3.0) および `spacy-pkuseg` に依存せず、SudachiPy + NFKD で日本語前処理を実施。
 - 単一 `Semaphore(1)` をエンジン別 `VoiceCloneEnginePool` へ拡張し、複数 LAN GPU の並列負荷分散を実現。
 - 選択優先順位: LAN GPU → Modal 専用 App（owner がクラウド同意済み & 管理者 Worker 限定）→ LAN CPU（40字以内・実験）。
-- HTTP 429 は即座に次エンジンへ切替、5xx / 接続障害は指数バックオフで隔離。
+- 同じ種類の中では「待ち件数 × 実測の合成時間」が最も短いエンジンを選ぶ。1 文は分割せず 1 台で合成する。
+- 応答が普段より大幅に遅いときは、次の LAN エンジンにも同じ文を送り、先に完成した音声を使う。
+- 定期連絡が途絶えた Worker は候補から外す。HTTP 429 は即座に次エンジンへ切替、5xx / 接続障害は指数バックオフで隔離。
+- 使われそうな声は、`prewarm_reference` で各 Irodori エンジンへ先に読み込ませる。
 - 参照音声はメモリ復号して都度送信し、推論前後で `epoch` / `share_epoch` を厳密検証する。
 """
 
@@ -12,13 +15,15 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import logging
 import re
 import time
 import unicodedata
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import aiohttp
 
@@ -26,6 +31,7 @@ from src.cache_manager import validate_wav_bytes
 from src.tts.emotion import CURRENT_MOOD, apply_mood
 from src.tts.laugh import CURRENT_LAUGH_PLAN, LAUGH_SOURCE_TYPE, render_laugh_marks
 from src.tts.node_pool import voice_clone_host_busy_context
+from src.utils.async_task import safe_create_task
 from src.utils.text_cleaner import get_sudachi_tokenizer
 from src.utils.voice_clone_composite import append_laugh_clips
 from src.utils.voice_clone_crypto import VoiceCloneCrypto
@@ -69,6 +75,15 @@ def _strip_trailing_laugh_w(text: str) -> str:
 
 CPU_EXPERIMENT_MAX_CHARS = 40
 _ENGINE_BACKOFF_STEPS = (25.0, 60.0, 180.0, 600.0)
+_HEARTBEAT_STALE_SEC = 90.0  # Worker の定期連絡は 25 秒間隔
+_REMEASURE_AFTER_SEC = 60.0  # しばらく使っていないエンジンは、過去の最速値で評価して再び試す
+_LAN_CONNECT_TIMEOUT_SEC = 3.0
+_HEDGE_MIN_SEC = 1.0
+_HEDGE_COLD_MIN_SEC = 3.0  # 初めて使う声は、エンジン側の読み込みに時間がかかる
+_HEDGE_MAX_SEC = 10.0
+_HEDGE_FACTOR = 3.0
+_MAX_WARM_REFS = 32  # エンジン側の参照音声キャッシュと同じ件数
+_PREWARM_TEXTS = ("はい", "今日の夜、何時から始める？")
 
 
 def _katakana_to_hiragana(text: str) -> str:
@@ -204,7 +219,10 @@ class VoiceCloneEngine:
     running: bool = True
     active: int = 0
     waiting: int = 0
+    pending: int = 0  # この Master が割り当て済みで、まだ終わっていない件数 (順番待ちを含む)
     ewma_ms: float = 4000.0
+    best_ms: float = 0.0
+    last_sample_at: float = 0.0
     fail_count: int = 0
     backoff_until: float = 0.0
     last_heartbeat: float = 0.0
@@ -217,23 +235,64 @@ class VoiceCloneEngine:
     gpu_type: str = "T4"
     budget_paused: bool = False
     _sem: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(1), repr=False)
+    _warm_refs: "OrderedDict[str, None]" = field(default_factory=OrderedDict, repr=False)
 
     def is_selectable(self, now: float) -> bool:
         if not self.url or not self.secret or not self.running or not self.healthy:
             return False
         if self.kind == "modal" and self.budget_paused:
             return False
+        if self.is_stale():
+            return False
         return now >= self.backoff_until
 
-    def record_success(self, elapsed_ms: float) -> None:
+    def is_stale(self) -> bool:
+        """定期連絡で登録された Worker からの連絡が途絶えているか。"""
+        if self.kind == "modal" or self.node_id == "manual_default" or self.last_heartbeat <= 0:
+            return False
+        return time.time() - self.last_heartbeat > _HEARTBEAT_STALE_SEC
+
+    def expected_ms(self) -> float:
+        """いま依頼した場合に完成するまでの見込み時間。"""
+        ms = self.ewma_ms
+        if self.best_ms > 0 and time.monotonic() - self.last_sample_at > _REMEASURE_AFTER_SEC:
+            ms = min(ms, self.best_ms)
+        return (self.pending + self.active + self.waiting + 1) * ms
+
+    def record_latency(self, elapsed_ms: float) -> None:
+        ms = max(10.0, float(elapsed_ms))
+        # 初回の実測は、仮の初期値と混ぜずにそのまま採用する
+        self.ewma_ms = ms if self.last_sample_at <= 0 else 0.7 * self.ewma_ms + 0.3 * ms
+        self.best_ms = min(self.best_ms or ms, ms)
+        self.last_sample_at = time.monotonic()
+
+    def record_slow(self, elapsed_ms: float) -> None:
+        """完成前に打ち切った依頼。少なくともこの時間はかかったことだけを反映する。"""
+        if elapsed_ms > self.ewma_ms:
+            self.ewma_ms = 0.7 * self.ewma_ms + 0.3 * float(elapsed_ms)
+            self.last_sample_at = time.monotonic()
+
+    def record_success(self, elapsed_ms: float, cold: bool = False) -> None:
+        """`cold` は声の読み込みを含む回。普段の速さではないため平均に入れない。"""
         self.fail_count = 0
         self.backoff_until = 0.0
-        self.ewma_ms = 0.7 * self.ewma_ms + 0.3 * max(100.0, float(elapsed_ms))
+        if not cold:
+            self.record_latency(elapsed_ms)
+
+    def has_warm_ref(self, ref_key: str) -> bool:
+        return ref_key in self._warm_refs
+
+    def mark_warm_ref(self, ref_key: str) -> None:
+        self._warm_refs[ref_key] = None
+        self._warm_refs.move_to_end(ref_key)
+        while len(self._warm_refs) > _MAX_WARM_REFS:
+            self._warm_refs.popitem(last=False)
 
     def record_failure(self, is_rate_limited: bool = False) -> None:
         if is_rate_limited:
             return
         self.fail_count += 1
+        self._warm_refs.clear()  # 再起動していれば、読み込み済みの声は失われている
         idx = min(self.fail_count - 1, len(_ENGINE_BACKOFF_STEPS) - 1)
         self.backoff_until = time.monotonic() + _ENGINE_BACKOFF_STEPS[idx]
 
@@ -246,8 +305,8 @@ class VoiceCloneEngine:
             "label": self.label or self.node_id,
             "healthy": self.healthy,
             "running": self.running,
-            "active": self.active,
-            "waiting": self.waiting,
+            "active": self.active + min(1, self.pending),
+            "waiting": self.waiting + max(0, self.pending - 1),
             "ewma_ms": round(self.ewma_ms, 1),
             "fail_count": self.fail_count,
             "in_backoff": now < self.backoff_until,
@@ -301,6 +360,8 @@ class VoiceCloneEnginePool:
             eng.kind = kind
             if label:
                 eng.label = label
+        if not running:
+            eng._warm_refs.clear()
         eng.running = bool(running)
         eng.healthy = bool(healthy)
         eng.active = max(0, int(active or 0))
@@ -388,16 +449,16 @@ class VoiceCloneEnginePool:
             and e.is_selectable(now)
             and not (e.node_id == "manual_default" and e.url in real_lan_urls)
         ]
-        lan_gpus.sort(key=lambda e: (1 if e.node_id == "manual_default" else 0, e.active + e.waiting, e.ewma_ms, e.node_id))
+        lan_gpus.sort(key=lambda e: (1 if e.node_id == "manual_default" else 0, e.expected_ms(), e.node_id))
 
         candidates: List[VoiceCloneEngine] = list(lan_gpus)
         if allow_cloud:
             modals = [e for e in self._engines.values() if e.kind == "modal" and e.is_selectable(now)]
-            modals.sort(key=lambda e: (e.active + e.waiting, e.ewma_ms, e.node_id))
+            modals.sort(key=lambda e: (e.expected_ms(), e.node_id))
             candidates.extend(modals)
         if allow_cpu and norm_text_len <= CPU_EXPERIMENT_MAX_CHARS:
             cpus = [e for e in self._engines.values() if e.kind == "lan_cpu" and e.is_selectable(now)]
-            cpus.sort(key=lambda e: (e.active + e.waiting, e.ewma_ms, e.node_id))
+            cpus.sort(key=lambda e: (e.expected_ms(), e.node_id))
             candidates.extend(cpus)
         return candidates
 
@@ -416,6 +477,7 @@ class VoiceCloneClient:
         self.on_modal_synth_usage: Optional[Callable[[str, str, float], Any]] = None
         self.last_worker_label: str = "VoiceClone"
         self._engine_models: Dict[str, Tuple[float, str]] = {}
+        self._prewarming: Set[Tuple[str, str]] = set()
         self._sync_manual_default()
 
     def _sync_manual_default(self) -> None:
@@ -637,66 +699,12 @@ class VoiceCloneClient:
             {**payload, "reference_wav_b64": base64.b64encode(laugh_ref).decode("ascii")} if laugh_ref else payload
         )
 
-        wav_bytes = b""
-        last_err: Optional[Exception] = None
-        for eng in candidates:
-            headers = {
-                "Authorization": f"Bearer {eng.secret}",
-                "Content-Type": "application/json",
-            }
-            if eng.kind == "modal" and eng.proxy_key and eng.proxy_secret:
-                headers["Modal-Key"] = eng.proxy_key
-                headers["Modal-Secret"] = eng.proxy_secret
-
+        async def _payload_for(eng: VoiceCloneEngine) -> Dict[str, Any]:
             # 笑い声を加えた参照音声は Irodori だけに使う (Chatterbox では声質が崩れるため)
-            eng_payload = laugh_payload if laugh_ref and await self._is_irodori(eng) else payload
-            t0 = time.monotonic()
-            try:
-                async with eng._sem:
-                    eng.active += 1
-                    try:
-                        session = self._get_session()
-                        ctx = voice_clone_host_busy_context(eng.url) if eng.kind != "modal" else _NullCtx()
-                        with ctx:
-                            req_timeout = self.timeout_seconds if eng.kind != "modal" else max(self.timeout_seconds, 120.0)
-                            async with session.post(
-                                f"{eng.url}/v1/synthesize",
-                                json=eng_payload,
-                                headers=headers,
-                                timeout=aiohttp.ClientTimeout(total=req_timeout, connect=10.0),
-                                allow_redirects=False,
-                            ) as resp:
-                                if resp.status == 429:
-                                    eng.record_failure(is_rate_limited=True)
-                                    last_err = RuntimeError(f"Voice clone engine {eng.node_id} HTTP 429")
-                                    continue
-                                if resp.status != 200:
-                                    body_txt = (await resp.text())[:200]
-                                    eng.record_failure(is_rate_limited=False)
-                                    last_err = RuntimeError(f"Voice clone engine {eng.node_id} HTTP {resp.status}: {body_txt}")
-                                    continue
-                                wav_bytes = await resp.read()
-                                wm_tag = resp.headers.get("X-VoiceClone-Watermarked", "")
-                                self.last_worker_label = f"{eng.label} ({wm_tag})" if wm_tag else eng.label
-                    finally:
-                        eng.active = max(0, eng.active - 1)
-                elapsed_ms = (time.monotonic() - t0) * 1000.0
-                eng.record_success(elapsed_ms)
-                if eng.kind == "modal" and self.on_modal_synth_usage and eng.worker_id:
-                    try:
-                        res_cb = self.on_modal_synth_usage(eng.worker_id, eng.gpu_type, elapsed_ms / 1000.0)
-                        if asyncio.iscoroutine(res_cb):
-                            await res_cb
-                    except Exception as cb_err:
-                        logger.debug(f"[VoiceClonePool] modal usage callback failed: {cb_err}")
-                break
-            except Exception as err:
-                eng.record_failure(is_rate_limited=False)
-                last_err = err
-                continue
+            return laugh_payload if laugh_ref and await self._is_irodori(eng) else payload
 
-        if not wav_bytes:
-            raise RuntimeError(f"All voice clone engines failed: {last_err}")
+        wav_bytes, eng, wm_tag = await self._synthesize_on_best(candidates, _payload_for)
+        self.last_worker_label = f"{eng.label} ({wm_tag})" if wm_tag else eng.label
 
         ok, reason = validate_wav_bytes(wav_bytes)
         if not ok:
@@ -706,7 +714,163 @@ class VoiceCloneClient:
         still_active, latest_epoch = await db.is_voice_clone_active_for_epoch(effective_owner, expected_epoch=cur_epoch)
         if not still_active:
             raise PermissionError("Voice clone was revoked during synthesis")
+        self._schedule_prewarm(payload["reference_wav_b64"], pool_enabled=pool_enabled, allow_cpu=allow_cpu)
         return wav_bytes, latest_epoch
+
+    # ------------------------------------------------------------------ 振り分け
+
+    async def _synthesize_on_best(
+        self,
+        candidates: List[VoiceCloneEngine],
+        payload_for: Callable[[VoiceCloneEngine], Any],
+    ) -> Tuple[bytes, VoiceCloneEngine, str]:
+        """先頭の候補に依頼し、失敗または大幅な遅れがあれば次の候補にも依頼して、先に完成した音声を返す。"""
+        queue = list(candidates)
+        running: Dict[asyncio.Task, Tuple[VoiceCloneEngine, float, bool]] = {}
+        hedge_at = 0.0
+        last_err: Optional[BaseException] = None
+
+        async def _launch() -> float:
+            eng = queue.pop(0)
+            payload = await payload_for(eng)
+            cold = not eng.has_warm_ref(_ref_key(payload["reference_wav_b64"]))
+            floor = _HEDGE_COLD_MIN_SEC if cold else _HEDGE_MIN_SEC
+            wait = min(_HEDGE_MAX_SEC, max(floor, _HEDGE_FACTOR * eng.expected_ms() / 1000.0))
+            now = time.monotonic()
+            running[asyncio.ensure_future(self._request_engine(eng, payload))] = (eng, now, cold)
+            return now + wait
+
+        try:
+            while queue or running:
+                if not running:
+                    hedge_at = await _launch()
+                # 二重の依頼は 2 台まで。課金が発生する Modal は、失敗時の切り替え先としてだけ使う
+                can_hedge = bool(queue) and len(running) < 2 and queue[0].kind != "modal"
+                timeout = max(0.0, hedge_at - time.monotonic()) if can_hedge else None
+                done, _ = await asyncio.wait(running, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+                if not done:
+                    slow = next(iter(running.values()))[0]
+                    logger.info(f"[VoiceClonePool] {slow.node_id} is slow; also asking {queue[0].node_id}.")
+                    hedge_at = await _launch()
+                    continue
+                for task in done:
+                    eng = running.pop(task)[0]
+                    err = task.exception()
+                    if err is None:
+                        wav_bytes, wm_tag = task.result()
+                        return wav_bytes, eng, wm_tag
+                    last_err = err
+        finally:
+            for task, (eng, started, cold) in running.items():
+                task.cancel()
+                if not cold:
+                    eng.record_slow((time.monotonic() - started) * 1000.0)
+            if running:
+                await asyncio.gather(*running, return_exceptions=True)
+        raise RuntimeError(f"All voice clone engines failed: {last_err}")
+
+    async def _request_engine(self, eng: VoiceCloneEngine, payload: Dict[str, Any]) -> Tuple[bytes, str]:
+        """1 台のエンジンに合成を依頼し、(WAV, 透かしの種類) を返す。失敗は記録して送出する。"""
+        headers = {"Authorization": f"Bearer {eng.secret}", "Content-Type": "application/json"}
+        is_modal = eng.kind == "modal"
+        if is_modal and eng.proxy_key and eng.proxy_secret:
+            headers["Modal-Key"] = eng.proxy_key
+            headers["Modal-Secret"] = eng.proxy_secret
+        timeout = aiohttp.ClientTimeout(
+            total=max(self.timeout_seconds, 120.0) if is_modal else self.timeout_seconds,
+            connect=10.0 if is_modal else _LAN_CONNECT_TIMEOUT_SEC,
+        )
+        ref_key = _ref_key(payload["reference_wav_b64"])
+        eng.pending += 1
+        try:
+            async with eng._sem:
+                cold = not eng.has_warm_ref(ref_key)
+                t0 = time.monotonic()
+                with _NullCtx() if is_modal else voice_clone_host_busy_context(eng.url):
+                    async with self._get_session().post(
+                        f"{eng.url}/v1/synthesize", json=payload, headers=headers, timeout=timeout, allow_redirects=False
+                    ) as resp:
+                        if resp.status == 429:
+                            raise _EngineBusyError(f"Voice clone engine {eng.node_id} HTTP 429")
+                        if resp.status != 200:
+                            body_txt = (await resp.text())[:200]
+                            raise RuntimeError(f"Voice clone engine {eng.node_id} HTTP {resp.status}: {body_txt}")
+                        wav_bytes = await resp.read()
+                        wm_tag = resp.headers.get("X-VoiceClone-Watermarked", "")
+                if not wav_bytes:
+                    raise RuntimeError(f"Voice clone engine {eng.node_id} returned no audio")
+                elapsed_ms = (time.monotonic() - t0) * 1000.0
+        except Exception as err:
+            eng.record_failure(is_rate_limited=isinstance(err, _EngineBusyError))
+            raise
+        finally:
+            eng.pending = max(0, eng.pending - 1)
+        eng.record_success(elapsed_ms, cold=cold)
+        eng.mark_warm_ref(ref_key)
+        if is_modal and self.on_modal_synth_usage and eng.worker_id:
+            try:
+                res_cb = self.on_modal_synth_usage(eng.worker_id, eng.gpu_type, elapsed_ms / 1000.0)
+                if asyncio.iscoroutine(res_cb):
+                    await res_cb
+            except Exception as cb_err:
+                logger.debug(f"[VoiceClonePool] modal usage callback failed: {cb_err}")
+        return wav_bytes, wm_tag
+
+    # ------------------------------------------------------------------ 声の事前読み込み
+
+    async def prewarm_reference(self, db: Any, data_dir: str, owner_id: int) -> None:
+        """声の持ち主の参照音声を、LAN 内の各 Irodori エンジンへ先に読み込ませる。クラウドへは送らない。"""
+        self._sync_manual_default()
+        crypto = VoiceCloneCrypto(data_dir=data_dir or self._get_data_dir())
+        if not crypto.is_enabled():
+            return
+        profile = await db.get_voice_clone_profile(int(owner_id))
+        if not profile or profile.get("status") != "active" or not profile.get("wrapped_dek"):
+            return
+        ref_rel = str(profile.get("reference_rel_path") or "").strip()
+        if not ref_rel:
+            return
+        dek = crypto.unwrap_dek(str(profile["wrapped_dek"]), int(owner_id))
+        ref_wav = await asyncio.to_thread(
+            load_encrypted_audio_blob, crypto, data_dir, int(owner_id), dek, "reference_audio", ref_rel
+        )
+        self._schedule_prewarm(
+            base64.b64encode(ref_wav).decode("ascii"),
+            pool_enabled=bool(getattr(self.config, "voice_clone_pool_enabled", True)),
+            allow_cpu=bool(getattr(self.config, "voice_clone_cpu_fallback_enabled", True)),
+        )
+
+    def _schedule_prewarm(self, ref_b64: str, pool_enabled: bool, allow_cpu: bool) -> None:
+        ref_key = _ref_key(ref_b64)
+        for eng in self.pool.pick_candidates(norm_text_len=1, allow_cpu=allow_cpu, pool_enabled=pool_enabled):
+            key = (eng.node_id, ref_key)
+            if eng.has_warm_ref(ref_key) or key in self._prewarming:
+                continue
+            self._prewarming.add(key)
+            safe_create_task(self._prewarm_engine(eng, ref_b64, key), name=f"vc_prewarm_{eng.node_id}")
+
+    async def _prewarm_engine(self, eng: VoiceCloneEngine, ref_b64: str, key: Tuple[str, str]) -> None:
+        """短い文を 2 回合成する。1 回目で声を読み込み、2 回目で普段の速さを測る。音声は捨てる。"""
+        try:
+            if not await self._is_irodori(eng):
+                return
+            for text in _PREWARM_TEXTS:
+                await self._request_engine(eng, {
+                    "text": text, "raw_text": text, "reference_wav_b64": ref_b64, "language_id": "ja", "speed": 1.0,
+                })
+            logger.info(f"[VoiceClonePool] Voice preloaded on {eng.node_id} ({eng.ewma_ms:.0f}ms).")
+        except Exception as e:
+            logger.info(f"[VoiceClonePool] Voice preload failed on {eng.node_id}: {e}")
+        finally:
+            self._prewarming.discard(key)
+
+
+class _EngineBusyError(RuntimeError):
+    """エンジンの順番待ちが上限に達している (HTTP 429)。"""
+
+
+def _ref_key(ref_b64: str) -> str:
+    return hashlib.sha256(ref_b64.encode("ascii")).hexdigest()[:24]
 
 
 class _NullCtx:

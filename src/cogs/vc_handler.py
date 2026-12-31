@@ -1319,6 +1319,10 @@ class VCHandlerCog(commands.Cog):
                     self.tts_manager.resource_manager.prewarm_for_users(guild_id, human_ids),
                     name=f"prewarm_{guild_id}"
                 )
+        safe_create_task(
+            self._prewarm_voice_clones(guild_id, [m.id for m in channel.members if not m.bot]),
+            name=f"vc_clone_prewarm_{guild_id}"
+        )
         # ニックネームを {VC名} TTS に同期 (確実な即時反映)
         try:
             await self.sync_nickname(channel.guild)
@@ -3160,6 +3164,10 @@ class VCHandlerCog(commands.Cog):
 
             logger.info(f"🚀 [Pre-warm Batch] Processing aggregated pre-warm for {len(member_ids)} member(s) in '{guild.name}' (IDs: {member_ids})")
 
+            safe_create_task(
+                self._prewarm_voice_clones(guild_id, member_ids), name=f"vc_clone_prewarm_join_{guild_id}"
+            )
+
             # 1. ローカルエンジン起動・外部GPUワーカーへのモデル事前ロード（一括重複排除実行）
             if hasattr(self.tts_manager, "resource_manager") and self.tts_manager.resource_manager:
                 await self.tts_manager.resource_manager.prewarm_for_users(guild_id, member_ids)
@@ -3184,6 +3192,33 @@ class VCHandlerCog(commands.Cog):
             logger.debug(f"Error in prewarm batch for guild {guild_id}: {e}")
         finally:
             self._prewarm_batch_tasks.pop(guild_id, None)
+
+    async def _prewarm_voice_clones(self, guild_id: int, member_ids: List[int]) -> None:
+        """ボイスクローンを話者にしているメンバーの声を、各推論エンジンへ先に読み込ませる。"""
+        client = getattr(self.tts_manager, "voice_clone_client", None)
+        if client is None or not client.is_available():
+            return
+        data_dir = getattr(self.config, "data_dir", None) or str(Path(getattr(self.config, "db_path", "data/bot.db")).parent)
+        owners: Set[int] = set()
+        for uid in member_ids:
+            try:
+                settings = await self.db.get_or_create_guild_user_settings(
+                    guild_id=guild_id,
+                    user_id=uid,
+                    available_speaker_ids=list(self.config.voices.keys()),
+                    default_pitch=self.config.default_pitch,
+                    default_speed=self.config.default_speed,
+                )
+                spk_id = settings.get("speaker_id")
+                if not is_clone_speaker_id(spk_id):
+                    continue
+                grant = await authorize_clone_use(self.db, spk_id, uid, guild_id=guild_id)
+                if grant is None or grant.owner_id in owners:
+                    continue
+                owners.add(grant.owner_id)
+                await client.prewarm_reference(self.db, data_dir, grant.owner_id)
+            except Exception as e:
+                logger.debug(f"[VoiceClone] Voice preload skipped for member {uid}: {e}")
 
     def invalidate_author_name_cache(self, guild_id: Optional[int] = None, user_id: Optional[int] = None) -> None:
         """短期の発言者名クリーンキャッシュを即時無効化する"""
