@@ -50,6 +50,7 @@ from .node_pool import (
     background_synthesis,
     is_cold_node,
     is_node_allowed_now,
+    is_engine_turned_off,
     pool_has_ready_node,
     scan_local_coeiroink_models,
 )
@@ -582,6 +583,8 @@ class TTSManager:
         """ボランティア型 WebSocket ワーカーノードを対応プールに動的配備"""
         self.ws_worker_nodes[ws_node.id] = ws_node
         for eng in ws_node.supported_engines:
+            if eng in ws_node.turned_off_engines:
+                continue
             if eng == "voicevox":
                 self.voicevox_pool.add_node(ws_node)
             elif eng == "coeiroink":
@@ -1088,7 +1091,7 @@ class TTSManager:
         ローカルTTSエンジン（VOICEVOX, SHAREVOX, COEIROINK）の共通合成処理 (A-5, E-4)。
         外部GPUワーカーの先行実行、コンテナ自動起動、スロット排他ロック、障害ハンドリングを一元化。
         """
-        if not client.is_available():
+        if not client.is_available() or is_engine_turned_off(pool):
             return None
         route_kwargs: Dict[str, Any] = {}
         if prefer_earliest_finish:

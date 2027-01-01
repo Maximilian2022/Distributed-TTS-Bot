@@ -395,6 +395,12 @@ def pool_has_ready_node(
     return False
 
 
+def is_engine_turned_off(pool: Any) -> bool:
+    """WebUI の設定で、どのノードでもこのエンジンを使わないことになっているか"""
+    nodes = getattr(pool, "nodes", None) or []
+    return getattr(pool, "has_turned_off_nodes", False) is True and not any(n.enabled for n in nodes)
+
+
 def format_machine_name(host: str, specs: Dict[str, Any]) -> str:
     """画面表示用のマシン名（簡潔なホスト名とGPU/CPU情報）"""
     clean = host
@@ -989,6 +995,7 @@ class TTSNodePool:
     def __init__(self, engine_name: str, node_configs: List[TTSNodeConfig]):
         self.engine_name = engine_name
         self.nodes: List[TTSNode] = [TTSNode(c) for c in node_configs if c.enabled]
+        self.has_turned_off_nodes = False  # WebUI でこのエンジンを止めたノードがあるか
         self.nodes.sort(key=lambda n: (n.priority, n.id))
         for n in self.nodes:
             try:

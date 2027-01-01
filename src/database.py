@@ -699,7 +699,8 @@ class Database:
                     updated_by INTEGER DEFAULT 0,
                     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     owner_name TEXT DEFAULT '',
-                    owner_user_id INTEGER DEFAULT 0
+                    owner_user_id INTEGER DEFAULT 0,
+                    engine_states TEXT DEFAULT ''
                 )
             """)
             async with db.execute("PRAGMA table_info(worker_settings)") as cur:
@@ -710,6 +711,9 @@ class Database:
                 if "owner_user_id" not in w_cols:
                     await db.execute("ALTER TABLE worker_settings ADD COLUMN owner_user_id INTEGER DEFAULT 0")
                     logger.info("Migrated worker_settings: added owner_user_id column")
+                if "engine_states" not in w_cols:
+                    await db.execute("ALTER TABLE worker_settings ADD COLUMN engine_states TEXT DEFAULT ''")
+                    logger.info("Migrated worker_settings: added engine_states column")
             await db.execute("""
                 CREATE TABLE IF NOT EXISTS volunteer_devices (
                     node_id TEXT PRIMARY KEY,
@@ -3622,8 +3626,33 @@ class Database:
     async def get_all_worker_settings(self) -> Dict[str, Dict[str, Any]]:
         async with self.get_connection() as db:
             db.row_factory = aiosqlite.Row
-            async with db.execute("SELECT node_key, idle_policy, idle_minutes, updated_by, updated_at, owner_name, owner_user_id FROM worker_settings") as cur:
-                return {r["node_key"]: dict(r) for r in await cur.fetchall()}
+            async with db.execute(
+                "SELECT node_key, idle_policy, idle_minutes, updated_by, updated_at, owner_name, owner_user_id, engine_states FROM worker_settings"
+            ) as cur:
+                result = {r["node_key"]: dict(r) for r in await cur.fetchall()}
+        for st in result.values():
+            try:
+                states = json.loads(st["engine_states"] or "{}")
+            except ValueError:
+                states = {}
+            st["engine_states"] = states if isinstance(states, dict) else {}
+        return result
+
+    async def set_worker_engine_state(self, node_key: str, engine: str, state: str, updated_by: int) -> Dict[str, str]:
+        """ワーカーのエンジン 1 つの状態 (enabled / paused / removed) を保存し、保存後の全状態を返す"""
+        path = f"$.{engine}"
+        current = "CASE WHEN json_valid(engine_states) THEN engine_states ELSE '{}' END"
+        change, args = (f"json_remove({current}, ?)", (path,)) if state == "enabled" else (f"json_set({current}, ?, ?)", (path, state))
+        async with self.get_connection() as db:
+            await db.execute("INSERT OR IGNORE INTO worker_settings (node_key) VALUES (?)", (node_key,))
+            await db.execute(
+                f"UPDATE worker_settings SET engine_states = {change}, updated_by = ?, updated_at = CURRENT_TIMESTAMP WHERE node_key = ?",
+                (*args, int(updated_by), node_key),
+            )
+            await db.commit()
+            async with db.execute("SELECT engine_states FROM worker_settings WHERE node_key = ?", (node_key,)) as cur:
+                states = json.loads((await cur.fetchone())[0])
+        return states
 
     async def upsert_worker_settings(
         self,

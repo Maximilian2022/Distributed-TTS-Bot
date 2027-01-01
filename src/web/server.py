@@ -248,6 +248,8 @@ class WebServer(CustomVoiceApiMixin, SoundEffectApiMixin):
             tts_manager.modal_resume_handler = self.resume_budget_paused_modal_workers
             tts_manager.modal_idle_update_handler = self.check_and_auto_update_modal_workers
         self._worker_settings_cache: Optional[Dict[str, Dict[str, Any]]] = None
+        # 使わないエンジン {node_key: {engine: "paused" | "removed"}} (同期処理から参照するための写し)
+        self._engine_states: Dict[str, Dict[str, str]] = {}
         # Master → Agent 呼び出しに付与する共有トークン (入れ替えに追従するため設定から都度取得)
         configure_agent_auth(lambda: getattr(self.config, "worker_shared_secret", ""))
         self.ha_slaves: Dict[str, Dict[str, Any]] = {}
@@ -822,6 +824,7 @@ class WebServer(CustomVoiceApiMixin, SoundEffectApiMixin):
         self.app.router.add_get("/api/volunteer/tokens", self.api_volunteer_tokens_list)
         self.app.router.add_get("/api/node_settings", self.api_node_settings_list)
         self.app.router.add_put("/api/node_settings/{node_key}", self.api_node_settings_update)
+        self.app.router.add_put("/api/node_settings/{node_key}/engines/{engine}", self.api_node_engine_state_update)
         self.app.router.add_post("/api/volunteer/tokens", self.api_volunteer_tokens_create)
         self.app.router.add_delete("/api/volunteer/tokens/{token_id}", self.api_volunteer_tokens_revoke)
 
@@ -6511,12 +6514,6 @@ class WebServer(CustomVoiceApiMixin, SoundEffectApiMixin):
         # 3. TTS利用状況 (Azure 50万文字/月, Google 100万文字/月, VOICEVOX)
         tts_usage = await self.db.get_monthly_tts_usage()
 
-        raw_nodes = self.tts_manager.get_node_status() if hasattr(self.tts_manager, "get_node_status") else {}
-        filtered_nodes = {
-            eng: [n for n in nlist if not n.get("is_modal")]
-            for eng, nlist in (raw_nodes or {}).items()
-        }
-
         data_to_cache = {
             "cache": {
                 "used_bytes": cloud_s["size_bytes"],
@@ -6541,7 +6538,7 @@ class WebServer(CustomVoiceApiMixin, SoundEffectApiMixin):
                 "total_guilds": len(self.bot.guilds) if self.bot else 0
             },
             "bot_pool": self.bot_pool.get_pool_status() if self.bot_pool else [],
-            "nodes": filtered_nodes,
+            "nodes": await self._worker_node_lists(),
             "tts_usage": tts_usage,
             "latest_agent_version": AGENT_VERSION
         }
@@ -8155,8 +8152,10 @@ class WebServer(CustomVoiceApiMixin, SoundEffectApiMixin):
                 url=f"http://{ip}:{port}",
                 priority=engine_info.get("priority", pri),
                 max_concurrent=engine_info.get("max_concurrent", mac),
-                enabled=True,
+                enabled=engine_name not in self._engine_states.get(node_id, {}),
             )
+            if not node_config.enabled:
+                pool.has_turned_off_nodes = True
             eng_running = False if initial_standby else engine_info.get("running", True)
             node_specs = dict(specs)
             node_specs["engine_running"] = eng_running
@@ -8230,6 +8229,7 @@ class WebServer(CustomVoiceApiMixin, SoundEffectApiMixin):
 
         if not node_id or not ip:
             return web.json_response({"error": "node_id and ip are required"}, status=400)
+        engine_states = await self._engine_states_payload(str(node_id))
 
         installed_models = data.get("installed_models") if "installed_models" in data else specs.get("installed_models")
         installed_models_map = data.get("installed_models_map") if "installed_models_map" in data else specs.get("installed_models_map")
@@ -8275,6 +8275,8 @@ class WebServer(CustomVoiceApiMixin, SoundEffectApiMixin):
             )
             models_to_pull = []
             models_to_upload = []
+        if "coeiroink" in (engine_states or {}):
+            models_to_pull = []
 
         if models_to_upload and is_direct_reachable:
             safe_create_task(
@@ -8297,7 +8299,7 @@ class WebServer(CustomVoiceApiMixin, SoundEffectApiMixin):
         if rm and is_direct_reachable:
             if hasattr(rm, "invalidate_worker_warmed_models"):
                 rm.invalidate_worker_warmed_models(ip)
-            if "coeiroink" in registered_engines and hasattr(rm, "sync_desired_ram_models_to_worker"):
+            if "coeiroink" in registered_engines and "coeiroink" not in (engine_states or {}) and hasattr(rm, "sync_desired_ram_models_to_worker"):
                 safe_create_task(
                     rm.sync_desired_ram_models_to_worker(ip),
                     name=f"sync_worker_ram_{node_id}"
@@ -8311,6 +8313,7 @@ class WebServer(CustomVoiceApiMixin, SoundEffectApiMixin):
         idle_policy = await self._idle_policy_payload(str(node_id))
         return web.json_response({
             **({"idle_policy": idle_policy} if idle_policy is not None else {}),
+            **({"engine_states": engine_states} if engine_states is not None else {}),
             "success": True,
             "node_id": node_id,
             "registered_engines": registered_engines,
@@ -8357,6 +8360,7 @@ class WebServer(CustomVoiceApiMixin, SoundEffectApiMixin):
         }
 
         found_any = False
+        engine_states = await self._engine_states_payload(str(node_id))
         engines_status = data.get("engines", {})
         resources = data.get("resources", {})
         agent_version = data.get("agent_version", "")
@@ -8642,6 +8646,8 @@ class WebServer(CustomVoiceApiMixin, SoundEffectApiMixin):
         models_to_pull, models_to_upload = self._compute_coeiroink_model_diff(
             installed_models, installed_models_map
         )
+        if "coeiroink" in (engine_states or {}):
+            models_to_pull = []
         pull_target_ip = cand_ip or worker_ip
         master_pulls_directly = bool(is_direct_reachable and pull_target_ip and pull_target_ip not in ("127.0.0.1", "localhost"))
         if models_to_upload and master_pulls_directly:
@@ -8675,6 +8681,8 @@ class WebServer(CustomVoiceApiMixin, SoundEffectApiMixin):
         idle_policy = await self._idle_policy_payload(str(node_id))
         if idle_policy is not None:
             hb_response["idle_policy"] = idle_policy
+        if engine_states is not None:
+            hb_response["engine_states"] = engine_states
         return web.json_response(hb_response)
 
     async def api_worker_nodes(self, request: web.Request) -> web.Response:
@@ -8683,6 +8691,10 @@ class WebServer(CustomVoiceApiMixin, SoundEffectApiMixin):
         if not user:
             return web.json_response({"error": "Unauthorized"}, status=401)
 
+        return web.json_response({"pools": await self._worker_node_lists()})
+
+    async def _worker_node_lists(self) -> Dict[str, List[Dict[str, Any]]]:
+        """エンジンごとのノード一覧に、所有者とエンジンの状態を加えたもの (Worker の画面とダッシュボードで使う)"""
         pool_map = {
             "voicevox": self.tts_manager.voicevox_pool,
             "sharevox": self.tts_manager.sharevox_pool,
@@ -8693,6 +8705,10 @@ class WebServer(CustomVoiceApiMixin, SoundEffectApiMixin):
         for engine_name, pool in pool_map.items():
             # Modal サーバーレスノードは専用管理画面で扱うため既存分散ノード一覧から除外
             status_list = [n for n in pool.get_status() if not n.get("is_modal")]
+            # 止めたエンジンのプールに入っていないトンネル接続のノードも、画面から戻せるように一覧へ載せる
+            for ws_node in getattr(self.tts_manager, "ws_worker_nodes", {}).values():
+                if engine_name in ws_node.supported_engines and engine_name in ws_node.turned_off_engines:
+                    status_list.append({**ws_node.to_dict(), "enabled": False, "is_available": False, "is_healthy": False})
             for node_dict in status_list:
                 node_id = str(node_dict.get("id", ""))
                 base_id = re.sub(r"_(voicevox|sharevox|coeiroink)$", "", node_id)
@@ -8709,11 +8725,11 @@ class WebServer(CustomVoiceApiMixin, SoundEffectApiMixin):
                 if not owner:
                     owner = node_dict.get("owner_name") or ""
 
+                node_dict["engine_state"] = ((st or {}).get("engine_states") or {}).get(engine_name, "enabled")
                 node_dict["owner_name"] = owner
                 node_dict["owner_user_id"] = owner_uid
             result[engine_name] = status_list
-
-        return web.json_response({"pools": result})
+        return result
 
     async def api_worker_kick_node(self, request: web.Request) -> web.Response:
         """指定した Worker ノードの切断・キック・除外 (管理者のみ)"""
@@ -10995,10 +11011,81 @@ class WebServer(CustomVoiceApiMixin, SoundEffectApiMixin):
         if self._worker_settings_cache is None:
             try:
                 self._worker_settings_cache = await self.db.get_all_worker_settings()
+                self._engine_states = {
+                    k: {e: s for e, s in (v.get("engine_states") or {}).items() if e in self.WORKER_ENGINES}
+                    for k, v in self._worker_settings_cache.items() if v.get("engine_states")
+                }
             except Exception as e:
                 logger.warning(f"[WorkerSettings] Failed to load worker settings: {e}")
                 return {}
         return self._worker_settings_cache
+
+    WORKER_ENGINES = ("voicevox", "sharevox", "coeiroink")
+    ENGINE_STATES = ("enabled", "paused", "removed")
+
+    async def _engine_states_payload(self, node_key: str) -> Optional[Dict[str, str]]:
+        """配信用のエンジンの状態。設定を読めないときは None を返し、ワーカー側の状態を変えない"""
+        await self._worker_settings()
+        if self._worker_settings_cache is None:
+            return None
+        return dict(self._engine_states.get(node_key, {}))
+
+    async def _apply_engine_states(self) -> None:
+        """エンジンの状態の設定を、割り振りの候補へ反映する"""
+        await self._worker_settings()
+        if not self.tts_manager:
+            return
+        for engine in self.WORKER_ENGINES:
+            pool = getattr(self.tts_manager, f"{engine}_pool", None)
+            if pool is None:
+                continue
+            for n in list(pool.nodes):
+                if getattr(n, "is_modal", False) or getattr(n, "is_ws", False):
+                    continue
+                n.enabled = engine not in self._engine_states.get(n.id.removesuffix(f"_{engine}"), {})
+            turned_off_ws = False
+            for ws_node in list(getattr(self.tts_manager, "ws_worker_nodes", {}).values()):
+                if engine not in ws_node.supported_engines:
+                    continue
+                if engine in self._engine_states.get(ws_node.id, {}):
+                    ws_node.turned_off_engines.add(engine)
+                    pool.remove_node(ws_node.id)
+                    turned_off_ws = True
+                elif engine in ws_node.turned_off_engines:
+                    ws_node.turned_off_engines.discard(engine)
+                    pool.add_node(ws_node)
+            pool.has_turned_off_nodes = turned_off_ws or any(not n.enabled for n in pool.nodes)
+
+    async def api_node_engine_state_update(self, request: web.Request) -> web.Response:
+        """ワーカーのエンジンを 1 つずつ、使う / 一時停止 / 削除 に切り替える (管理者またはそのノードの所有者)"""
+        user = self._require_login_user(request)
+        node_key = request.match_info.get("node_key", "")
+        engine = request.match_info.get("engine", "")
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,120}", node_key) or engine not in self.WORKER_ENGINES:
+            return web.json_response({"status": "error", "message": "Invalid node key or engine"}, status=400)
+        if not await self._can_edit_node_settings(user, node_key):
+            return web.json_response({"status": "error", "message": "この Worker の設定を変更する権限がありません"}, status=403)
+        try:
+            state = str((await request.json()).get("state", ""))
+        except Exception:
+            return web.json_response({"status": "error", "message": "Invalid JSON"}, status=400)
+        if state not in self.ENGINE_STATES:
+            return web.json_response({"status": "error", "message": "state must be enabled / paused / removed"}, status=400)
+        if state == "removed" and (node_key == "local_master" or node_key.startswith("volunteer_")):
+            # Worker Agent が管理していないエンジンのイメージは、Master からは消せない
+            return web.json_response({"status": "error", "message": "このマシンのエンジンは、一時停止だけを選べます"}, status=400)
+
+        states = await self.db.set_worker_engine_state(node_key, engine, state, int(user["user_id"]))
+        self._worker_settings_cache = None
+        self._cached_stats_data = None
+        await self._apply_engine_states()
+        pool = getattr(self.tts_manager, f"{engine}_pool", None)
+        local = next((n for n in getattr(pool, "nodes", []) if n.id == node_key and not n.is_external), None)
+        rm = getattr(self.tts_manager, "resource_manager", None)
+        if local is not None and state != "enabled" and rm:
+            safe_create_task(rm.stop_engine(engine), name=f"stop_turned_off_{engine}")
+        logger.info(f"⚙️ [WorkerSettings] {node_key}: {engine}={state} (by user {user['user_id']})")
+        return web.json_response({"status": "ok", "node_key": node_key, "engine_states": states})
 
     async def _idle_policy_payload(self, node_key: str) -> Optional[Dict[str, Any]]:
         """配信用のエンジン自動停止ポリシー。未設定 (既定) は None を返し、ワーカー側の従来値で動かす"""
@@ -12281,6 +12368,8 @@ class WebServer(CustomVoiceApiMixin, SoundEffectApiMixin):
                                     )
                                 except Exception as dev_err:
                                     logger.warning(f"[WorkerWS] Failed to record volunteer device: {dev_err}")
+                            await self._worker_settings()
+                            ws_node.turned_off_engines = set(self._engine_states.get(str(worker_node_id), {}))
                             self.tts_manager.register_ws_worker_node(ws_node)
 
                         ack = {
@@ -12383,6 +12472,7 @@ class WebServer(CustomVoiceApiMixin, SoundEffectApiMixin):
     async def start(self):
         """Webサーバーを非同期起動"""
         self._init_internal_token()
+        await self._apply_engine_states()
         self.runner = web.AppRunner(self.app)
         await self.runner.setup()
         self.site = web.TCPSite(self.runner, self.config.web_host, self.config.web_port)

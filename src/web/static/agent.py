@@ -266,7 +266,7 @@ AUTO_UPDATE_CHECK_INTERVAL = int(os.getenv("AUTO_UPDATE_CHECK_INTERVAL", "60"))
 try:
     from src.version import AGENT_VERSION
 except ImportError:
-    AGENT_VERSION = "3.15.23"
+    AGENT_VERSION = "3.15.24"
 
 VOICE_CLONE_CONTAINER_NAME = "ttsworker-voice-clone"
 VOICE_CLONE_PORT = 50041
@@ -655,16 +655,41 @@ def is_image_missing(image_ref: str) -> bool:
     return False
 
 
+ENGINE_STATES_FILE = ".engine_states.json"
+
+
+def load_engine_states() -> Dict[str, Any]:
+    """Master から受け取って保存しておいた、エンジンの状態 (Master に接続する前の起動処理でも参照する)"""
+    try:
+        with open(os.path.join(resolve_work_dir(), ENGINE_STATES_FILE), "r", encoding="utf-8") as f:
+            data = json.load(f)
+        states = {e: s for e, s in dict(data.get("states") or {}).items() if e in ENGINES and s in ("paused", "removed")}
+        return {"states": states, "outdated": [e for e in data.get("outdated") or [] if e in ENGINES]}
+    except (OSError, ValueError, AttributeError, TypeError):
+        return {"states": {}, "outdated": []}
+
+
+def engine_image_ref(engine: str) -> str:
+    """エンジンのコンテナに使うイメージ名"""
+    ref = read_compose_service_image(WORKER_COMPOSE_FILE, f"worker-{engine}")
+    if not ref and engine in ("sharevox", "coeiroink"):
+        ref = f"ttsbot-worker-engines-worker-{engine}:latest"
+    return ref
+
+
+def remove_engine_image(engine: str) -> bool:
+    """エンジンのイメージを消す (強制はしない。ほかのコンテナが使っていれば Docker が拒否する)"""
+    ref = engine_image_ref(engine)
+    image_id = get_local_image_id(ref) if ref else ""
+    if not image_id:
+        return False
+    removed, _ = remove_superseded_engine_image(ref) if engine == "voicevox" else remove_superseded_built_image(image_id, "", engine)
+    return removed
+
+
 def missing_engine_images(engines: List[str]) -> List[str]:
     """コンテナの作成に必要なイメージが無いエンジンを返す"""
-    missing = []
-    for eng in engines:
-        ref = read_compose_service_image(WORKER_COMPOSE_FILE, f"worker-{eng}")
-        if not ref and eng in ("sharevox", "coeiroink"):
-            ref = f"ttsbot-worker-engines-worker-{eng}:latest"
-        if is_image_missing(ref):
-            missing.append(eng)
-    return missing
+    return [eng for eng in engines if is_image_missing(engine_image_ref(eng))]
 
 
 def remove_superseded_built_image(old_id: str, new_id: str, label: str = "") -> Tuple[bool, str]:
@@ -1016,6 +1041,15 @@ class CoeiroinkWorkerRamManager:
             if mem_percent <= self.RECOVERY_THRESHOLD_PERCENT:
                 logger.info(f"✨ [WorkerRAM] メモリ安全圏復帰 ({mem_percent:.1f}%)。昇格凍結を解除しました。")
                 self._freeze_until = 0.0
+
+    async def release_all(self) -> None:
+        """RAM に載せたモデルをすべて外す (COEIROINK を使わない設定にしたとき)"""
+        self._pinned_models.clear()
+        names = set(self._active_ram_models)
+        if os.path.isdir(self.ram_dir):
+            names.update(n for n in os.listdir(self.ram_dir) if not n.endswith(".tmp"))
+        for name in names:
+            await self.demote_model(name, force=True, delay_seconds=0)
 
     def pin_model(self, uuid_or_dir: str) -> bool:
         """指定モデルをピン留め（LRU解放・自動スリープ解放の対象外に設定）"""
@@ -2335,6 +2369,9 @@ class WorkerAgent:
         self.engine_healthy: Dict[str, bool] = {k: True for k in ENGINES}  # 直近ヘルスプローブ結果
         self.engine_fail_count: Dict[str, int] = {k: 0 for k in ENGINES}   # 連続失敗カウンタ (3回で再起動)
         self.engine_restart_count: Dict[str, int] = {k: 0 for k in ENGINES} # 連続再起動カウンタ (2回でLevel-2クリーン再作成)
+        saved = load_engine_states()
+        self.engine_states: Dict[str, str] = saved["states"]                 # 使わないエンジン {エンジン: "paused" | "removed"}
+        self._outdated_engines: set = set(saved["outdated"])                 # 止めている間に構成が更新されたエンジン
         self._ws_tunnel_task: Optional[asyncio.Task] = None                  # WebSocket トンネルタスク (項目⑱)
         self._direct_reachable_streak: int = 0                               # 直接到達可能の連続確認回数 (トンネル停止判定)
         self._models_sync_lock = asyncio.Lock()                              # モデルPull同期排他ロック (項目⑲)
@@ -2365,6 +2402,8 @@ class WorkerAgent:
             return False  # 更新中はコンテナを意図的に作り直しているため、手を出さない
         missing = []
         for eng, meta in ENGINES.items():
+            if eng in self.engine_states:
+                continue
             cname = meta["container_name"]
             if not is_container_existing(cname):
                 missing.append(eng)
@@ -2378,6 +2417,81 @@ class WorkerAgent:
             return True
         logger.error(f"❌ エンジンスタック自動復元失敗: {missing}")
         return False
+
+    # --- エンジンごとの一時停止・削除 (WebUI の設定) ---
+
+    engine_states: Dict[str, str] = {}
+    _outdated_engines: set = set()
+    _engine_states_changed_at: float = 0.0
+    _image_removal_tried: frozenset = frozenset()  # 「削除」でイメージの削除を試したエンジン (使用中なら残るため、繰り返さない)
+
+    def _save_engine_states(self) -> None:
+        path = os.path.join(resolve_work_dir(), ENGINE_STATES_FILE)
+        try:
+            with open(path + ".tmp", "w", encoding="utf-8") as f:
+                json.dump({"states": self.engine_states, "outdated": sorted(self._outdated_engines)}, f)
+            os.replace(path + ".tmp", path)
+        except OSError as e:
+            logger.warning(f"⚠️ [Engine State] 状態を保存できませんでした: {e}")
+
+    def apply_engine_states(self, data: Any) -> None:
+        """Master の応答に含まれるエンジンの状態を反映する。項目が無い応答 (旧 Master など) では変えない"""
+        value = data.get("engine_states") if isinstance(data, dict) else None
+        if not isinstance(value, dict):
+            return
+        new = {e: s for e, s in value.items() if e in ENGINES and s in ("paused", "removed")}
+        if new == self.engine_states:
+            return
+        restored = [e for e in self.engine_states if e not in new]
+        logger.info(f"🎚️ [Engine State] エンジンの状態を変更します: {self.engine_states} → {new}")
+        self.engine_states = new
+        self._engine_states_changed_at = time.time()
+        self._image_removal_tried = frozenset()
+        self._save_engine_states()
+        if restored:
+            self._engine_restore_task = asyncio.create_task(self._restore_engines(restored))
+
+    async def _restore_engines(self, engines: List[str]) -> None:
+        """「使う」に戻したエンジンのコンテナを作る。イメージが無いか構成が古ければ、取得・ビルドから行う"""
+        async with self._stack_lock():
+            no_image = await asyncio.to_thread(missing_engine_images, engines)
+        rebuild = [e for e in engines if e in no_image or e in self._outdated_engines]
+        ready = [e for e in engines if e not in rebuild]
+        now = time.time()
+        for e in engines:
+            self.last_used_time[e] = now  # 作成と同時に起動するため、使われなければ通常どおり自動停止させる
+        if ready:
+            await self._create_engine_containers(ready, timeout=180)
+        if rebuild:
+            for e in rebuild:
+                self._image_rebuild_started()[e] = now
+            await self._rebuild_engine_images(rebuild)
+
+    async def _take_down_engine(self, engine: str) -> None:
+        """
+        使わないエンジンのコンテナを外す。「削除」ならイメージも消す。
+        声のモデルと、次に作るときに使うビルドのキャッシュは残す。
+        """
+        if time.time() - self._engine_states_changed_at < AUTO_UPDATE_DRAIN_GRACE_SECONDS:
+            return  # 処理中の合成が終わるのを待つ
+        cname = ENGINES[engine]["container_name"]
+        async with self._stack_lock():
+            state = self.engine_states.get(engine)
+            if not state:
+                return
+            if await asyncio.to_thread(is_container_existing, cname):
+                if docker_api.is_available():
+                    await asyncio.to_thread(docker_api.remove_container, cname, force=True)
+                else:
+                    await asyncio.to_thread(run_docker_cmd, "rm", "-f", cname)
+                logger.info(f"⏸️ [Engine State] '{engine}' を止めました (状態: {state})。")
+                if engine == "coeiroink" and self.ram_manager:
+                    await self.ram_manager.release_all()
+            if state == "removed" and engine not in self._image_removal_tried:
+                self._image_removal_tried = self._image_removal_tried | {engine}
+                await asyncio.to_thread(remove_engine_image, engine)
+        self.engine_healthy[engine] = True
+        self.engine_fail_count[engine] = 0
 
     def _stack_lock(self) -> asyncio.Lock:
         """エンジンコンテナの作成を 1 件ずつ行うためのロック (並行すると互いのコンテナを消し合う)"""
@@ -2418,6 +2532,7 @@ class WorkerAgent:
         イメージが無いエンジンは、時間のかかる作り直しとして別に引き継ぐ。
         """
         async with self._stack_lock():
+            engines = [e for e in engines if e not in self.engine_states]
             targets = [e for e in engines if not await asyncio.to_thread(is_container_existing, ENGINES[e]["container_name"])]
             no_image = await asyncio.to_thread(missing_engine_images, targets)
             ready = [e for e in targets if e not in no_image]
@@ -2451,10 +2566,22 @@ class WorkerAgent:
 
     async def _rebuild_engine_images(self, engines: List[str]) -> bool:
         """イメージが無いエンジンを、構成の更新と同じ扱い (監視を止め、長い制限時間) で取得・ビルドして起動する"""
-        logger.warning(f"🔧 [Image Rebuild] イメージが無いため、取得・ビルドしてから起動します: {engines}")
+        logger.warning(f"🔧 [Image Rebuild] 最新のイメージが無いため、取得・ビルドしてから起動します: {engines}")
         async with self._update_lock, self._stack_lock():
+            engines = [e for e in engines if e not in self.engine_states]  # 待つ間に止められたものを除く
+            if not engines:
+                return True
+            built = [e for e in engines if e in ("sharevox", "coeiroink")]
+            old_ids = {e: await asyncio.to_thread(get_local_image_id, engine_image_ref(e)) for e in built}
             ok = await self._compose_up_engines(engines, self.IMAGE_REBUILD_TIMEOUT, build=True)
         if ok:
+            for e, old_id in old_ids.items():
+                new_id = await asyncio.to_thread(get_local_image_id, engine_image_ref(e))
+                if old_id and new_id and old_id != new_id:
+                    await asyncio.to_thread(remove_superseded_built_image, old_id, new_id, e)
+            if self._outdated_engines.intersection(engines):
+                self._outdated_engines.difference_update(engines)
+                self._save_engine_states()
             for e in engines:
                 self._image_rebuild_started().pop(e, None)
         else:
@@ -2631,6 +2758,9 @@ hosts allow = *
         """指定エンジンのコンテナを起動し、ヘルスチェック通過を待機"""
         if engine_name not in ENGINES:
             return False
+        if engine_name in self.engine_states:
+            logger.info(f"ℹ️ [Engine State] '{engine_name}' は使わない設定のため起動しません (状態: {self.engine_states[engine_name]})。")
+            return False
 
         meta = ENGINES[engine_name]
         cname = meta["container_name"]
@@ -2742,6 +2872,8 @@ hosts allow = *
         """
         COEIROINK のバインドマウント元をホスト絶対パスに修正してコンテナを即座に再起動
         """
+        if "coeiroink" in self.engine_states:
+            return {"success": False, "error": "COEIROINK は使わない設定になっています"}
         work_dir = resolve_work_dir()
         compose_file = WORKER_COMPOSE_FILE
         if not os.path.exists(compose_file):
@@ -3182,6 +3314,7 @@ hosts allow = *
                     data = await resp.json()
                     self.registered_to_master = True
                     self.idle_policy = data.get("idle_policy")
+                    self.apply_engine_states(data)
                     logger.info(f"🎉 Master への自動登録成功！ (url={master_url}, concurrent={mac}, priority={pri})")
                     self._apply_tunnel_directive(data)
                     master_lan_url = data.get("master_lan_url")
@@ -3364,6 +3497,7 @@ hosts allow = *
                             hb_res = await resp.json()
                             self.any_human_in_vc = hb_res.get("any_human_in_vc", False)
                             self.idle_policy = hb_res.get("idle_policy")
+                            self.apply_engine_states(hb_res)
                             self._apply_tunnel_directive(hb_res)
                             master_lan_url = hb_res.get("master_lan_url")
                             if master_lan_url:
@@ -3454,6 +3588,9 @@ hosts allow = *
                 for eng, meta in ENGINES.items():
                     candidate_hosts = ordered_engine_hosts(meta["port"])
                     cname = meta["container_name"]
+                    if eng in self.engine_states:
+                        await self._take_down_engine(eng)
+                        continue
                     status = get_container_status(cname)
 
                     # 1) コンテナ未実在の検知 (スタック消失の恒久防止)
@@ -3785,6 +3922,9 @@ hosts allow = *
         3. 新規または大幅破損モデルは .staging_* に安全ストリーミング展開 ➔ SHA-256検証 ➔ アトミック昇格
         4. 破損残骸は本番ディレクトリに1バイトも残さない
         """
+        if "coeiroink" in self.engine_states:
+            logger.info("ℹ️ [Engine State] COEIROINK は使わない設定のため、モデルを同期しません。")
+            return
         models_dir = resolve_agent_data_dir(work_dir, "coeiroink_models")
         os.makedirs(models_dir, exist_ok=True)
 
@@ -4781,14 +4921,23 @@ hosts allow = *
                 pass
 
         # 5. docker compose up -d --build (※ --remove-orphans は Agent コンテナが誤削除されるため絶対に使用しない)
-        logger.info(f"🚀 docker compose up -d --build を実行します (work_dir={work_dir})...")
         compose_fname = os.path.basename(compose_path)
         has_docker_cli = bool(shutil.which("docker"))
+        # 使わない設定のエンジンは作らない。次に使うときに新しい構成で作り直せるよう記録しておく
+        active_engines = [e for e in ENGINES if e not in self.engine_states]
+        up_args = ["up", "-d", "--build"] + [f"worker-{e}" for e in active_engines]
+        if self.engine_states:
+            self._outdated_engines.update(self.engine_states)
+            self._save_engine_states()
+        logger.info(f"🚀 docker compose {' '.join(up_args)} を実行します (work_dir={work_dir})...")
 
-        if has_docker_cli:
+        if not active_engines:
+            logger.info("ℹ️ [Engine State] すべてのエンジンを使わない設定のため、起動しません。")
+            result["steps"].append({"step": "compose_up", "skipped": True, "reason": "all engines are turned off"})
+        elif has_docker_cli:
             try:
                 proc = await asyncio.create_subprocess_exec(
-                    "docker", "compose", "-f", compose_path, "up", "-d", "--build",
+                    "docker", "compose", "-f", compose_path, *up_args,
                     cwd=work_dir,
                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
                 )
@@ -4812,7 +4961,7 @@ hosts allow = *
                     docker_api.run_compose_via_helper,
                     work_dir,
                     compose_fname,
-                    ["up", "-d", "--build"],
+                    up_args,
                     False,
                     1200
                 )
@@ -4830,7 +4979,8 @@ hosts allow = *
         # 6. ヘルスチェック待機 (最大90秒)
         logger.info("⏳ 各エンジンの起動完了を待機中...")
         healthy_engines = set()
-        for eng_name, meta in ENGINES.items():
+        for eng_name in active_engines:
+            meta = ENGINES[eng_name]
             port = meta["port"]
             health_path = meta.get("health_path", "/")
             for _ in range(90):
@@ -4848,7 +4998,8 @@ hosts allow = *
 
         # 6.5 版を上げた・再ビルドした旧エンジンイメージを安全に削除 (新エンジンの起動確認後のみ・強制なし)
         if prev_vv_image and prev_vv_image != vv_image:
-            if "voicevox" in healthy_engines:
+            # 使わない設定なら、次は新しい版で作り直すため旧イメージは要らない
+            if "voicevox" in healthy_engines or "voicevox" not in active_engines:
                 removed, detail = await asyncio.to_thread(remove_superseded_engine_image, prev_vv_image)
                 result["steps"].append({"step": "old_voicevox_image_cleanup", "image": prev_vv_image, "success": removed, "detail": detail})
             else:
@@ -4860,7 +5011,7 @@ hosts allow = *
             ("coeiroink", "ttsbot-worker-engines-worker-coeiroink:latest"),
         ):
             old_id = prev_built_ids.get(eng_key, "")
-            if not old_id:
+            if not old_id or eng_key not in active_engines:
                 continue
             new_id = await asyncio.to_thread(get_local_image_id, img_ref)
             if old_id == new_id:
@@ -4954,11 +5105,15 @@ hosts allow = *
                     has_docker_cli = bool(shutil.which("docker"))
                     compose_fname = os.path.basename(compose_file)
                     work_dir = resolve_work_dir()
+                    services = [f"worker-{e}" for e in ENGINES if e not in self.engine_states]
 
-                    if has_docker_cli:
+                    if not services:
+                        result["success"] = True
+                        result["steps"].append({"step": "engines", "skipped": True, "reason": "all engines are turned off"})
+                    elif has_docker_cli:
                         try:
                             proc = await asyncio.create_subprocess_exec(
-                                "docker", "compose", "-f", compose_file, "pull",
+                                "docker", "compose", "-f", compose_file, "pull", *services,
                                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
                             )
                             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=300)
@@ -4972,7 +5127,7 @@ hosts allow = *
 
                         try:
                             proc = await asyncio.create_subprocess_exec(
-                                "docker", "compose", "-f", compose_file, "up", "-d",
+                                "docker", "compose", "-f", compose_file, "up", "-d", *services,
                                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
                             )
                             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=120)
@@ -4991,7 +5146,7 @@ hosts allow = *
                                 docker_api.run_compose_via_helper,
                                 work_dir,
                                 compose_fname,
-                                ["pull"],
+                                ["pull", *services],
                                 False,
                                 300
                             )
@@ -5005,7 +5160,7 @@ hosts allow = *
                                 docker_api.run_compose_via_helper,
                                 work_dir,
                                 compose_fname,
-                                ["up", "-d"],
+                                ["up", "-d", *services],
                                 False,
                                 120
                             )
@@ -5265,6 +5420,8 @@ async def handle_engine_start(request: web.Request) -> web.Response:
     if agent._update_lock.locked():
         # 構成再適用中に旧イメージからエンジンを作らないよう、更新完了まで起動要求は受け付けない
         return web.json_response({"success": False, "engine": eng, "error": "アップデート実行中のためエンジンを起動できません。"}, status=409)
+    if eng in agent.engine_states:
+        return web.json_response({"success": False, "engine": eng, "error": "WebUI の設定で使わないエンジンになっています。"})
     ok = await agent.start_engine(eng)
     return web.json_response({"success": ok, "engine": eng})
 
@@ -5663,6 +5820,8 @@ async def handle_ram_promote(request: web.Request) -> web.Response:
     pinned = bool(data.get("pinned", False))
     if not model:
         return web.json_response({"error": "model is required"}, status=400)
+    if "coeiroink" in agent.engine_states:
+        return web.json_response({"success": False, "model": model, "pinned": pinned, "reason": "turned_off"})
     if pinned:
         agent.ram_manager.pin_model(model)
     ok = await agent.ram_manager.promote_model(model)

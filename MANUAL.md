@@ -510,6 +510,19 @@ curl -X POST "https://<YOUR_DOMAIN>/api/webhook/<WEBHOOK_ID>" \
 ### 4.4 待機と自動停止
 Docker 版 Worker は、15 分間リクエストがないとエンジンのコンテナを停止し、次のリクエストで起動します。WebUI のノード設定で、待機時間の変更や「停止しない」の選択ができます。
 
+使わないエンジンは、「Worker・負荷分散」の「使うエンジン」で Worker ごとに止められます。変更できるのは、管理者とその Worker の所有者です。
+
+| 設定 | コンテナ | Docker イメージ | 「使う」に戻すとき |
+| :--- | :--- | :--- | :--- |
+| 使う | 通常どおり動作 | 残る | - |
+| 一時停止 | 停止 | 残る | すぐに起動する。止めている間に構成が更新されていた場合は、ビルドし直す |
+| 削除 | 停止 | 削除 | ダウンロードやビルドをしてから起動する |
+
+- COEIROINK の声のモデルと、Docker のビルドキャッシュは「削除」でも残ります。
+- 設定は 1 分ほどで Worker に反映されます。Worker がオフラインのときは、次に接続したときに反映されます。
+- すべての Worker で止めたエンジンの声は、ほかの音声で読み上げます。
+- Master に内蔵のエンジンとボランティア端末では、「一時停止」だけを選べます。ボランティア端末では合成の割り当てだけを止めます。
+
 ### 4.5 Modal サーバーレス GPU
 自分の Modal アカウントに VOICEVOX / COEIROINK / SHAREVOX をデプロイし、必要なときだけ GPU を使います。
 
@@ -622,7 +635,7 @@ CREATE TABLE IF NOT EXISTS latency_incidents (
 | | `voice_clone_reports` / `voice_clone_collect_locks` | 通報 / 収集の排他制御 |
 | | `custom_voices` | カスタム音声の名前・サーバー・公開状態・登録者 |
 | Worker | `volunteer_tokens` / `volunteer_devices` / `node_setup_tokens` | 個人トークン（ハッシュ）/ 接続した PC / セットアップトークン |
-| | `worker_settings` | ノードの自動停止の方針・所有者 |
+| | `worker_settings` | ノードの自動停止の方針・使わないエンジン・所有者 |
 | | `modal_workers` / `modal_usage_monthly` | Modal の接続設定（暗号化）/ 月ごとの使用量 |
 | 連携 | `guild_webhooks` | 外部 Webhook（トークンはハッシュ） |
 | 統計 | `tts_usage` / `tts_cache_savings` | 月ごとの合成文字数 / キャッシュで節約した文字数 |

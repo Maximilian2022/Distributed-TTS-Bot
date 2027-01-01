@@ -7,7 +7,7 @@ from datetime import datetime, timezone, timedelta
 from typing import Optional, List, Dict, Any, Tuple
 from src.cache_manager import CacheManager
 from src.tts.manager import get_audio_with_meta
-from src.tts.node_pool import background_synthesis, pool_has_ready_node
+from src.tts.node_pool import is_engine_turned_off, background_synthesis, pool_has_ready_node
 from src.utils.voice_clone_crypto import CLONE_PROVIDER, is_clone_speaker_id
 
 logger = logging.getLogger(__name__)
@@ -271,6 +271,9 @@ class IntelligentPrewarmService:
             # 1. キャッシュ存在の先行スキャン（全件キャッシュヒット時の不要なローカルコンテナ起動・停止20秒浪費を防止）
             uncached_tasks_by_provider: Dict[str, List[Tuple[str, str]]] = {}
             for prov in sorted_providers:
+                if is_engine_turned_off(getattr(self.tts, f"{prov}_pool", None)):
+                    logger.info(f"ℹ️ [Speculative Prewarm] '{prov}' is turned off on every worker. Skipping.")
+                    continue
                 prov_speakers = speakers_by_provider[prov]
                 for phrase in target_phrases:
                     eff_phrase = (

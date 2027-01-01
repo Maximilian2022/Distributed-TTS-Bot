@@ -4201,6 +4201,9 @@ function renderBotPool(botPool) {
 function renderWorkerNodes(nodesData) {
   const container = document.getElementById("worker-nodes-container");
   if (!container) return;
+  // 選択肢を開いている間や入力中に描き直すと操作が途切れるため、次の更新に回す
+  const active = document.activeElement;
+  if (active && container.contains(active) && ["SELECT", "INPUT"].includes(active.tagName)) return;
 
   const latestBadge = document.getElementById("worker-latest-version-badge");
   if (latestBadge) {
@@ -4259,6 +4262,13 @@ function renderWorkerNodes(nodesData) {
       }
     });
   }
+
+  // カードの状態は 1 つ目のエンジンから引き継ぐため、使わない設定なら、使っているエンジンのものに替える
+  allNodes.forEach(node => {
+    if ((node.engine_state || "enabled") === "enabled") return;
+    const used = node.engines.find(e => (e.engine_state || "enabled") === "enabled");
+    node.is_healthy = used ? used.is_healthy : Boolean(node.agent_online);
+  });
 
   if (allNodes.length === 0) {
     container.innerHTML = '<div style="color:var(--text-dim);font-size:13px;grid-column:1/-1;padding:20px;text-align:center;">登録されているWorkerノードがありません<br><small style="opacity:.6">セットアップスクリプトを実行するとここに表示されます</small></div>';
@@ -4365,7 +4375,8 @@ function renderWorkerNodes(nodesData) {
     let stoppedEnginesCount = 0;
     let unhealthyEnginesCount = 0;
 
-    engines.forEach(e => {
+    const usedEngines = engines.filter(e => (e.engine_state || "enabled") === "enabled");
+    usedEngines.forEach(e => {
       const isRun = e.engine_running !== false && e.specs?.engine_running !== false;
       const isAvail = e.is_available ?? e.is_healthy;
       if (isRun && isAvail) {
@@ -4380,7 +4391,9 @@ function renderWorkerNodes(nodesData) {
     let engineSummaryBadge;
     if (node.draining) {
       engineSummaryBadge = '<span class="badge" style="background:#faa61a;color:#1e1f22;font-size:10px;font-weight:700;">⚠️ ドレイン中</span>';
-    } else if (!node.enabled) {
+    } else if (engines.length > 0 && usedEngines.length === 0) {
+      engineSummaryBadge = '<span class="badge" style="background:#747f8d;color:white;font-size:10px;">使うエンジンなし</span>';
+    } else if (!usedEngines.some(e => e.enabled !== false)) {
       engineSummaryBadge = '<span class="badge" style="background:#747f8d;color:white;font-size:10px;">無効</span>';
     } else if (!isAgentOnline) {
       if (hbAgo != null && hbAgo <= 150) {
@@ -4388,10 +4401,10 @@ function renderWorkerNodes(nodesData) {
       } else {
         engineSummaryBadge = '<span class="badge" style="background:#f04747;color:white;font-size:10px;font-weight:700;">⚠️ ホスト不通</span>';
       }
-    } else if (runningEnginesCount === engines.length && engines.length > 0) {
+    } else if (runningEnginesCount === usedEngines.length && usedEngines.length > 0) {
       engineSummaryBadge = '<span class="badge" style="background:#23a55a;color:white;font-size:10px;font-weight:700;">● 全エンジン稼働</span>';
     } else if (runningEnginesCount > 0) {
-      engineSummaryBadge = `<span class="badge" style="background:#faa61a;color:#1e1f22;font-size:10px;font-weight:700;">⚠️ 一部稼働 (${runningEnginesCount}/${engines.length})</span>`;
+      engineSummaryBadge = `<span class="badge" style="background:#faa61a;color:#1e1f22;font-size:10px;font-weight:700;">⚠️ 一部稼働 (${runningEnginesCount}/${usedEngines.length})</span>`;
     } else {
       engineSummaryBadge = '<span class="badge" style="background:rgba(250,166,26,0.2);color:#faa61a;border:1px solid rgba(250,166,26,0.5);font-size:10px;font-weight:700;">⏸️ 全エンジン停止中</span>';
     }
@@ -4467,6 +4480,12 @@ function renderWorkerNodes(nodesData) {
       const maxC = e.max_concurrent || 2;
 
       let badgeBg, badgeBorder, badgeColor, dot, statusText;
+      const engineState = e.engine_state || "enabled";
+      if (engineState !== "enabled") {
+        const label = engineState === "removed" ? "削除" : "一時停止";
+        return `<span style="background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.15);color:var(--text-dim);padding:2px 7px;border-radius:5px;font-size:10px;display:inline-flex;align-items:center;gap:3px;margin-right:5px;margin-bottom:4px;">` +
+          `<strong style="font-weight:700;">– ${escapeHtml(e.name)}</strong><span style="font-size:9px;">[${label}]</span></span>`;
+      }
       if (isRun && isAvail) {
         badgeBg = 'rgba(35,165,90,0.16)';
         badgeBorder = 'rgba(35,165,90,0.4)';
@@ -4637,7 +4656,7 @@ function renderWorkerNodes(nodesData) {
             <div style="display:flex;flex-wrap:wrap;gap:4px;">${chips}</div>
           </div>
         `;
-      } else if (node.is_healthy) {
+      } else if (node.is_healthy && usedEngines.some(e => e.name === "coeiroink")) {
         coeiroinkRamSection = `
           <div style="font-size:11px;margin-top:4px;padding:4px 8px;background:rgba(240,71,71,0.12);border-radius:6px;border:1px solid rgba(240,71,71,0.3);">
             <div style="display:flex;align-items:center;gap:6px;color:#ff7878;font-size:10px;font-weight:600;">
@@ -4651,7 +4670,7 @@ function renderWorkerNodes(nodesData) {
     // Agent生存中かつ一部/全エンジン停止時のアシスト通知
     const engineNotice = (isAgentOnline && stoppedEnginesCount > 0)
       ? `<div style="font-size:10px;color:#faa61a;background:rgba(250,166,26,0.1);border:1px solid rgba(250,166,26,0.3);padding:4px 8px;border-radius:5px;display:flex;align-items:center;gap:5px;margin-top:2px;">
-           <span>ℹ️ Agent はオンラインですが、${stoppedEnginesCount === engines.length ? '全TTSエンジンが停止中' : '一部エンジンが停止中'}です (スリープ待機またはオフライン)。</span>
+           <span>ℹ️ Agent はオンラインですが、${stoppedEnginesCount === usedEngines.length ? '全TTSエンジンが停止中' : '一部エンジンが停止中'}です (スリープ待機またはオフライン)。</span>
          </div>`
       : '';
 
@@ -4660,7 +4679,7 @@ function renderWorkerNodes(nodesData) {
       ? 'rgba(250,166,26,0.6)'
       : !isAgentOnline
         ? 'rgba(240,71,71,0.45)'
-        : (runningEnginesCount === engines.length && engines.length > 0)
+        : (runningEnginesCount === usedEngines.length && usedEngines.length > 0)
           ? 'rgba(88,101,242,0.4)'
           : 'rgba(250,166,26,0.4)';
 
@@ -4706,6 +4725,7 @@ function renderWorkerNodes(nodesData) {
         <span>HB: ${node.last_heartbeat_ago != null ? Math.round(node.last_heartbeat_ago)+'s前' : '--'}</span>
       </div>
       <div style="display:flex;flex-wrap:wrap;gap:2px;margin-top:2px;">${engineBadges}</div>
+      ${engineStateControlHtml(node.id, engines)}
       ${!isMaster ? `
         <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11px;background:rgba(0,0,0,0.22);padding:5px 8px;border-radius:6px;border:1px solid rgba(80,230,255,0.2);margin:4px 0;">
           <span style="color:#50e6ff;font-weight:600;display:flex;align-items:center;gap:4px;">💤 エンジン自動停止 (スリープ):</span>
@@ -4724,6 +4744,80 @@ function renderWorkerNodes(nodesData) {
   });
   setTimeout(renderAllWorkerSparklines, 50);
   applyNodeSettingsToControls();
+}
+
+// --- エンジンごとの 使う / 一時停止 / 削除 (管理者またはワーカーの所有者) ---
+const ENGINE_LABELS = { voicevox: "VOICEVOX", sharevox: "SHAREVOX", coeiroink: "COEIROINK" };
+
+function engineStateControlHtml(nodeKey, engines) {
+  const k = escapeHtml(nodeKey);
+  // イメージを消せるのは Worker Agent が管理しているエンジンだけ
+  const canRemove = nodeKey !== "local_master" && !nodeKey.startsWith("volunteer_");
+  const rows = engines.filter(e => ENGINE_LABELS[e.name]).map(e => {
+    const state = e.engine_state || "enabled";
+    const option = (value, label) => `<option value="${value}"${state === value ? " selected" : ""}>${label}</option>`;
+    return `
+      <label style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+        <span>${ENGINE_LABELS[e.name]}</span>
+        <select class="form-input engine-state-select" data-node-key="${k}" data-engine="${e.name}" data-current="${state}"
+          onchange="changeEngineState(this)" aria-label="${ENGINE_LABELS[e.name]} の使用" style="padding:2px 6px;font-size:11px;width:auto;cursor:pointer;">
+          ${option("enabled", "使う")}${option("paused", "一時停止")}${canRemove ? option("removed", "削除") : ""}
+        </select>
+      </label>`;
+  }).join("");
+  if (!rows) return "";
+  return `
+    <div style="font-size:11px;background:rgba(0,0,0,0.22);padding:5px 8px;border-radius:6px;border:1px solid rgba(80,230,255,0.2);margin:4px 0;display:flex;flex-direction:column;gap:3px;">
+      <span style="color:#50e6ff;font-weight:600;">🎚️ 使うエンジン:</span>
+      ${rows}
+    </div>`;
+}
+
+async function changeEngineState(sel) {
+  const { nodeKey, engine, current } = sel.dataset;
+  const state = sel.value;
+  const label = ENGINE_LABELS[engine];
+  const messages = [];
+  sel.blur(); // 一覧の自動更新を再開する
+  if (!window.APP_IS_LOGGED_IN) {
+    sel.value = current;
+    showToast("変更するには Discord でログイン（管理者またはこの Worker の所有者）してください", "error");
+    return;
+  }
+  if (state === "removed") {
+    messages.push(`${label} のコンテナと Docker イメージを、この Worker から削除します。声のモデルは残ります。もう一度使うときは、ダウンロードやビルドに時間がかかることがあります。`);
+  }
+  if (current === "enabled") {
+    const others = [...document.querySelectorAll(`.engine-state-select[data-engine="${engine}"]`)]
+      .some(o => o !== sel && o.dataset.current === "enabled");
+    if (!others) {
+      messages.push(`${label} を使う Worker がなくなります。${label} の声を選んでいる人の投稿は、ほかの音声で読み上げます。`);
+    }
+  }
+  if (messages.length && !confirm(`${messages.join("\n\n")}\n\n続けますか？`)) {
+    sel.value = current;
+    return;
+  }
+  sel.disabled = true;
+  try {
+    const resp = await fetch(`/api/node_settings/${encodeURIComponent(nodeKey)}/engines/${engine}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ state })
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.message || `HTTP ${resp.status}`);
+    sel.dataset.current = state;
+    showToast(state === "enabled"
+      ? `${label} を使う設定にしました。準備ができしだい使えるようになります`
+      : `${label} を${state === "removed" ? "削除" : "一時停止"}にしました。1 分ほどで Worker に反映されます`, "success");
+  } catch (e) {
+    sel.value = current;
+    showToast(`変更できませんでした: ${e.message}`, "error");
+  } finally {
+    sel.disabled = false;
+    loadWorkerNodes();
+  }
 }
 
 // --- エンジン自動停止の設定 (クラスタ: 管理者 / ボランティア端末: 所有者) ---
@@ -4817,6 +4911,7 @@ async function triggerSaveIdlePolicy(nodeKey, triggerEl) {
     policy = "minutes";
   }
 
+  if (document.activeElement === sel || document.activeElement === custom) document.activeElement.blur(); // 一覧の自動更新を再開する
   await saveIdlePolicy(nodeKey, policy, mins, triggerEl);
 }
 window.triggerSaveIdlePolicy = triggerSaveIdlePolicy;
@@ -4862,7 +4957,7 @@ async function saveIdlePolicy(nodeKey, policy, minutes, originEl) {
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) throw new Error(data.message || `HTTP ${resp.status}`);
     window._nodeSettings = window._nodeSettings || {};
-    window._nodeSettings[nodeKey] = { idle_policy: policy, idle_minutes: mins || 15 };
+    window._nodeSettings[nodeKey] = Object.assign({}, window._nodeSettings[nodeKey] || {}, { idle_policy: policy, idle_minutes: mins || 15 });
     showToast("エンジン自動停止の設定を保存しました", "success");
     if (btn) {
       btn.innerHTML = `✅ 保存済`;

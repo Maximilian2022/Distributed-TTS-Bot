@@ -374,6 +374,9 @@ class LocalEngineResourceManager:
         if not self.is_docker_available or provider not in LOCAL_ENGINES:
             return False
 
+        if self._is_local_engine_turned_off(provider):
+            return await self._wake_other_workers(provider, wait_healthy, timeout)
+
         container_name = await self._resolve_container_name(provider)
         self._engine_last_used[provider] = time.time()
 
@@ -405,6 +408,10 @@ class LocalEngineResourceManager:
                             # 204 No Content: 起動成功、304 Not Modified: 既に起動中
                             if resp.status in (204, 304):
                                 logger.info(f"Container '{container_name}' started successfully.")
+                            elif resp.status == 404:
+                                # 自機にこのエンジンが無い (WebUI で止めた場合を含む)。起動を待たず、他の Worker を起こす
+                                self._starting_engines.discard(provider)
+                                return await self._wake_other_workers(provider, wait_healthy, timeout)
                             else:
                                 err = await resp.text()
                                 logger.warning(f"Docker start returned HTTP {resp.status}: {err}")
@@ -425,6 +432,18 @@ class LocalEngineResourceManager:
 
         # 同期的にヘルスチェックを待機
         return await self.wait_until_ready(provider, timeout=timeout)
+
+    def _is_local_engine_turned_off(self, provider: str) -> bool:
+        """Master 自身のエンジン (Worker Agent を使わない構成) が WebUI の設定で止められているか"""
+        pool = getattr(self.tts_manager, f"{provider}_pool", None) if self.tts_manager else None
+        return any(not n.enabled and not n.is_external for n in getattr(pool, "nodes", None) or [])
+
+    async def _wake_other_workers(self, provider: str, wait_healthy: bool, timeout: float) -> bool:
+        """自機でエンジンを動かせないときに、使える Worker を起動する。候補が無ければ待たずに False"""
+        pool = getattr(self.tts_manager, f"{provider}_pool", None) if self.tts_manager else None
+        if not hasattr(pool, "wake_up_nodes"):
+            return False
+        return await pool.wake_up_nodes(wait_healthy=wait_healthy, timeout=timeout)
 
     async def _poll_until_ready(self, provider: str, timeout: float = 35.0) -> bool:
         """バックグラウンドでヘルスチェックを行い、成功したら starting セットから除外"""

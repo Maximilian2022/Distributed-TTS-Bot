@@ -10,7 +10,7 @@ import time
 import logging
 import uuid
 from dataclasses import asdict
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, Optional, List, Set
 from aiohttp import web
 
 from src.config import TTSNodeConfig
@@ -52,6 +52,7 @@ class WSWorkerNode(TTSNode):
         self.is_ws: bool = True
         self.ws: web.WebSocketResponse = ws
         self.supported_engines: List[str] = [e.lower() for e in supported_engines]
+        self.turned_off_engines: Set[str] = set()  # WebUI の設定で使わないエンジン (該当のプールには入れない)
         self.exclusive_guild_id: Optional[str] = str(exclusive_guild_id).strip() if exclusive_guild_id else None
         self.supported_models: Dict[str, List[str]] = {
             str(k).lower(): [str(m).lower().strip() for m in v]

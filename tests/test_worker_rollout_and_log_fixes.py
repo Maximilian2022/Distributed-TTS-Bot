@@ -236,6 +236,7 @@ class TestWorkerHeartbeatNoneTransport(unittest.IsolatedAsyncioTestCase):
         ws._filter_models_for_worker_push = MagicMock(return_value=[])
         ws._get_master_lan_url = MagicMock(return_value="http://192.168.11.245:8080")
         ws._idle_policy_payload = AsyncMock(return_value=None)
+        ws._engine_states_payload = AsyncMock(return_value=None)
         ws.PIGGYBACK_MIN_AGENT_VERSION = "3.12.0"
         ws.PIGGYBACK_UPDATE_TIMEOUT = 900.0
         ws._piggyback_cooldown_until = {}
