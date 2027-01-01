@@ -4016,7 +4016,7 @@ class WebServer(CustomVoiceApiMixin, SoundEffectApiMixin):
             next_action = "候補が揃いました。試聴して「マイボイスを有効化」を押すと利用できます。"
         elif status == "active":
             stage, stage_index = "active", 4
-            if engine_count > 0:
+            if engine_ok:
                 lamp, lamp_text = "green", "利用可能（継続収集中）" if auto_collect else "利用可能"
                 if auto_collect:
                     next_action = "運用中も高品質な発話を裏で継続収集し、自動結合候補を保持します。試聴してワンクリックで入れ替えできます。"

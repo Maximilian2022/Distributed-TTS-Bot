@@ -292,6 +292,26 @@ class TestPhase4aProgressAndU4B(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(set(ev.keys()).issubset(allowed_event_keys), f"Unexpected keys: {ev.keys()}")
         self.assertNotIn("999999", resp.text)
 
+    async def test_active_profile_shows_engine_state(self):
+        """有効なマイボイスの画面: 自動停止中のエンジンは使える扱い、動かせるエンジンがなければ赤で知らせる"""
+        import json
+        uid = 80004
+        await self.db.upsert_voice_clone_consent(uid, "2026-12-v1", self.crypto.wrap_dek(self.crypto.generate_user_dek(), uid))
+        profile = {**await self.db.get_voice_clone_profile(uid), "status": "active"}
+        ws = object.__new__(WebServer)
+        ws.config, ws.db = self.config, self.db
+        ws._require_auth = lambda _req: {"user_id": str(uid)}
+        ws._get_vc_crypto = lambda: self.crypto
+        ws._iter_vc_cogs = lambda: []
+        client = VoiceCloneClient(self.config)
+        ws.tts_manager = SimpleNamespace(voice_clone_client=client)
+        cases = (({"running": True}, "green"), ({"running": False, "sleeping": True}, "green"), ({"running": False}, "red"))
+        for state, lamp in cases:
+            client.pool.sync_lan_engine("gpu1", "http://gpu1:50041", "s", **state)
+            with patch.object(self.db, "get_voice_clone_profile", AsyncMock(return_value=profile)):
+                resp = await ws.api_get_my_voice_clone_progress(MagicMock(spec=web.Request))
+            self.assertEqual(json.loads(resp.text)["lamp"], lamp, state)
+
 
 if __name__ == "__main__":
     unittest.main()
