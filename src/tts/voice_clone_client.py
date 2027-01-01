@@ -8,6 +8,7 @@
 - 応答が普段より大幅に遅いときは、次の LAN エンジンにも同じ文を送り、先に完成した音声を使う。
 - 定期連絡が途絶えた Worker は候補から外す。HTTP 429 は即座に次エンジンへ切替、5xx / 接続障害は指数バックオフで隔離。
 - 使われそうな声は、`prewarm_reference` で各 Irodori エンジンへ先に読み込ませる。
+- VC が無人の間は Worker Agent がコンテナを止める。声を使う人が入室したときと、合成を頼まれたときに起動する。
 - 参照音声はメモリ復号して都度送信し、推論前後で `epoch` / `share_epoch` を厳密検証する。
 """
 
@@ -25,6 +26,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from urllib.parse import urlparse
 
 import aiohttp
 
@@ -38,6 +40,7 @@ from src.utils.text_cleaner import get_sudachi_tokenizer
 from src.utils.voice_clone_composite import append_laugh_clips
 from src.utils.voice_clone_crypto import VoiceCloneCrypto
 from src.utils.voice_clone_storage import load_encrypted_audio_blob
+from src.utils.worker_auth import agent_auth_headers
 
 logger = logging.getLogger(__name__)
 
@@ -90,6 +93,10 @@ _HEDGE_MIN_SEC = 1.0
 _HEDGE_COLD_MIN_SEC = 3.0  # 初めて使う声は、エンジン側の読み込みに時間がかかる
 _HEDGE_MAX_SEC = 10.0
 _HEDGE_FACTOR = 3.0
+_AGENT_PORT = 50030
+_WAKE_READY_TIMEOUT_SEC = 300.0  # コンテナの起動から準備完了まで。CPU では 2 分ほどかかる
+_WAKE_POLL_SEC = 2.0
+_WAKE_RETRY_SEC = 120.0  # 起動できなかったエンジンを、次に試すまでの間隔
 _MAX_WARM_REFS = 32  # エンジン側の参照音声キャッシュと同じ件数
 _PREWARM_TEXTS = ("はい", "今日の夜、何時から始める？")
 
@@ -217,6 +224,13 @@ def has_laugh_tag(prepared_text: str) -> bool:
     return plan is not None and plan.tag in prepared_text
 
 
+VOICE_CLONE_STARTING_MESSAGE = "声を合成するエンジンを起動しています。1〜2 分ほどたってから、もう一度お試しください。"
+
+
+class VoiceCloneStartingError(RuntimeError):
+    """自動停止していたエンジンを起動している途中で、まだ合成できない。"""
+
+
 @dataclass
 class VoiceCloneEngine:
     """分散プール内の単一ボイスクローン推論エンジン定義。"""
@@ -228,6 +242,9 @@ class VoiceCloneEngine:
     label: str = ""
     healthy: bool = True
     running: bool = True
+    sleeping: bool = False  # VC が無人のため、Worker Agent がコンテナを止めている
+    wake_retry_at: float = 0.0
+    ready_at: float = 0.0  # この Master が準備完了を確認した時刻
     active: int = 0
     waiting: int = 0
     pending: int = 0  # この Master が割り当て済みで、まだ終わっていない件数 (順番待ちを含む)
@@ -316,6 +333,8 @@ class VoiceCloneEngine:
             "label": self.label or self.node_id,
             "healthy": self.healthy,
             "running": self.running,
+            "sleeping": self.sleeping,
+            "starting": self.running and not self.healthy,
             "active": self.active + min(1, self.pending),
             "waiting": self.waiting + max(0, self.pending - 1),
             "ewma_ms": round(self.ewma_ms, 1),
@@ -345,6 +364,7 @@ class VoiceCloneEnginePool:
         secret: str,
         running: bool,
         healthy: bool = True,
+        sleeping: bool = False,
         compute_mode: str = "gpu",
         active: int = 0,
         waiting: int = 0,
@@ -377,7 +397,9 @@ class VoiceCloneEnginePool:
         if not running:
             eng._warm_refs.clear()
         eng.running = bool(running)
-        eng.healthy = bool(healthy)
+        eng.sleeping = bool(sleeping) and not eng.running
+        # 準備完了を確認した直後は、それより前に作られた定期連絡が届くことがある
+        eng.healthy = bool(healthy) or (eng.running and time.monotonic() - eng.ready_at < 30.0 and eng.ready_at > 0)
         eng.active = max(0, int(active or 0))
         eng.waiting = max(0, int(waiting or 0))
         eng.last_heartbeat = time.time()
@@ -456,7 +478,10 @@ class VoiceCloneEnginePool:
         now = time.monotonic()
         if not pool_enabled:
             manual = self._engines.get(_MANUAL_NODE_ID)
-            return [manual] if (manual and manual.url and manual.secret) else []
+            if not (manual and manual.url and manual.secret):
+                return []
+            twin = self.worker_engine_at(manual.url)
+            return [] if twin and not (twin.running and twin.healthy) else [manual]
 
         manual_redundant = self.is_manual_redundant()
         lan_gpus = [
@@ -479,6 +504,29 @@ class VoiceCloneEnginePool:
             candidates.extend(cpus)
         return candidates
 
+    def worker_engine_at(self, url: str) -> Optional[VoiceCloneEngine]:
+        """同じ接続先の、Worker から自動登録されたエンジン。"""
+        return next((e for e in self._engines.values() if e.url == url and e.last_heartbeat > 0
+                     and e.node_id != _MANUAL_NODE_ID and not e.is_stale()), None)
+
+    def engines_to_wake(self, allow_cpu: bool, manual_url: str = "") -> List[VoiceCloneEngine]:
+        """
+        合成に必要だが、止まっているか準備中のエンジン。GPU を優先し、CPU は使える GPU が無いときだけ起動する。
+        manual_url: 接続先を 1 台に固定しているときの URL
+        """
+        now = time.monotonic()
+        waiting = [
+            e for e in self._engines.values()
+            if e.kind != "modal" and e.node_id != _MANUAL_NODE_ID and e.secret and not e.is_stale()
+            and (e.sleeping or (e.running and not e.healthy)) and now >= e.wake_retry_at
+        ]
+        if manual_url:
+            return [e for e in waiting if e.url == manual_url]
+        gpus = [e for e in waiting if e.kind == "lan_gpu"]
+        if gpus or not allow_cpu or any(e.kind == "lan_gpu" and e.is_selectable(now) for e in self._engines.values()):
+            return gpus
+        return [e for e in waiting if e.kind == "lan_cpu"]
+
     def get_status(self) -> List[Dict[str, Any]]:
         return [e.to_status_dict() for e in sorted(self._engines.values(), key=lambda x: (x.kind, x.node_id))]
 
@@ -495,6 +543,7 @@ class VoiceCloneClient:
         self.last_worker_label: str = "VoiceClone"
         self._engine_models: Dict[str, Tuple[float, str]] = {}
         self._prewarming: Set[Tuple[str, str]] = set()
+        self._waking: Dict[str, "asyncio.Task[bool]"] = {}
         self._sync_manual_default()
 
     def _sync_manual_default(self) -> None:
@@ -563,7 +612,16 @@ class VoiceCloneClient:
 
     def running_engine_count(self) -> int:
         """稼働中のエンジンの台数。停止中のものと、連絡が途絶えたものは数えない。"""
-        return sum(1 for e in self.get_pool_status() if e["running"] and not e["stale"])
+        return sum(1 for e in self.get_pool_status() if e["running"] and not e["starting"] and not e["stale"])
+
+    def engine_summary(self) -> Tuple[bool, str]:
+        """(使える状態か, 画面に出す説明)。自動停止中のものは、使うときに起動するため使える状態に含める。"""
+        status = [e for e in self.get_pool_status() if not e["stale"]]
+        starting = sum(1 for e in status if e["starting"] or e["node_id"] in self._waking)
+        sleeping = sum(1 for e in status if e["sleeping"] and e["node_id"] not in self._waking)
+        parts = [f"{label} {n} 台" for label, n in (
+            ("稼働中", self.running_engine_count()), ("起動中", starting), ("待機中", sleeping)) if n]
+        return bool(parts), "・".join(parts) or "稼働中のエンジンなし"
 
     def is_manual_url_unused(self) -> bool:
         """URL 欄に値があっても、自動登録された Worker と同じため使われていないか。"""
@@ -604,6 +662,8 @@ class VoiceCloneClient:
             return False
         cached = self._engine_models.get(eng.url)
         now = time.monotonic()
+        if eng.sleeping or not eng.healthy:
+            return cached[1] == "irodori" if cached else "irodori" in eng.image_tag
         if cached is None or now - cached[0] > _ENGINE_MODEL_TTL_SEC:
             try:
                 async with self._get_session().get(
@@ -618,11 +678,12 @@ class VoiceCloneClient:
         return cached[1] == "irodori"
 
     async def has_irodori_engine(self) -> bool:
-        """テンション設定が効くエンジン (Irodori) が、いま使える LAN エンジンの中にあるか。"""
+        """テンション設定が効くエンジン (Irodori) が、使える LAN エンジンの中にあるか。"""
         self._sync_manual_default()
-        engines = self.pool.pick_candidates(
-            norm_text_len=1, pool_enabled=bool(getattr(self.config, "voice_clone_pool_enabled", True))
-        )
+        pool_enabled = bool(getattr(self.config, "voice_clone_pool_enabled", True))
+        engines = self.pool.pick_candidates(norm_text_len=1, pool_enabled=pool_enabled)
+        # 自動停止中でも、使うときに起動するエンジンは含める
+        engines += self.pool.engines_to_wake(allow_cpu=False, manual_url="" if pool_enabled else self.engine_url)
         return any(await asyncio.gather(*(self._is_irodori(e) for e in engines)))
 
     async def _load_laugh_reference(
@@ -698,9 +759,6 @@ class VoiceCloneClient:
             allow_cpu=allow_cpu,
             pool_enabled=pool_enabled,
         )
-        if not candidates:
-            raise RuntimeError("No available voice clone engine in pool")
-
         dek = crypto.unwrap_dek(str(profile["wrapped_dek"]), effective_owner)
         ref_wav = await asyncio.to_thread(
             load_encrypted_audio_blob,
@@ -721,6 +779,11 @@ class VoiceCloneClient:
             "exaggeration": 0.5,
             "cfg_weight": 0.5,
         }
+        if not candidates:
+            self._schedule_prewarm(payload["reference_wav_b64"], pool_enabled=pool_enabled, allow_cpu=allow_cpu)
+            if self.is_starting():
+                raise VoiceCloneStartingError("Voice clone engine is starting")
+            raise RuntimeError("No available voice clone engine in pool")
 
         laugh_ref: Optional[bytes] = None
         if has_laugh_tag(payload["raw_text"]):
@@ -733,7 +796,13 @@ class VoiceCloneClient:
             # 笑い声を加えた参照音声は Irodori だけに使う (Chatterbox では声質が崩れるため)
             return laugh_payload if laugh_ref and await self._is_irodori(eng) else payload
 
-        wav_bytes, eng, _wm_tag = await self._synthesize_on_best(candidates, _payload_for)
+        try:
+            wav_bytes, eng, _wm_tag = await self._synthesize_on_best(candidates, _payload_for)
+        except RuntimeError as e:
+            # 定期連絡が届く前に自動停止していた場合は、ここで停止に気づく
+            if self._wake_engines(allow_cpu, pool_enabled) and not self.running_engine_count():
+                raise VoiceCloneStartingError("Voice clone engine is starting") from e
+            raise
         self.last_worker_label = eng.label
         own = CURRENT_CLONE_ENGINE.get()
         if own is not None:
@@ -835,6 +904,10 @@ class VoiceCloneClient:
                 elapsed_ms = (time.monotonic() - t0) * 1000.0
         except Exception as err:
             eng.record_failure(is_rate_limited=isinstance(err, _EngineBusyError))
+            if isinstance(err, aiohttp.ClientConnectorError) and eng.last_heartbeat > 0 and not is_modal:
+                worker = eng if eng.node_id != _MANUAL_NODE_ID else self.pool.worker_engine_at(eng.url)
+                if worker is not None:
+                    worker.running, worker.sleeping = False, True
             raise
         finally:
             eng.pending = max(0, eng.pending - 1)
@@ -873,8 +946,69 @@ class VoiceCloneClient:
             allow_cpu=bool(getattr(self.config, "voice_clone_cpu_fallback_enabled", True)),
         )
 
+    def _wake_engines(self, allow_cpu: bool, pool_enabled: bool) -> List[Tuple[VoiceCloneEngine, "asyncio.Task[bool]"]]:
+        """止まっている、または準備中のエンジンを起動し、準備完了を待つタスクを返す。"""
+        out = []
+        for eng in self.pool.engines_to_wake(allow_cpu, manual_url="" if pool_enabled else self.engine_url):
+            out.append((eng, self._wake_task(eng)))
+        return out
+
+    def _wake_task(self, eng: VoiceCloneEngine) -> "asyncio.Task[bool]":
+        """起動を待つタスク。すでに起動中なら同じものを返す。"""
+        if eng.node_id not in self._waking:
+            self._waking[eng.node_id] = safe_create_task(self._wake_engine(eng), name=f"vc_wake_{eng.node_id}")
+        return self._waking[eng.node_id]
+
+    def is_starting(self) -> bool:
+        """自動停止していたエンジンを起動している途中か。"""
+        return bool(self._waking)
+
+    async def _wake_engine(self, eng: VoiceCloneEngine) -> bool:
+        """Worker Agent にコンテナの起動を依頼し、モデルの読み込みが終わるまで待つ。"""
+        t0 = time.monotonic()
+        try:
+            session = self._get_session()
+            host = urlparse(eng.url).hostname
+            async with session.post(
+                f"http://{host}:{_AGENT_PORT}/voice_clone/start", json={}, headers=agent_auth_headers(),
+                timeout=aiohttp.ClientTimeout(total=75.0, connect=5.0), allow_redirects=False,
+            ) as resp:
+                body = await resp.json(content_type=None)
+            if not (isinstance(body, dict) and body.get("success")):
+                raise RuntimeError(str((body or {}).get("error") or f"HTTP {resp.status}"))
+            logger.info(f"[VoiceClonePool] Starting voice clone engine on {eng.node_id}...")
+            while time.monotonic() - t0 < _WAKE_READY_TIMEOUT_SEC:
+                try:
+                    async with session.get(
+                        f"{eng.url}/health", timeout=aiohttp.ClientTimeout(total=3.0), allow_redirects=False
+                    ) as resp:
+                        health = await resp.json()
+                    if health.get("load_error"):
+                        raise RuntimeError(f"model load failed: {health['load_error']}")
+                    if health.get("warmed_up", True):
+                        eng.running, eng.healthy, eng.sleeping = True, True, False
+                        eng.ready_at = time.monotonic()
+                        eng.fail_count, eng.backoff_until = 0, 0.0
+                        logger.info(f"[VoiceClonePool] {eng.node_id} is ready ({time.monotonic() - t0:.0f}s).")
+                        return True
+                except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+                    pass  # まだ応答できない
+                await asyncio.sleep(_WAKE_POLL_SEC)
+            raise RuntimeError(f"not ready within {_WAKE_READY_TIMEOUT_SEC:.0f}s")
+        except Exception as e:
+            eng.wake_retry_at = time.monotonic() + _WAKE_RETRY_SEC
+            logger.warning(f"[VoiceClonePool] Could not start voice clone engine on {eng.node_id}: {type(e).__name__}: {e}")
+            return False
+        finally:
+            self._waking.pop(eng.node_id, None)
+
     def _schedule_prewarm(self, ref_b64: str, pool_enabled: bool, allow_cpu: bool) -> None:
         ref_key = _ref_key(ref_b64)
+        for eng, wake in self._wake_engines(allow_cpu, pool_enabled):
+            key = (eng.node_id, ref_key)
+            if key not in self._prewarming:
+                self._prewarming.add(key)
+                safe_create_task(self._prewarm_engine(eng, ref_b64, key, wake), name=f"vc_prewarm_{eng.node_id}")
         for eng in self.pool.pick_candidates(norm_text_len=1, allow_cpu=allow_cpu, pool_enabled=pool_enabled):
             key = (eng.node_id, ref_key)
             if eng.has_warm_ref(ref_key) or key in self._prewarming:
@@ -882,15 +1016,24 @@ class VoiceCloneClient:
             self._prewarming.add(key)
             safe_create_task(self._prewarm_engine(eng, ref_b64, key), name=f"vc_prewarm_{eng.node_id}")
 
-    async def _prewarm_engine(self, eng: VoiceCloneEngine, ref_b64: str, key: Tuple[str, str]) -> None:
+    async def _prewarm_engine(
+        self, eng: VoiceCloneEngine, ref_b64: str, key: Tuple[str, str], wake: Optional["asyncio.Task[bool]"] = None
+    ) -> None:
         """短い文を 2 回合成する。1 回目で声を読み込み、2 回目で普段の速さを測る。音声は捨てる。"""
         try:
+            if wake is not None and not await asyncio.shield(wake):
+                return
             if not await self._is_irodori(eng):
                 return
             for text in _PREWARM_TEXTS:
-                await self._request_engine(eng, {
-                    "text": text, "raw_text": text, "reference_wav_b64": ref_b64, "language_id": "ja", "speed": 1.0,
-                })
+                body = {"text": text, "raw_text": text, "reference_wav_b64": ref_b64, "language_id": "ja", "speed": 1.0}
+                try:
+                    await self._request_engine(eng, body)
+                except aiohttp.ClientConnectorError:
+                    # 定期連絡が届く前に自動停止していた場合は、起動してからやり直す
+                    if not eng.sleeping or not await asyncio.shield(self._wake_task(eng)):
+                        raise
+                    await self._request_engine(eng, body)
             logger.info(f"[VoiceClonePool] Voice preloaded on {eng.node_id} ({eng.ewma_ms:.0f}ms).")
         except Exception as e:
             logger.info(f"[VoiceClonePool] Voice preload failed on {eng.node_id}: {e}")

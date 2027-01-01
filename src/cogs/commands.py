@@ -2073,10 +2073,10 @@ class CommandsCog(commands.Cog):
         cur_spk = (u_set or {}).get("speaker_id", "-")
         tts_mgr = getattr(self.bot, "tts_manager", None) or getattr(self.vc_handler, "tts_manager", None)
         vc_client = getattr(tts_mgr, "voice_clone_client", None)
-        engine_count = vc_client.running_engine_count() if vc_client is not None else 0
+        engine_text = vc_client.engine_summary()[1] if vc_client is not None else "稼働中のエンジンなし"
         await interaction.response.send_message(
             "🎙️ **マイボイスクローン ステータス**\n"
-            f"• サーバー暗号鍵: `{'有効' if crypto_on else '無効'}` / 推論エンジン: `{f'稼働中 {engine_count} 台' if engine_count else '稼働中のものなし'}`\n"
+            f"• サーバー暗号鍵: `{'有効' if crypto_on else '無効'}` / 推論エンジン: `{engine_text}`\n"
             f"• 状態: `{status_val}` (epoch `{prof.get('epoch')}`) / 収集タップ: `{'稼働中' if listening else '待機中'}`\n"
             f"• 同意バージョン: `{prof.get('consent_version') or '-'}` / VC自動収集: `{'ON' if prof.get('auto_collect_enabled') else 'OFF'}`\n"
             f"• 候補: `{len(samples)}/{PROMOTION_MIN_SAMPLES}` 件 / 合計: `{total_dur:.1f}/{PROMOTION_MIN_TOTAL_SEC:.1f}` 秒 / 最良品質: `{best_q:.2f}/{PROMOTION_MIN_BEST_QUALITY:.2f}`\n"

@@ -266,7 +266,7 @@ AUTO_UPDATE_CHECK_INTERVAL = int(os.getenv("AUTO_UPDATE_CHECK_INTERVAL", "60"))
 try:
     from src.version import AGENT_VERSION
 except ImportError:
-    AGENT_VERSION = "3.15.24"
+    AGENT_VERSION = "3.15.25"
 
 VOICE_CLONE_CONTAINER_NAME = "ttsworker-voice-clone"
 VOICE_CLONE_PORT = 50041
@@ -2311,6 +2311,27 @@ def get_container_started_at(container_name: str) -> str:
     return out.strip()
 
 
+def inspect_voice_clone_container() -> Dict[str, Any]:
+    """ボイスクローンのコンテナの有無・稼働・起動時刻・イメージ名 (定期連絡と自動停止で使う)"""
+    data: Dict[str, Any] = {}
+    if docker_api.is_available():
+        data = docker_api.inspect_container(VOICE_CLONE_CONTAINER_NAME) or {}
+    else:
+        code, out = run_docker_cmd("inspect", VOICE_CLONE_CONTAINER_NAME)
+        if code == 0:
+            try:
+                data = json.loads(out)[0]
+            except (ValueError, IndexError, KeyError):
+                data = {}
+    state = data.get("State") or {}
+    return {
+        "exists": bool(data),
+        "running": bool(state.get("Running")),
+        "started_at": str(state.get("StartedAt") or ""),
+        "image": str((data.get("Config") or {}).get("Image") or ""),
+    }
+
+
 def get_container_status(container_name: str) -> str:
     """コンテナのState.Status (running, restarting, exited, not_found等) を取得"""
     if docker_api.is_available():
@@ -2335,6 +2356,10 @@ class WorkerAgent:
         self.registered_to_master: bool = False
         self.specs = detect_hardware_specs()
         self.last_used_time: Dict[str, float] = {k: 0.0 for k in ENGINES}
+        self._vc_last_used: float = time.time()  # ボイスクローンの自動停止の起点 (VC に人がいた時刻・起動した時刻)
+        self._vc_seen_start: str = ""            # 直近に確認したボイスクローンのコンテナの起動時刻
+        self._vc_seen_at: float = 0.0
+        self._vc_ready_start: str = ""           # 準備完了を確認した起動時刻 (起動ごとに 1 回だけ確認する)
         self.rsync_proc: Optional[subprocess.Popen] = None
         self._session: Optional[aiohttp.ClientSession] = None
         self._update_lock = asyncio.Lock()
@@ -2851,6 +2876,7 @@ hosts allow = *
                 # VCに通話者がいる間は、各エンジンの最終使用時刻を更新して常駐・0ms即答を維持 (課題A-2)
                 for eng in ENGINES:
                     self.last_used_time[eng] = now
+                self._vc_last_used = now
                 continue
 
             # Master から配信された設定を優先 (「停止しない」/ 待機時間)。未配信なら環境変数 IDLE_TIMEOUT_SECONDS
@@ -2866,6 +2892,100 @@ hosts allow = *
                     if last > 0 and (now - last) >= idle_timeout:
                         logger.info(f"⏰ [Auto Sleep] '{eng}' はVC完全無人かつ{idle_timeout // 60}分間未使用のため自動停止します。")
                         await self.stop_engine_async(eng)
+
+            try:
+                await self._auto_sleep_voice_clone(idle_timeout)
+            except Exception as e:
+                logger.warning(f"⚠️ [Auto Sleep] ボイスクローンの自動停止を確認できませんでした: {e}")
+
+    # --- ボイスクローンのエンジンの自動停止と起動 (コンテナは残す。削除は WebUI の「停止」だけが行う) ---
+
+    VC_READY_ASSUME_SECONDS = 600
+
+    def _note_vc_start(self, info: Dict[str, Any]) -> bool:
+        """コンテナの起動を記録する。前回の確認から新しく起動していれば True"""
+        if info["started_at"] == self._vc_seen_start:
+            return False
+        self._vc_seen_start = info["started_at"]
+        self._vc_seen_at = time.time()
+        return True
+
+    async def _voice_clone_health(self) -> Optional[Dict[str, Any]]:
+        try:
+            status, body = await engine_request(
+                await self.get_session(), "GET", VOICE_CLONE_PORT, "/health",
+                timeout=aiohttp.ClientTimeout(total=1.5, connect=0.8),
+            )
+            data = json.loads(body.decode("utf-8", errors="replace")) if status == 200 and body else None
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
+
+    async def _is_voice_clone_ready(self, info: Dict[str, Any]) -> bool:
+        """モデルの読み込みとウォームアップが終わり、合成を受け付けられるか"""
+        if not info["running"]:
+            return False
+        self._note_vc_start(info)
+        if info["started_at"] and info["started_at"] == self._vc_ready_start:
+            return True
+        health = await self._voice_clone_health()
+        # 準備状況を返さないエンジン (Chatterbox) は、応答があれば使える。
+        # いつまでも確認できないときは、使えるものとして扱い、合成の成否に任せる
+        ready = bool(health and health.get("warmed_up", True)) or time.time() - self._vc_seen_at > self.VC_READY_ASSUME_SECONDS
+        if ready:
+            self._vc_ready_start = info["started_at"]
+        return ready
+
+    async def _voice_clone_heartbeat(self) -> Dict[str, Any]:
+        info = await asyncio.to_thread(inspect_voice_clone_container)
+        return {
+            "running": info["running"],
+            "healthy": await self._is_voice_clone_ready(info),
+            "sleeping": info["exists"] and not info["running"] and not self._vc_deploy_lock.locked(),
+            "port": VOICE_CLONE_PORT,
+            "deploy_state": self._vc_deploy_state.get("state", "idle"),
+            "compute_mode": self._vc_deploy_state.get("compute_mode", "gpu"),
+            "image_tag": self._vc_deploy_state.get("image_ref") or info["image"],
+            "image_digest": self._vc_deploy_state.get("image_digest", ""),
+        }
+
+    async def _auto_sleep_voice_clone(self, idle_timeout: int) -> None:
+        """VC が無人のまま idle_timeout 秒たったら、コンテナを止めてメモリと VRAM を空ける"""
+        if self._vc_deploy_lock.locked():
+            return
+        info = await asyncio.to_thread(inspect_voice_clone_container)
+        if not info["running"]:
+            return
+        if self._note_vc_start(info):
+            self._vc_last_used = max(self._vc_last_used, time.time())
+        if time.time() - self._vc_last_used < idle_timeout:
+            return
+        health = await self._voice_clone_health()
+        if health and (health.get("active") or health.get("waiting")):
+            return  # 試聴などの合成中
+        async with self._engine_stop_lock("voice_clone"):
+            if time.time() - self._vc_last_used < idle_timeout or self._vc_deploy_lock.locked():
+                return  # 確認している間に使われ始めた
+            logger.info(f"⏰ [Auto Sleep] ボイスクローンのエンジンは、VC が無人のまま {idle_timeout // 60} 分たったため停止します。")
+            code, out = await asyncio.to_thread(run_docker_cmd, "stop", "-t", "10", VOICE_CLONE_CONTAINER_NAME)
+            if code != 0:
+                logger.warning(f"⚠️ [Auto Sleep] ボイスクローンのエンジンを停止できませんでした: {out}")
+
+    async def wake_voice_clone_engine(self) -> Dict[str, Any]:
+        """自動停止したエンジンを起動する。準備完了は待たない (1〜2 分かかるため、Master が確認する)"""
+        self._vc_last_used = time.time()
+        async with self._engine_stop_lock("voice_clone"):
+            info = await asyncio.to_thread(inspect_voice_clone_container)
+            if not info["exists"]:
+                return {"success": False, "error": "ボイスクローンのエンジンがデプロイされていません。"}
+            if info["running"]:
+                return {"success": True, "already_running": True}
+            logger.info("⚡ [Engine Start] ボイスクローンのエンジンを起動します。")
+            code, out = await asyncio.to_thread(run_docker_cmd, "start", VOICE_CLONE_CONTAINER_NAME)
+            if code != 0:
+                logger.warning(f"⚠️ [Engine Start] ボイスクローンのエンジンを起動できませんでした: {out}")
+                return {"success": False, "error": str(out)[:200]}
+            return {"success": True}
 
 
     async def fix_coeiroink_mount(self) -> Dict[str, Any]:
@@ -3466,14 +3586,7 @@ hosts allow = *
                     }
                     for eng, meta in ENGINES.items()
                 },
-                "voice_clone": {
-                    "running": is_container_running(VOICE_CLONE_CONTAINER_NAME),
-                    "port": VOICE_CLONE_PORT,
-                    "deploy_state": self._vc_deploy_state.get("state", "idle"),
-                    "compute_mode": self._vc_deploy_state.get("compute_mode", "gpu"),
-                    "image_tag": self._vc_deploy_state.get("image_ref", ""),
-                    "image_digest": self._vc_deploy_state.get("image_digest", ""),
-                },
+                "voice_clone": await self._voice_clone_heartbeat(),
                 "hayamimi": {
                     "running": is_container_running(HAYAMIMI_CONTAINER_NAME),
                     "port": HAYAMIMI_PORT,
@@ -4091,6 +4204,11 @@ hosts allow = *
     async def get_voice_clone_status(self, include_logs: bool = False) -> Dict[str, Any]:
         """独立コンテナ `ttsworker-voice-clone` の稼働状態・ヘルス・直近ログを取得 (シークレット非出力)。"""
         running = await asyncio.to_thread(is_container_running, VOICE_CLONE_CONTAINER_NAME)
+        sleeping = (
+            not running
+            and not self._vc_deploy_lock.locked()
+            and await asyncio.to_thread(is_container_existing, VOICE_CLONE_CONTAINER_NAME)
+        )
         health: Dict[str, Any] = {"available": False, "status": "stopped" if not running else "starting"}
         if running:
             try:
@@ -4144,6 +4262,7 @@ hosts allow = *
             "node_id": self.node_id,
             "agent_version": AGENT_VERSION,
             "running": running,
+            "sleeping": sleeping,
             "port": VOICE_CLONE_PORT,
             "container_name": VOICE_CLONE_CONTAINER_NAME,
             "health": health,
@@ -5547,6 +5666,13 @@ async def handle_voice_clone_deploy(request: web.Request) -> web.Response:
     }, status=202)
 
 
+async def handle_voice_clone_start(request: web.Request) -> web.Response:
+    agent: WorkerAgent = request.app[AGENT_APP_KEY]
+    if agent._vc_deploy_lock.locked():
+        return web.json_response({"success": False, "error": "デプロイ処理中のため起動できません。"}, status=409)
+    return web.json_response(await agent.wake_voice_clone_engine())
+
+
 async def handle_voice_clone_stop(request: web.Request) -> web.Response:
     agent: WorkerAgent = request.app[AGENT_APP_KEY]
     if agent._vc_deploy_lock.locked():
@@ -6026,6 +6152,7 @@ async def main():
     app.router.add_get("/models/download/{model_name}", handle_model_download)
     app.router.add_get("/voice_clone/status", handle_voice_clone_status)
     app.router.add_post("/voice_clone/deploy", handle_voice_clone_deploy)
+    app.router.add_post("/voice_clone/start", handle_voice_clone_start)
     app.router.add_post("/voice_clone/stop", handle_voice_clone_stop)
     app.router.add_get("/hayamimi/status", handle_hayamimi_status)
     app.router.add_post("/hayamimi/deploy", handle_hayamimi_deploy)

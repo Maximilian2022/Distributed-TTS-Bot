@@ -13084,10 +13084,12 @@ if (document.readyState === "loading") {
 
   function vcEngineState(p) {
     const h = p.health || {};
+    if (p.sleeping) return { text: "待機中（使うときに起動）", bg: "rgba(52,152,219,0.20)", color: "#5dade2" };
     if (!p.running) return { text: "停止中", bg: "rgba(149,165,166,0.22)", color: "#95a5a6" };
     if (p.budget_paused) return { text: "予算上限で停止中", bg: "rgba(241,196,15,0.18)", color: "#f1c40f" };
     if (p.kind === "modal") return { text: "使うときに起動", bg: "rgba(52,152,219,0.20)", color: "#5dade2" };
     if (p.stale) return { text: "Worker から連絡なし", bg: "rgba(231,76,60,0.2)", color: "#e74c3c" };
+    if (p.starting) return { text: "起動中", bg: "rgba(241,196,15,0.18)", color: "#f1c40f" };
     if (!h.available) return { text: "応答なし", bg: "rgba(231,76,60,0.2)", color: "#e74c3c" };
     if (p.in_backoff) return { text: "失敗のため休止中", bg: "rgba(241,196,15,0.18)", color: "#f1c40f" };
     if (h.model_loaded === false) return { text: "稼働中（モデル未読み込み）", bg: "rgba(241,196,15,0.18)", color: "#f1c40f" };
@@ -13880,7 +13882,7 @@ if (document.readyState === "loading") {
           } else if (w.has_gpu && ((vramGb > 0 && vramGb < 5.5) || gpuLower.includes("gtx 16"))) {
             title.appendChild(makeBadge("⚠️ VRAM/世代注意", "rgba(230,126,34,0.22)", "#e67e22"));
           }
-          title.appendChild(makeBadge(vc.running ? "稼働中" : (dep.state || "停止"), vc.running ? "rgba(0,255,204,0.18)" : "rgba(88,101,242,0.18)", vc.running ? "#00ffcc" : "#99aab5"));
+          title.appendChild(makeBadge(vc.running ? "稼働中" : (vc.sleeping ? "待機中" : (dep.state || "停止")), vc.running ? "rgba(0,255,204,0.18)" : "rgba(88,101,242,0.18)", vc.running ? "#00ffcc" : "#99aab5"));
 
           const meta = document.createElement("div");
           meta.style.fontSize = "11px";
@@ -13954,7 +13956,7 @@ if (document.readyState === "loading") {
               } else {
                 btns.appendChild(makeBadge("CPU実行 (40字以内)", "rgba(52,152,219,0.20)", "#5dade2"));
               }
-              const deployBtnLabel = vc.running
+              const deployBtnLabel = (vc.running || vc.sleeping)
                 ? "🔄 再デプロイ"
                 : (effComputeMode === "cpu" ? "🚀 CPUデプロイ" : "🚀 デプロイ");
               btns.appendChild(makeBtn(deployBtnLabel, "btn btn-primary btn-sm", async () => {
@@ -13990,7 +13992,7 @@ if (document.readyState === "loading") {
                 loadAdminVoiceCloneOverview();
               }));
             }
-            if (vc.running) {
+            if (vc.running || vc.sleeping) {
               btns.appendChild(makeBtn("🛑 停止", "btn btn-danger btn-sm", async () => {
                 const r = await fetch("/api/admin/voice_clone/stop", {
                   method: "POST",
@@ -14057,9 +14059,11 @@ if (document.readyState === "loading") {
     const pool = await loadAdminVoiceCloneOverview();
     if (!pool) return;
     // 停止中のものと、使うときだけ起動するクラウドは対象に含めない
-    const targets = pool.filter((p) => p.running && p.kind !== "modal");
+    const targets = pool.filter((p) => p.running && !p.starting && p.kind !== "modal");
     const ok = targets.filter((p) => p.health && p.health.available).length;
-    if (targets.length === 0) showToast("稼働中の推論エンジンがありません", "error");
+    if (targets.length === 0 && pool.some((p) => p.sleeping || p.starting)) {
+      showToast("推論エンジンは待機中または起動中です。声を使う人が VC に入ると起動します", "success");
+    } else if (targets.length === 0) showToast("稼働中の推論エンジンがありません", "error");
     else showToast("稼働中の " + targets.length + " 台のうち " + ok + " 台が応答しました", ok === targets.length ? "success" : "error");
   }
 

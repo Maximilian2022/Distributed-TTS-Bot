@@ -3401,6 +3401,7 @@ class VCHandlerCog(commands.Cog):
                         rm = getattr(getattr(self, "tts_manager", None), "resource_manager", None)
                         if rm and hasattr(rm, "prewarm_for_users"):
                             await rm.prewarm_for_users(g.id, [uid])
+                        await self._prewarm_voice_clones(g.id, [uid])
                     await self._cache_member_name_prefix(g, m_now)
                 except asyncio.CancelledError:
                     pass

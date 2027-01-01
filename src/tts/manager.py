@@ -44,7 +44,7 @@ from .coeiroink_tts import CoeiroinkTTSClient, build_coeiroink_warmup_payload
 from .edge_tts import EdgeTTSClient
 from .openjtalk_tts import OpenJTalkTTSClient
 from .laugh import CURRENT_LAUGH_PLAN
-from .voice_clone_client import CURRENT_CLONE_ENGINE, VoiceCloneClient
+from .voice_clone_client import CURRENT_CLONE_ENGINE, VoiceCloneClient, VoiceCloneStartingError
 from .node_pool import (
     TTSNodePool,
     background_synthesis,
@@ -1562,6 +1562,10 @@ class TTSManager:
                 except FileNotFoundError:
                     logger.info(f"[VoiceClone] Reference audio missing on this node for user {user_id}; falling back.")
                     _mark_prov_failed(CLONE_PROVIDER)
+                except VoiceCloneStartingError:
+                    # 故障ではないため、失敗の統計には入れない
+                    logger.info(f"[VoiceClone] Engine is starting; using default speaker for user {user_id} until ready.")
+                    failed_providers.append(CLONE_PROVIDER)
                 except Exception as vc_err:
                     logger.warning(f"[VoiceClone] Synthesis failed for user {user_id} ({vc_err}); falling back.")
                     _mark_prov_failed(CLONE_PROVIDER)

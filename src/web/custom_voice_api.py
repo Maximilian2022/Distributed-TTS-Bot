@@ -13,6 +13,7 @@ from aiohttp import web
 from src.tts.emotion import CURRENT_MOOD, TENSION_LABELS, normalize_tension, resolve_mood
 from src.tts.manager import get_audio_with_meta
 from src.tts.node_pool import background_synthesis
+from src.tts.voice_clone_client import VOICE_CLONE_STARTING_MESSAGE
 from src.utils import custom_voice as cv
 from src.utils import denoise
 from src.utils.voice_clone_crypto import CLONE_PROVIDER, make_clone_speaker_id
@@ -310,6 +311,8 @@ class CustomVoiceApiMixin:
                 path, meta = await get_audio_with_meta(
                     self.tts_manager, user_id=vid, speaker_id=make_clone_speaker_id(vid), pitch="0%", speed=1.0, text=PREVIEW_TEXT
                 )
+            if meta.get("is_fallback") and self._is_voice_clone_starting():
+                return _error(VOICE_CLONE_STARTING_MESSAGE, 503)
             return web.Response(
                 body=Path(path).read_bytes(),
                 content_type="audio/wav",

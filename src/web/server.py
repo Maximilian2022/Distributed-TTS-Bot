@@ -56,6 +56,7 @@ from src.database import (
     CLUSTER_WORKER_TOKEN_PREFIX, STANDBY_HA_TOKEN_PREFIX
 )
 from src.cache_manager import CacheManager
+from src.tts.voice_clone_client import VOICE_CLONE_STARTING_MESSAGE
 from src.tts.manager import TTSManager, get_audio_with_meta
 from src.tts.coeiroink_models import CoeiroinkModelManager
 from src.tts.mycoeiroink import MyCoeiroinkManager
@@ -3585,6 +3586,8 @@ class WebServer(CustomVoiceApiMixin, SoundEffectApiMixin):
                     speed=speed,
                     text=text
                 )
+            if preview_user_id and meta.get("is_fallback") and self._is_voice_clone_starting():
+                return web.json_response({"error": VOICE_CLONE_STARTING_MESSAGE, "starting": True}, status=503)
             with open(audio_path, "rb") as f:
                 content = f.read()
 
@@ -3602,6 +3605,11 @@ class WebServer(CustomVoiceApiMixin, SoundEffectApiMixin):
         finally:
             if mood_token is not None:
                 CURRENT_MOOD.reset(mood_token)
+
+    def _is_voice_clone_starting(self) -> bool:
+        """自動停止していたボイスクローンのエンジンを起動している途中か (試聴の案内に使う)"""
+        client = getattr(self.tts_manager, "voice_clone_client", None)
+        return client is not None and client.is_starting() is True
 
     async def api_get_voices(self, request: web.Request) -> web.Response:
         user = self._require_auth(request)
@@ -3914,13 +3922,8 @@ class WebServer(CustomVoiceApiMixin, SoundEffectApiMixin):
             "recent_events": [],
         }
         vc_client = getattr(getattr(self, "tts_manager", None), "voice_clone_client", None)
-        engine_count = vc_client.running_engine_count() if vc_client is not None else 0
-        engine_diag = {
-            "key": "engine",
-            "label": "推論エンジン",
-            "ok": engine_count > 0,
-            "detail": f"稼働中 {engine_count} 台" if engine_count > 0 else "稼働中のエンジンなし",
-        }
+        engine_ok, engine_detail = vc_client.engine_summary() if vc_client is not None else (False, "稼働中のエンジンなし")
+        engine_diag = {"key": "engine", "label": "推論エンジン", "ok": engine_ok, "detail": engine_detail}
 
         if uid <= 0 or not enabled:
             return web.json_response(
@@ -4884,7 +4887,7 @@ class WebServer(CustomVoiceApiMixin, SoundEffectApiMixin):
 
         async def _check_engine_health(eng: Dict[str, Any]) -> Dict[str, Any]:
             if not eng["running"]:
-                return {"available": False, "status": "stopped"}
+                return {"available": False, "status": "sleeping" if eng["sleeping"] else "stopped"}
             if eng["kind"] == "modal":
                 return {"available": None, "status": "on_demand"}  # 確認するだけでも起動して料金がかかるため、問い合わせない
             try:
@@ -8548,6 +8551,7 @@ class WebServer(CustomVoiceApiMixin, SoundEffectApiMixin):
                         secret=node_vc_sec,
                         running=bool(hb_vc.get("running", False)),
                         healthy=bool(hb_vc.get("healthy", hb_vc.get("running", False))),
+                        sleeping=bool(hb_vc.get("sleeping", False)),
                         compute_mode=vc_compute_mode,
                         active=int(hb_vc.get("active") or 0),
                         waiting=int(hb_vc.get("waiting") or 0),
