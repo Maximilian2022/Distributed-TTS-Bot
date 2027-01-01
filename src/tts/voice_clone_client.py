@@ -94,7 +94,7 @@ _HEDGE_COLD_MIN_SEC = 3.0  # 初めて使う声は、エンジン側の読み込
 _HEDGE_MAX_SEC = 10.0
 _HEDGE_FACTOR = 3.0
 _AGENT_PORT = 50030
-_WAKE_READY_TIMEOUT_SEC = 300.0  # コンテナの起動から準備完了まで。CPU では 2 分ほどかかる
+_WAKE_READY_TIMEOUT_SEC = 600.0  # コンテナの起動から準備完了まで。遅いマシンでは 4 分ほどかかる
 _WAKE_POLL_SEC = 2.0
 _WAKE_RETRY_SEC = 120.0  # 起動できなかったエンジンを、次に試すまでの間隔
 _MAX_WARM_REFS = 32  # エンジン側の参照音声キャッシュと同じ件数
@@ -224,7 +224,7 @@ def has_laugh_tag(prepared_text: str) -> bool:
     return plan is not None and plan.tag in prepared_text
 
 
-VOICE_CLONE_STARTING_MESSAGE = "声を合成するエンジンを起動しています。1〜2 分ほどたってから、もう一度お試しください。"
+VOICE_CLONE_STARTING_MESSAGE = "声を合成するエンジンを起動しています。数分たってから、もう一度お試しください。"
 
 
 class VoiceCloneStartingError(RuntimeError):
