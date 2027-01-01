@@ -286,6 +286,11 @@ class IntelligentPrewarmService:
                         else:
                             uncached_tasks_by_provider.setdefault(prov, []).append((phrase, spk))
 
+            # COEIROINK は声を 1 つしか保持しないため、声ごとにまとめて切り替えの読み込みを減らす
+            if "coeiroink" in uncached_tasks_by_provider:
+                order = {spk: i for i, spk in enumerate(speakers_by_provider["coeiroink"])}
+                uncached_tasks_by_provider["coeiroink"].sort(key=lambda t: order[t[1]])
+
             # 2. 未キャッシュが存在するローカルプロバイダー（voicevox, coeiroink, sharevox）のみ事前一括起動
             rm = getattr(self.tts, "resource_manager", None)
             local_providers_needed = [
@@ -300,7 +305,10 @@ class IntelligentPrewarmService:
                     ready = False
                     if pool and hasattr(pool, "wake_up_nodes"):
                         try:
-                            ready = await pool.wake_up_nodes(wait_healthy=True, timeout=35.0)
+                            first_cfg = getattr(self.tts, "_get_voice_config", lambda s: None)(uncached_tasks_by_provider[prov][0][1])
+                            ready = await pool.wake_up_nodes(
+                                wait_healthy=True, timeout=35.0, voice=getattr(first_cfg, "voice_name", None)
+                            )
                             if ready:
                                 started_any_local = True
                         except Exception as e:

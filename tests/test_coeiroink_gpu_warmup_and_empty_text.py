@@ -109,6 +109,7 @@ class TestCoeiroinkGpuWarmup(unittest.IsolatedAsyncioTestCase):
             return web.json_response([
                 {"speakerName": "empty", "speakerUuid": "u0", "styles": []},
                 {"speakerName": "spk", "speakerUuid": "u1", "styles": [{"styleName": "n", "styleId": 7}]},
+                {"speakerName": "spk2", "speakerUuid": "u2", "styles": [{"styleName": "a", "styleId": 1}, {"styleName": "b", "styleId": 2}]},
             ])
 
         async def synthesis(request):
@@ -168,6 +169,18 @@ class TestCoeiroinkGpuWarmup(unittest.IsolatedAsyncioTestCase):
         # コンテナが再起動された (StartedAt が変わった) ら再度ウォームアップする
         await self._tick("2026-12-11T01:00:00Z")
         self.assertEqual(len(self.synth_calls), 2)
+
+    async def test_warms_the_voice_master_is_about_to_use(self):
+        self.agent.remember_coeiroink_voice("ci_u2_2")
+        await self._tick("a")
+        self.assertEqual((self.synth_calls[0]["speakerUuid"], self.synth_calls[0]["styleId"]), ("u2", 2))
+        # 形式が正しくない値は無視し、この Worker に無い声なら先頭の声で GPU の初期化だけ済ませる
+        for bad in (None, "", "x" * 200, "u2_2; rm", {"a": 1}):
+            self.agent.remember_coeiroink_voice(bad)
+        self.assertEqual(self.agent._coeiroink_voice_hint, "u2_2")
+        self.agent.remember_coeiroink_voice("unknown_9")
+        await self._tick("b")
+        self.assertEqual(self.synth_calls[1]["speakerUuid"], "u1")
 
     async def test_skips_cpu_workers(self):
         self.agent.specs = {"gpu": False}

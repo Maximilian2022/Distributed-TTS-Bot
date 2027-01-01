@@ -466,6 +466,8 @@ class TTSNode:
         self.failed_requests = 0
         self.last_latency_ms = 0.0
         self.last_start_attempt = 0.0
+        # エンジンが読み込んでいる (読み込み中の) 声 (COEIROINK は 1 つしか保持せず、切り替えのたびに数秒〜十数秒かかる)
+        self.loaded_voice = ""
         self._style_ids: Optional[frozenset] = None  # 保有スタイル ID (未保有が判明したときだけ記録)
         self._style_ids_until = 0.0
         self._session: Optional[aiohttp.ClientSession] = None
@@ -496,8 +498,11 @@ class TTSNode:
         """このノードのホストが更新/再起動のため割り当て停止(ドレイン)中か"""
         return bool(self._host) and self._host in DRAINING_HOSTS
 
-    async def try_remote_start(self, timeout: float = DEFAULT_ENGINE_START_TIMEOUT) -> bool:
-        """ワーカーのAgentに対してエンジンのオンデマンド遠隔起動を試みる (GPU・CPU・自ホスト問わず自律復帰)"""
+    async def try_remote_start(self, timeout: float = DEFAULT_ENGINE_START_TIMEOUT, voice: Optional[str] = None) -> bool:
+        """
+        ワーカーのAgentに対してエンジンのオンデマンド遠隔起動を試みる (GPU・CPU・自ホスト問わず自律復帰)
+        voice: これから使う声。Agent が起動直後のウォームアップで読み込む (COEIROINK のみ)
+        """
         if not self.url or getattr(self, "is_ws", False) or str(self.url).startswith("ws://"):
             return False
         self.last_start_attempt = time.time()
@@ -516,7 +521,12 @@ class TTSNode:
             # コンテナ起動＋ヘルスチェック完了 (実測: VOICEVOX 8〜15秒、COEIROINK 34〜70秒) を待機できる専用タイムアウトで送出
             temp_session = await self._get_agent_session()
             client_to = aiohttp.ClientTimeout(total=timeout, connect=5.0)
-            async with temp_session.post(agent_url, json={"engine": engine}, headers=agent_auth_headers(), timeout=client_to) as resp:
+            payload = {"engine": engine}
+            if engine == "coeiroink":
+                self.loaded_voice = ""
+                if voice:
+                    payload["voice"] = voice
+            async with temp_session.post(agent_url, json=payload, headers=agent_auth_headers(), timeout=client_to) as resp:
                 if resp.status == 200:
                     body_ok = True
                     try:
@@ -749,6 +759,7 @@ class TTSNode:
         was_healthy = self.is_healthy and (now >= self.unhealthy_until)
         self.failed_requests += 1
         self.is_healthy = False
+        self.loaded_voice = ""
         self.unhealthy_until = max(self.unhealthy_until, now + cooldown_seconds)
         logger.warning(
             f"⚠️ [NodePool] Node '{self.id}' ({self.url}) failed ({reason}). "
@@ -901,9 +912,12 @@ def retry_on_unsupported_style(synthesize):
 class NodeLease:
     """ノード貸出スコープ管理（非同期コンテキストマネージャー）"""
 
-    def __init__(self, pool: 'TTSNodePool', node: TTSNode, text_len: int = 0):
+    def __init__(self, pool: 'TTSNodePool', node: TTSNode, text_len: int = 0, model_name: Optional[str] = None):
         self.pool = pool
         self.node = node
+        # 同じ文の続きが同時に割り振られるため、合成の完了を待たず、割り振った時点で「読み込み中」とみなす
+        if model_name and pool.engine_name.lower() == "coeiroink":
+            node.loaded_voice = model_name
         self.text_len = text_len
         self.start_time = 0.0
         # 取得時点で処理中見込みに加算 (完了予測最短ノード選択の backlog として使用)
@@ -1166,7 +1180,7 @@ class TTSNodePool:
                 return node.url
         return ""
 
-    async def wake_up_nodes(self, wait_healthy: bool = True, timeout: float = 35.0) -> bool:
+    async def wake_up_nodes(self, wait_healthy: bool = True, timeout: float = 35.0, voice: Optional[str] = None) -> bool:
         """
         スリープ中の外部Workerノード（GPU最優先）に対してオンデマンド遠隔起動を送出し、
         いずれか1台のノードがヘルスチェックOK（is_available）になった瞬間に即座に復帰する。
@@ -1198,7 +1212,7 @@ class TTSNodePool:
         for n in primary_batch:
             if now_ts - getattr(n, "last_start_attempt", 0.0) > 8.0:
                 n.last_start_attempt = now_ts
-                launched_tasks.append(asyncio.create_task(n.try_remote_start(timeout=timeout)))
+                launched_tasks.append(asyncio.create_task(n.try_remote_start(timeout=timeout, voice=voice)))
 
         if not wait_healthy:
             return pool_has_ready_node(self)
@@ -1220,7 +1234,7 @@ class TTSNodePool:
                 for n in secondary_batch:
                     if cur_ts - getattr(n, "last_start_attempt", 0.0) > 8.0:
                         n.last_start_attempt = cur_ts
-                        launched_tasks.append(asyncio.create_task(n.try_remote_start(timeout=max(10.0, timeout - elapsed))))
+                        launched_tasks.append(asyncio.create_task(n.try_remote_start(timeout=max(10.0, timeout - elapsed), voice=voice)))
             if launched_tasks and all(t.done() for t in launched_tasks) and (not secondary_batch or secondary_launched):
                 break
             await asyncio.sleep(0.25)
@@ -1229,6 +1243,24 @@ class TTSNodePool:
         if not ready:
             logger.warning(f"⚠️ [NodePool] Wake-up for '{self.engine_name}' did not bring any node online within {timeout:.1f}s.")
         return ready
+
+    LOADED_VOICE_MAX_BACKLOG_MS = 5000.0
+
+    def _prefer_loaded_voice(self, available: List[TTSNode], model_name: Optional[str]) -> List[TTSNode]:
+        """
+        COEIROINK で、その声を読み込み済み・読み込み中の GPU ノードがあれば候補をそれに絞る。
+        読み込みには数秒〜十数秒かかり、別のノードへ分散するより順番を待つほうが早く終わる。
+        処理待ちがたまっているときは絞らず、ほかのノードにも分散する。
+        """
+        if self.engine_name.lower() != "coeiroink" or not model_name:
+            return available
+        loaded = [
+            n for n in available
+            if n.has_gpu and getattr(n, "loaded_voice", "") == model_name and not getattr(n, "is_modal", False)
+        ]
+        if loaded and min(n.pending_est_ms for n in loaded) <= self.LOADED_VOICE_MAX_BACKLOG_MS:
+            return loaded
+        return available
 
     def _order_available_nodes(
         self,
@@ -1518,7 +1550,7 @@ class TTSNodePool:
                     available.append(n)
             else:
                 available.append(n)
-        return self._exclude_cold_nodes(available)
+        return self._prefer_loaded_voice(self._exclude_cold_nodes(available), model_name)
 
     def peek_best_node(
         self,
@@ -1542,7 +1574,10 @@ class TTSNodePool:
                 available.append(n)
         if not available:
             return None
-        ordered = self._order_available_nodes(self._exclude_cold_nodes(available), is_longest_chunk=is_longest_chunk, model_name=model_name)
+        ordered = self._order_available_nodes(
+            self._prefer_loaded_voice(self._exclude_cold_nodes(available), model_name),
+            is_longest_chunk=is_longest_chunk, model_name=model_name,
+        )
         return ordered[0] if ordered else None
 
     async def acquire_node(
@@ -1626,7 +1661,7 @@ class TTSNodePool:
             for n in effective_start_cands:
                 if now_ts - getattr(n, "last_start_attempt", 0.0) > 15.0:
                     n.last_start_attempt = now_ts
-                    asyncio.create_task(n.try_remote_start())
+                    asyncio.create_task(n.try_remote_start(voice=model_name))
 
         start = time.time()
         marked_demand_ids: Set[str] = set()
@@ -1691,6 +1726,8 @@ class TTSNodePool:
                 await asyncio.sleep(0.1)
                 continue
 
+            available = self._prefer_loaded_voice(available, model_name)
+
             # 先頭パーツ: 空き枠優先ではなく完了予測最短ノードへ (空き GPU 優先ガード付き)
             if prefer_earliest_finish:
                 best = self._select_earliest_finish_node(available, text_len, model_name=model_name)
@@ -1703,7 +1740,7 @@ class TTSNodePool:
                     best.total_requests += 1
                     if avoid_nodes is not None and getattr(best, "machine_name", None):
                         avoid_nodes.add(best.machine_name)
-                    return NodeLease(self, best, text_len=text_len)
+                    return NodeLease(self, best, text_len=text_len, model_name=model_name)
                 except asyncio.TimeoutError:
                     continue  # 50ms ごとに再評価 (他ノードの予測が下回れば乗り換え)
 
@@ -1734,7 +1771,7 @@ class TTSNodePool:
                         node.total_requests += 1
                         if avoid_nodes is not None and getattr(node, "machine_name", None):
                             avoid_nodes.add(node.machine_name)
-                        return NodeLease(self, node, text_len=text_len)
+                        return NodeLease(self, node, text_len=text_len, model_name=model_name)
                     except asyncio.TimeoutError:
                         continue
 
@@ -1751,7 +1788,7 @@ class TTSNodePool:
                     best_cand.total_requests += 1
                     if avoid_nodes is not None and getattr(best_cand, "machine_name", None):
                         avoid_nodes.add(best_cand.machine_name)
-                    return NodeLease(self, best_cand, text_len=text_len)
+                    return NodeLease(self, best_cand, text_len=text_len, model_name=model_name)
                 except asyncio.TimeoutError:
                     pass
             elif ordered_nodes:
@@ -1763,7 +1800,7 @@ class TTSNodePool:
                     best_cand.total_requests += 1
                     if avoid_nodes is not None and getattr(best_cand, "machine_name", None):
                         avoid_nodes.add(best_cand.machine_name)
-                    return NodeLease(self, best_cand, text_len=text_len)
+                    return NodeLease(self, best_cand, text_len=text_len, model_name=model_name)
                 except asyncio.TimeoutError:
                     pass
 

@@ -71,6 +71,16 @@ MAX_CONCURRENT_NORMAL = 2      # 通常時最大並列数
 MAX_CONCURRENT_HIGH_LOAD = 1   # 高負荷時（70%〜85%）直列化並列数
 
 
+def count_resident_models(specs: Dict[str, Any]) -> int:
+    """Worker の RAM に常駐している COEIROINK モデルの数 (報告には同じモデルのフォルダ名と UUID の両方が載る)"""
+    names = {str(m).lower() for m in specs.get("ram_models") or []}
+    installed = specs.get("installed_models_map")
+    if isinstance(installed, dict):
+        alias = {str(d).lower(): str(u).lower() for d, u in installed.items() if u}
+        names = {alias.get(n, n) for n in names}
+    return len(names)
+
+
 class HighLoadFallbackException(Exception):
     """ホストCPU高負荷時のクラウドフォールバック例外"""
     pass
@@ -183,6 +193,8 @@ class LocalEngineResourceManager:
 
         # COEIROINK RAMDisk モデル整合性管理 (Reconcile) クールダウン ((ip, model) -> last_time)
         self._ram_reconcile_cooldown: Dict[Tuple[str, str], float] = {}
+        # Worker が昇格を断ったときの条件 (メモリに空きができるまで再指示を控える)
+        self._ram_promote_refusals: Dict[Tuple[str, str], Dict[str, float]] = {}
 
         # スタンバイ待機フラグ (Standby中はエンジン停止および外部Worker Reconcileをガード)
         self._is_standby: bool = False
@@ -861,7 +873,13 @@ class LocalEngineResourceManager:
                     url = f"http://{ip}:50030/engine/start"
                     session = self._get_http_session()
                     req_timeout = aiohttp.ClientTimeout(total=engine_start_timeout(prov), connect=3.0)
-                    async with session.post(url, json={"engine": prov}, headers=agent_auth_headers(), timeout=req_timeout) as resp:
+                    payload = {"engine": prov}
+                    if prov == "coeiroink":
+                        node.loaded_voice = ""
+                        payload["voice"] = next(
+                            (getattr(v, "voice_name", "") for v in needed_voice_configs if getattr(v, "provider", "") == prov), ""
+                        )
+                    async with session.post(url, json=payload, headers=agent_auth_headers(), timeout=req_timeout) as resp:
                         if resp.status == 200:
                             body_ok = True
                             try:
@@ -906,6 +924,34 @@ class LocalEngineResourceManager:
             if isinstance(r, Exception):
                 logger.warning(f"⚠️ [Worker Pre-warm] Exception in worker prewarm task: {r}")
 
+    def _record_ram_refusal(self, ip: str, model_id: str, body: Dict[str, Any]) -> None:
+        """Worker が昇格を断った理由を記録する"""
+        reason = str(body.get("reason") or "")
+        refusal: Dict[str, float] = {}
+        if reason == "memory":
+            refusal = {
+                "needed_percent": float(body.get("needed_percent") or 0.0),
+                "limit_percent": float(body.get("limit_percent") or 85.0),
+            }
+        elif reason == "frozen":
+            refusal = {"retry_at": time.time() + float(body.get("retry_after_sec") or 0.0)}
+        if len(self._ram_promote_refusals) > 256:
+            self._ram_promote_refusals.clear()
+        if refusal:
+            self._ram_promote_refusals[(ip, model_id)] = refusal
+        logger.info(f"ℹ️ [WorkerRAM] Worker ({ip}) はモデルを常駐させませんでした: {model_id} (理由={reason or '不明'})")
+
+    def _can_retry_ram_promote(self, ip: str, model_id: str, ram_percent: float) -> bool:
+        """以前に断られた昇格を、現在のメモリ使用率なら受け入れてもらえそうか"""
+        refusal = self._ram_promote_refusals.get((ip, model_id))
+        if not refusal:
+            return True
+        if time.time() < refusal.get("retry_at", 0.0):
+            return False
+        needed = refusal.get("needed_percent")
+        # 使用率の報告には数十秒の遅れがあるため、1 ポイントの余裕を見る
+        return needed is None or ram_percent <= 0 or ram_percent + needed < refusal["limit_percent"] - 1.0
+
     async def _promote_single_worker(self, ip: str, model_id: str, pinned: bool = True) -> bool:
         """単一Workerに対してモデルのRAMDisk昇格リクエストを送信"""
         try:
@@ -913,6 +959,11 @@ class LocalEngineResourceManager:
             session = self._get_http_session()
             async with session.post(url, json={"model": model_id, "pinned": pinned}, headers=agent_auth_headers(), timeout=aiohttp.ClientTimeout(total=90.0)) as resp:
                     if resp.status == 200:
+                        body = await resp.json(content_type=None)
+                        if isinstance(body, dict) and body.get("success") is False:
+                            self._record_ram_refusal(ip, model_id, body)
+                            return False
+                        self._ram_promote_refusals.pop((ip, model_id), None)
                         logger.info(f"✨ [WorkerRAM] Worker ({ip}) でのモデル昇格成功: {model_id} (pinned={pinned})")
                         return True
                     else:
@@ -1133,17 +1184,18 @@ class LocalEngineResourceManager:
 
             # Workerのメモリ使用率が警戒域 (>= 82%) またはWorkerのRAM上限に達している場合は再プロモートを抑止 (スラッシング防止)
             w_specs = getattr(node, "specs", {}) or {}
-            w_ram_pct = float(w_specs.get("ram_percent", 0.0) or 0.0)
-            w_ram_total_gb = float(w_specs.get("ram_total_gb", 0.0) or 0.0)
-            w_ram_models = w_specs.get("ram_models", []) or []
+            w_resources = w_specs.get("resources") or {}
+            w_ram_pct = float(w_resources.get("mem_percent") or 0.0)
+            w_ram_total_gb = float(w_resources.get("mem_total_gb") or w_specs.get("total_ram_gb") or 0.0)
+            w_ram_models = count_resident_models(w_specs)
             if w_ram_pct >= 82.0:
                 logger.debug(
                     f"[WorkerRAM Reconcile] Worker '{node.machine_name}' ({ip}) memory is high ({w_ram_pct:.1f}%). Skipping auto-promote."
                 )
                 continue
-            if w_ram_total_gb > 0 and len(w_ram_models) >= get_dynamic_pin_limit(w_ram_total_gb):
+            if w_ram_total_gb > 0 and w_ram_models >= get_dynamic_pin_limit(w_ram_total_gb):
                 logger.debug(
-                    f"[WorkerRAM Reconcile] Worker '{node.machine_name}' ({ip}) already holds {len(w_ram_models)} RAM models "
+                    f"[WorkerRAM Reconcile] Worker '{node.machine_name}' ({ip}) already holds {w_ram_models} RAM models "
                     f"(limit for {w_ram_total_gb:.1f}GB RAM). Skipping auto-promote."
                 )
                 continue
@@ -1157,6 +1209,8 @@ class LocalEngineResourceManager:
                 cd_key = (ip, m)
                 last_try = self._ram_reconcile_cooldown.get(cd_key, 0.0)
                 if now - last_try < 180.0:  # クールダウン3分
+                    continue
+                if not self._can_retry_ram_promote(ip, m, w_ram_pct):
                     continue
                 self._ram_reconcile_cooldown[cd_key] = now
                 logger.warning(
@@ -1183,7 +1237,8 @@ class LocalEngineResourceManager:
 
         try:
             session = self._get_http_session()
-            req_to = aiohttp.ClientTimeout(total=15.0)
+            # COEIROINK は声の読み込みだけで 15 秒を超える Worker があるため、先読みでは長めに待つ
+            req_to = aiohttp.ClientTimeout(total=60.0 if provider == "coeiroink" else 15.0)
             if provider == "voicevox":
                 style_id = getattr(voice_cfg, "style_id", 3)
                 url = f"{base_url}/initialize_speaker?speaker={style_id}"
@@ -1208,6 +1263,7 @@ class LocalEngineResourceManager:
                     async with session.post(url, json=payload, timeout=req_to) as resp:
                         if resp.status == 200:
                             self.mark_model_warmed(node_key, vid)
+                            node.loaded_voice = voice_name
                             logger.info(f"✨ [Worker Pre-warm] COEIROINK model preloaded on {node.machine_name}: {voice_cfg.name}")
                             return True
         except Exception as e:

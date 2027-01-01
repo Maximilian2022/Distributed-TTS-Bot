@@ -266,7 +266,7 @@ AUTO_UPDATE_CHECK_INTERVAL = int(os.getenv("AUTO_UPDATE_CHECK_INTERVAL", "60"))
 try:
     from src.version import AGENT_VERSION
 except ImportError:
-    AGENT_VERSION = "3.15.22"
+    AGENT_VERSION = "3.15.23"
 
 VOICE_CLONE_CONTAINER_NAME = "ttsworker-voice-clone"
 VOICE_CLONE_PORT = 50041
@@ -639,6 +639,34 @@ def get_local_image_id(image_ref: str) -> str:
     return ""
 
 
+def is_image_missing(image_ref: str) -> bool:
+    """イメージが無いと確認できたときだけ True (Docker に問い合わせできないときは False)"""
+    if not image_ref:
+        return False
+    if docker_api.is_available():
+        status, _ = docker_api.request("GET", f"/images/{urllib.parse.quote(image_ref, safe='/:@')}/json", timeout=15)
+        return status == 404
+    if shutil.which("docker"):
+        try:
+            proc = subprocess.run(["docker", "image", "inspect", image_ref], capture_output=True, text=True, timeout=15)
+            return proc.returncode != 0 and "no such image" in (proc.stderr or "").lower()
+        except Exception:
+            pass
+    return False
+
+
+def missing_engine_images(engines: List[str]) -> List[str]:
+    """コンテナの作成に必要なイメージが無いエンジンを返す"""
+    missing = []
+    for eng in engines:
+        ref = read_compose_service_image(WORKER_COMPOSE_FILE, f"worker-{eng}")
+        if not ref and eng in ("sharevox", "coeiroink"):
+            ref = f"ttsbot-worker-engines-worker-{eng}:latest"
+        if is_image_missing(ref):
+            missing.append(eng)
+    return missing
+
+
 def remove_superseded_built_image(old_id: str, new_id: str, label: str = "") -> Tuple[bool, str]:
     """再ビルド後に古いイメージ ID のみを安全に削除する (強制削除なし・同一ID/空IDはスキップ)"""
     if not old_id or (new_id and old_id == new_id):
@@ -734,6 +762,7 @@ class CoeiroinkWorkerRamManager:
         self._uuid_to_model_dir: Dict[str, str] = {}
         self._pinned_models: set = set()
         self._active_ram_models: Dict[str, float] = {}
+        self._promote_refusals: Dict[str, Dict[str, Any]] = {}  # 昇格を断った理由 (Master が再試行の時期を判断する)
         self._lock = asyncio.Lock()
         self._freeze_until: float = 0.0
 
@@ -846,7 +875,11 @@ class CoeiroinkWorkerRamManager:
         if not model_dir:
             return False
         now = time.time()
+        self._promote_refusals.pop(model_dir, None)
         if self._freeze_until > now:
+            self._promote_refusals[model_dir] = {
+                "reason": "frozen", "retry_after_sec": round(self._freeze_until - now, 1),
+            }
             return False
         ssd_path = os.path.join(self.ssd_dir, model_dir)
         if not os.path.exists(ssd_path):
@@ -858,6 +891,12 @@ class CoeiroinkWorkerRamManager:
                 f"⚠️ [WorkerRAM] 昇格前サイズ検証: メモリ警戒域超過予測 ({projected_pct:.1f}% >= {self.WARNING_THRESHOLD_PERCENT}%) "
                 f"のため昇格をブロック: {model_dir}"
             )
+            current_pct = (await asyncio.to_thread(get_resource_usage)).get("mem_percent") or projected_pct
+            self._promote_refusals[model_dir] = {
+                "reason": "memory",
+                "needed_percent": round(max(0.0, projected_pct - current_pct), 1),
+                "limit_percent": self.WARNING_THRESHOLD_PERCENT,
+            }
             return False
 
         async with self._lock:
@@ -895,6 +934,10 @@ class CoeiroinkWorkerRamManager:
                 logger.error(f"❌ [WorkerRAM] モデル昇格失敗 ({model_dir}): {e}")
                 self._switch_link_to_ssd_sync(model_dir)
                 return False
+
+    def get_promote_refusal(self, uuid_or_dir: str) -> Dict[str, Any]:
+        """直近の昇格を断った理由 (断っていなければ空)"""
+        return dict(self._promote_refusals.get(self.resolve_model_dir(uuid_or_dir) or "", {}))
 
     def _switch_link_to_ssd_sync(self, model_dir: str):
         link_path = os.path.join(self.hybrid_dir, model_dir)
@@ -2050,6 +2093,14 @@ class DockerAPI:
 docker_api = DockerAPI()
 
 
+def log_compose_result(label: str, code: int, output: str) -> None:
+    """compose の結果を記録する。失敗したときは出力の末尾を添える"""
+    if code == 0:
+        logger.info(f"✅ {label} 完了")
+    else:
+        logger.error(f"❌ {label} 失敗 (rc={code}): {str(output or '').strip()[-600:] or '出力なし (時間切れの可能性)'}")
+
+
 def ensure_compose_project_isolation(work_dir: str) -> bool:
     """
     docker-compose.worker.yml と docker-compose.agent.yml のプロジェクト名を完全物理分離。
@@ -2310,46 +2361,108 @@ class WorkerAgent:
 
     async def ensure_engine_stack_exists(self) -> bool:
         """全エンジンコンテナの実在性を検証し、欠損していればComposeから自動復元 (スタック消失の恒久防止)"""
+        if self._update_lock.locked():
+            return False  # 更新中はコンテナを意図的に作り直しているため、手を出さない
         missing = []
         for eng, meta in ENGINES.items():
             cname = meta["container_name"]
             if not is_container_existing(cname):
-                missing.append(cname)
+                missing.append(eng)
 
         if not missing:
             return True
 
         logger.warning(f"⚠️ 欠落しているエンジンコンテナを検出しました: {missing}。docker compose up で自動復元します...")
+        if await self._create_engine_containers(missing, timeout=180):
+            logger.info(f"✅ エンジンスタック ({missing}) を docker compose up で正常に自動復元しました。")
+            return True
+        logger.error(f"❌ エンジンスタック自動復元失敗: {missing}")
+        return False
+
+    def _stack_lock(self) -> asyncio.Lock:
+        """エンジンコンテナの作成を 1 件ずつ行うためのロック (並行すると互いのコンテナを消し合う)"""
+        return self.__dict__.setdefault("_engine_stack_lock", asyncio.Lock())
+
+    async def _compose_up_engines(self, engines: List[str], timeout: int, build: bool = False) -> bool:
+        """指定したエンジンのコンテナだけを docker compose で作成・起動する"""
+        args = ["up", "-d"] + (["--build"] if build else []) + [f"worker-{e}" for e in engines]
         work_dir = resolve_work_dir()
-        compose_fname = os.path.basename(WORKER_COMPOSE_FILE)
-        code = 1
+        code, out = 1, "docker unavailable"
         if shutil.which("docker"):
             try:
                 proc = await asyncio.create_subprocess_exec(
-                    "docker", "compose", "-f", WORKER_COMPOSE_FILE, "up", "-d",
+                    "docker", "compose", "-f", WORKER_COMPOSE_FILE, *args,
                     cwd=work_dir, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
                 )
-                _, _ = await asyncio.wait_for(proc.communicate(), timeout=180)
-                code = proc.returncode
+                try:
+                    _, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+                except asyncio.TimeoutError:
+                    proc.kill()
+                    await proc.wait()
+                    raise
+                code, out = int(proc.returncode or 0), stderr.decode(errors="replace")
+            except asyncio.TimeoutError:
+                out = f"{timeout} 秒以内に終わりませんでした"
             except Exception as e:
-                logger.error(f"❌ スタック自動復元失敗: {e}")
-                code = 1
+                out = f"{type(e).__name__}: {e}"
         elif docker_api.is_available():
-            code, out_up = await asyncio.to_thread(
-                docker_api.run_compose_via_helper,
-                work_dir,
-                compose_fname,
-                ["up", "-d"],
-                False,
-                180
+            code, out = await asyncio.to_thread(
+                docker_api.run_compose_via_helper, work_dir, os.path.basename(WORKER_COMPOSE_FILE), args, False, timeout
             )
+        log_compose_result(f"docker compose {' '.join(args)}", code, out)
+        return code == 0
 
-        if code == 0:
-            logger.info(f"✅ エンジンスタック ({missing}) を docker compose up で正常に自動復元しました。")
-            return True
+    async def _create_engine_containers(self, engines: List[str], timeout: int) -> bool:
+        """
+        無くなったエンジンコンテナを作り直す。すぐ戻すことが目的のため、イメージの取得・ビルドは行わない。
+        イメージが無いエンジンは、時間のかかる作り直しとして別に引き継ぐ。
+        """
+        async with self._stack_lock():
+            targets = [e for e in engines if not await asyncio.to_thread(is_container_existing, ENGINES[e]["container_name"])]
+            no_image = await asyncio.to_thread(missing_engine_images, targets)
+            ready = [e for e in targets if e not in no_image]
+            ok = await self._compose_up_engines(ready, timeout) if ready else True
+        if no_image:
+            self._schedule_image_rebuild(no_image)
+        return ok and not no_image
+
+    IMAGE_REBUILD_TIMEOUT = 1200
+    IMAGE_REBUILD_RETRY_SECONDS = 1800.0
+    _image_rebuild_task: Optional[asyncio.Task] = None
+
+    def _image_rebuild_started(self) -> Dict[str, float]:
+        """イメージの作り直しを始めた時刻 (成功すると消す)"""
+        return self.__dict__.setdefault("_image_rebuild_started_at", {})
+
+    def _is_waiting_image_rebuild(self, engine_name: str) -> bool:
+        """イメージの作り直し中、または失敗後の待ち時間中か"""
+        return time.time() - self._image_rebuild_started().get(engine_name, 0.0) < self.IMAGE_REBUILD_RETRY_SECONDS
+
+    def _schedule_image_rebuild(self, engines: List[str]) -> None:
+        """イメージの作り直しを予約する。失敗しても続けて繰り返さないよう、次の試行まで間隔を空ける"""
+        if self._update_lock.locked() or (self._image_rebuild_task and not self._image_rebuild_task.done()):
+            return
+        targets = [e for e in engines if not self._is_waiting_image_rebuild(e)]
+        if not targets:
+            return
+        for e in targets:
+            self._image_rebuild_started()[e] = time.time()
+        self._image_rebuild_task = asyncio.create_task(self._rebuild_engine_images(targets))
+
+    async def _rebuild_engine_images(self, engines: List[str]) -> bool:
+        """イメージが無いエンジンを、構成の更新と同じ扱い (監視を止め、長い制限時間) で取得・ビルドして起動する"""
+        logger.warning(f"🔧 [Image Rebuild] イメージが無いため、取得・ビルドしてから起動します: {engines}")
+        async with self._update_lock, self._stack_lock():
+            ok = await self._compose_up_engines(engines, self.IMAGE_REBUILD_TIMEOUT, build=True)
+        if ok:
+            for e in engines:
+                self._image_rebuild_started().pop(e, None)
         else:
-            logger.error(f"❌ エンジンスタック自動復元失敗: code={code}")
-            return False
+            logger.error(
+                f"❌ [Image Rebuild] {engines} のイメージを作り直せませんでした。"
+                f"{self.IMAGE_REBUILD_RETRY_SECONDS / 60:.0f} 分後以降に再試行します。"
+            )
+        return ok
 
     async def recreate_engine_container(self, engine_name: str) -> bool:
         """破損・クラッシュループしたコンテナを docker rm -f で強制破棄し、Compose からクリーン再生成 (Level-2 Auto-Heal)"""
@@ -2357,45 +2470,21 @@ class WorkerAgent:
             return False
         meta = ENGINES[engine_name]
         cname = meta["container_name"]
-        svc_name = f"worker-{engine_name}"
-        work_dir = resolve_work_dir()
-        compose_fname = os.path.basename(WORKER_COMPOSE_FILE)
 
         logger.critical(f"🧹 [Clean Recreate] '{engine_name}' ({cname}) を強制削除してクリーン再作成を開始します...")
-        if docker_api.is_available():
-            await asyncio.to_thread(docker_api.remove_container, cname, force=True)
-        else:
-            await asyncio.to_thread(run_docker_cmd, "rm", "-f", cname)
+        async with self._stack_lock():
+            if docker_api.is_available():
+                await asyncio.to_thread(docker_api.remove_container, cname, force=True)
+            else:
+                await asyncio.to_thread(run_docker_cmd, "rm", "-f", cname)
 
-        code = 1
-        if shutil.which("docker"):
-            try:
-                proc = await asyncio.create_subprocess_exec(
-                    "docker", "compose", "-f", WORKER_COMPOSE_FILE, "up", "-d", svc_name,
-                    cwd=work_dir, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-                )
-                _, _ = await asyncio.wait_for(proc.communicate(), timeout=120)
-                code = proc.returncode
-            except Exception as e:
-                logger.error(f"❌ コンテナクリーン再作成失敗 ({svc_name}): {e}")
-                code = 1
-        elif docker_api.is_available():
-            code, out_up = await asyncio.to_thread(
-                docker_api.run_compose_via_helper,
-                work_dir,
-                compose_fname,
-                ["up", "-d", svc_name],
-                False,
-                120
-            )
-
-        if code == 0:
+        if await self._create_engine_containers([engine_name], timeout=120):
             logger.info(f"✅ [Clean Recreate] '{engine_name}' ({cname}) のクリーン再作成に成功しました！")
             self.engine_restart_count[engine_name] = 0
             self.engine_fail_count[engine_name] = 0
             return True
         else:
-            logger.error(f"❌ [Clean Recreate] '{engine_name}' ({cname}) のクリーン再作成に失敗: code={code}")
+            logger.error(f"❌ [Clean Recreate] '{engine_name}' ({cname}) のクリーン再作成に失敗しました。")
             return False
 
     async def get_session(self) -> aiohttp.ClientSession:
@@ -2437,6 +2526,14 @@ hosts allow = *
     COEIROINK_WARMUP_MAX_FAILURES = 2
     COEIROINK_WARMUP_FAILURE_BACKOFF = 3600.0
 
+    _coeiroink_voice_hint: str = ""  # Master が起動時に伝えた、これから使う声 ("speakerUuid_styleId")
+
+    def remember_coeiroink_voice(self, voice: Any) -> None:
+        """起動の要求に添えられた声を、次のウォームアップで読み込む声として覚える"""
+        name = str(voice or "").strip().removeprefix("ci_")
+        if re.fullmatch(r"[A-Za-z0-9-]{1,64}_\d{1,12}", name):
+            self._coeiroink_voice_hint = name
+
     def _maybe_schedule_coeiroink_warmup(self) -> None:
         """GPU 版 COEIROINK のコンテナが新しく起動していたら、初回推論ウォームアップを 1 回だけ予約する。
 
@@ -2468,14 +2565,14 @@ hosts allow = *
             )
             if status != 200:
                 raise RuntimeError(f"/v1/speakers HTTP {status}")
-            target = None
-            for spk in json.loads(body) or []:
-                for style in spk.get("styles") or []:
-                    if spk.get("speakerUuid") and style.get("styleId") is not None:
-                        target = (spk["speakerUuid"], style["styleId"], spk.get("speakerName", ""))
-                        break
-                if target:
-                    break
+            voices = [
+                (spk["speakerUuid"], style["styleId"], spk.get("speakerName", ""))
+                for spk in json.loads(body) or [] if spk.get("speakerUuid")
+                for style in spk.get("styles") or [] if style.get("styleId") is not None
+            ]
+            # エンジンは声を 1 つしか保持しないため、これから使う声が分かっていればそれを読み込む
+            hint = self._coeiroink_voice_hint
+            target = next((v for v in voices if f"{v[0]}_{v[1]}" == hint), voices[0] if voices else None)
             if not target:
                 # 話者が 1 人も居なければ温める対象が無い (このコンテナでは再試行しない)
                 self._coeiroink_warmed_started_at = started_at
@@ -2561,31 +2658,12 @@ hosts allow = *
             if code != 0:
                 if "No such container" in str(out) or "not found" in str(out).lower():
                     logger.warning(f"⚠️ コンテナ '{cname}' が未作成/存在しないため、docker compose up で自動生成を試行します...")
-                    svc_name = f"worker-{engine_name}"
-                    work_dir = resolve_work_dir()
-                    compose_fname = os.path.basename(WORKER_COMPOSE_FILE)
-                    if shutil.which("docker"):
-                        try:
-                            proc = await asyncio.create_subprocess_exec(
-                                "docker", "compose", "-f", WORKER_COMPOSE_FILE, "up", "-d", svc_name,
-                                cwd=work_dir, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-                            )
-                            _, _ = await asyncio.wait_for(proc.communicate(), timeout=120)
-                            code = proc.returncode
-                        except Exception as e:
-                            logger.error(f"❌ docker compose up 失敗 ({svc_name}): {e}")
-                            code = 1
-                    elif docker_api.is_available():
-                        code, out_up = await asyncio.to_thread(
-                            docker_api.run_compose_via_helper,
-                            work_dir,
-                            compose_fname,
-                            ["up", "-d", svc_name],
-                            False,
-                            120
-                        )
-                    if code != 0:
-                        logger.error(f"❌ コンテナ自動作成・起動失敗 ({cname}): code={code}")
+                    created = await self._create_engine_containers([engine_name], timeout=120)
+                    # 順番を待つ間にほかの処理が作成していれば、起動だけでよい (起動済みなら何も起きない)
+                    if created:
+                        code, out = await asyncio.to_thread(run_docker_cmd, "start", cname)
+                    if not created or code != 0:
+                        logger.error(f"❌ コンテナ自動作成・起動失敗 ({cname})")
                         return False
                     logger.info(f"✅ コンテナ '{cname}' を docker compose up で正常に自動作成・起動しました。")
                 else:
@@ -2704,32 +2782,8 @@ hosts allow = *
                 pass
 
         # 3. worker-coeiroink サービスを up -d
-        has_docker_cli = bool(shutil.which("docker"))
-        compose_fname = os.path.basename(compose_file)
-        if has_docker_cli:
-            try:
-                proc = await asyncio.create_subprocess_exec(
-                    "docker", "compose", "-f", compose_file, "up", "-d", "--force-recreate", "worker-coeiroink",
-                    cwd=work_dir, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-                )
-                stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=120)
-                logger.info(f"✅ docker compose up worker-coeiroink 完了 (rc={proc.returncode})")
-            except Exception as e:
-                return {"success": False, "error": f"docker compose exec error: {e}"}
-        else:
-            logger.info("ℹ️ docker:cli ヘルパー経由で worker-coeiroink を起動します")
-            try:
-                code, out = await asyncio.to_thread(
-                    docker_api.run_compose_via_helper,
-                    work_dir,
-                    compose_fname,
-                    ["up", "-d", "--force-recreate", "worker-coeiroink"],
-                    False,
-                    120
-                )
-                logger.info(f"✅ ヘルパー経由 docker compose up worker-coeiroink 完了 (rc={code})")
-            except Exception as e:
-                return {"success": False, "error": f"helper exec error: {e}"}
+        if not await self._create_engine_containers(["coeiroink"], timeout=120):
+            return {"success": False, "error": "COEIROINK のコンテナを作成できませんでした"}
 
         # 4. ヘルスチェック待機 & speakers 検証
         session = await self.get_session()
@@ -3199,7 +3253,8 @@ hosts allow = *
             if reg_result.get("update_available"):
                 logger.info("🚀 [Startup 2/3] Master から新バージョンの配信を検知しました。モデル同期を保留し、最優先で自己アップデートを実行します！")
                 self._master_coordinates_updates = True
-                await self.self_update(update_agent=True, update_engines=True, full=reg_result.get("require_full", False))
+                # エンジンの作り直しは構成の更新 (full) の役目。Agent だけの更新では触らない
+                await self.self_update(update_agent=True, update_engines=False, full=bool(reg_result.get("require_full", False)))
                 return
             logger.info("✅ [Startup 2/3] バージョンは最新です (v%s)。", AGENT_VERSION)
 
@@ -3368,7 +3423,7 @@ hosts allow = *
             # Master 側ドレイン後、実行中の推論が捌けるのを待つ
             await asyncio.sleep(AUTO_UPDATE_DRAIN_GRACE_SECONDS)
             if not self._update_lock.locked():
-                await self.self_update(update_agent=need_agent, update_engines=True, full=need_full)
+                await self.self_update(update_agent=need_agent, update_engines=False, full=need_full)
 
         asyncio.create_task(_run())
 
@@ -3403,6 +3458,8 @@ hosts allow = *
 
                     # 1) コンテナ未実在の検知 (スタック消失の恒久防止)
                     if status == "not_found":
+                        if eng in self._starting_engines or self._is_waiting_image_rebuild(eng):
+                            continue
                         logger.critical(
                             f"🚨 [Watchdog] '{eng}' ({cname}) のコンテナが存在しません（未作成または消失）。"
                             f"docker compose up による自動復元をトリガーします！"
@@ -4909,7 +4966,7 @@ hosts allow = *
                                 "step": "engines_pull", "returncode": proc.returncode,
                                 "stderr": stderr.decode(errors="replace")[-800:]
                             })
-                            logger.info(f"✅ docker compose pull 完了 (rc={proc.returncode})")
+                            log_compose_result("docker compose pull", proc.returncode, stderr.decode(errors="replace"))
                         except asyncio.TimeoutError:
                             result["steps"].append({"step": "engines_pull", "error": "timeout"})
 
@@ -4923,7 +4980,7 @@ hosts allow = *
                                 "step": "engines_up", "returncode": proc.returncode,
                                 "stderr": stderr.decode(errors="replace")[-800:]
                             })
-                            logger.info(f"✅ docker compose up -d 完了 (rc={proc.returncode})")
+                            log_compose_result("docker compose up -d", proc.returncode, stderr.decode(errors="replace"))
                             result["success"] = proc.returncode == 0
                         except asyncio.TimeoutError:
                             result["steps"].append({"step": "engines_up", "error": "timeout"})
@@ -4939,7 +4996,7 @@ hosts allow = *
                                 300
                             )
                             result["steps"].append({"step": "engines_pull", "returncode": code, "stderr": out[-800:]})
-                            logger.info(f"✅ ヘルパー経由 docker compose pull 完了 (rc={code})")
+                            log_compose_result("ヘルパー経由 docker compose pull", code, out)
                         except Exception as e:
                             result["steps"].append({"step": "engines_pull", "error": str(e)})
 
@@ -4953,7 +5010,7 @@ hosts allow = *
                                 120
                             )
                             result["steps"].append({"step": "engines_up", "returncode": code, "stderr": out[-800:]})
-                            logger.info(f"✅ ヘルパー経由 docker compose up -d 完了 (rc={code})")
+                            log_compose_result("ヘルパー経由 docker compose up -d", code, out)
                             result["success"] = (code == 0)
                         except Exception as e:
                             result["steps"].append({"step": "engines_up", "error": str(e)})
@@ -5168,7 +5225,7 @@ hosts allow = *
                                 asyncio.create_task(
                                     self.self_update(
                                         update_agent=need_agent_update,
-                                        update_engines=True,
+                                        update_engines=False,
                                         full=need_reconfigure
                                     )
                                 )
@@ -5193,14 +5250,18 @@ AGENT_APP_KEY = web.AppKey("agent", WorkerAgent)
 async def handle_engine_start(request: web.Request) -> web.Response:
     agent: WorkerAgent = request.app[AGENT_APP_KEY]
     eng = request.query.get("engine", "").lower()
+    voice = ""
     if not eng:
         try:
             body = await request.json()
             eng = body.get("engine", "").lower()
+            voice = body.get("voice", "")
         except Exception:
             pass
     if eng not in ENGINES:
         return web.json_response({"error": f"Unknown engine: {eng}"}, status=400)
+    if eng == "coeiroink":
+        agent.remember_coeiroink_voice(voice)
     if agent._update_lock.locked():
         # 構成再適用中に旧イメージからエンジンを作らないよう、更新完了まで起動要求は受け付けない
         return web.json_response({"success": False, "engine": eng, "error": "アップデート実行中のためエンジンを起動できません。"}, status=409)
@@ -5605,7 +5666,8 @@ async def handle_ram_promote(request: web.Request) -> web.Response:
     if pinned:
         agent.ram_manager.pin_model(model)
     ok = await agent.ram_manager.promote_model(model)
-    return web.json_response({"success": ok, "model": model, "pinned": pinned})
+    refusal = {} if ok else agent.ram_manager.get_promote_refusal(model)
+    return web.json_response({"success": ok, "model": model, "pinned": pinned, **refusal})
 
 
 async def handle_ram_status(request: web.Request) -> web.Response:
